@@ -15,7 +15,7 @@ def _shifted(reference, size):
 	return out
 
 
-def match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None):
+def match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None, smooth=1, segments=None):
 	"""
 	Delta-function basis kernel matching (Bramich 2008). For each frame the kernel K and a constant b minimise
 	sum w (image - reference*K - b)^2 over the fit pixels, which is linear in the size*size kernel values.
@@ -34,6 +34,12 @@ def match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None):
 	weights : array (ny, nx), optional
 		Pixel weights. The default is uniform: the PSF mismatch is largest on bright stars, which Poisson
 		weighting suppresses (on SN 2020kyx S25 it left the orbit-2 star residuals unchanged).
+	smooth : int, optional
+		Running-median window (frames, odd) applied to the fitted kernel values and background along the
+		frame sequence, within each segment: the PSF changes on timescales of hours (jitter regime, orbit
+		start), so the per-frame kernels can be averaged against their noise without losing a step. 1 = none.
+	segments : int array (n,), optional
+		Segment label per frame (e.g. orbits); the smoothing never crosses a boundary.
 
 	Returns
 	-------
@@ -68,6 +74,15 @@ def match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None):
 		ok = np.isfinite(Y[:, i]) & ~bad[:, i]
 		if ok.sum() > 3 * A.shape[1]:
 			coef[i] = np.linalg.lstsq(Aw[ok], Y[ok, i] * sw[ok], rcond=None)[0]
+	if smooth and smooth > 1:
+		from scipy.ndimage import median_filter
+		seg = np.zeros(n, int) if segments is None else np.asarray(segments)
+		for lab in np.unique(seg):
+			idx = np.flatnonzero(seg == lab)
+			ok = np.isfinite(coef[idx]).all(axis=1)
+			if ok.sum() > smooth:
+				sub = coef[idx[ok]]
+				coef[idx[ok]] = median_filter(sub, size=(min(smooth, ok.sum()) | 1, 1), mode='nearest')
 	kernels = coef[:, :-1].reshape(n, size, size)
 	bkg = coef[:, -1]
 	# shifts that run off the edge reuse the unshifted reference there

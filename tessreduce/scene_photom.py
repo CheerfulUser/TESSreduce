@@ -11,6 +11,8 @@ Because position is fixed, every basis column here is frame-independent, so
 the one-shot vectorized solve in `fit_scene_lightcurve` only has to invert one
 small (n_columns x n_columns) matrix regardless of how many frames there are.
 """
+import os
+import warnings
 import numpy as np
 from scipy.ndimage import median_filter
 from scipy.optimize import minimize, lsq_linear
@@ -32,16 +34,55 @@ def _prf_cache(camera, ccd, sector, col, row, prf_path, bucket=100):
     row = int(np.clip(row, 1, 2040))
     cb = int(np.clip((col // bucket) * bucket + bucket // 2, 45, 2090))
     rb = int(np.clip((row // bucket) * bucket + bucket // 2, 1, 2040))
-    localdatadir = None
+    subdir = 'Sectors4+' if sector >= 4 else 'Sectors1_2_3'
     if prf_path is not None:
-        subdir = 'Sectors4+' if sector >= 4 else 'Sectors1_2_3'
         localdatadir = f'{prf_path}/{subdir}'
+    else:
+        # without a local PRF directory TESS_PRF lists and fetches the MAST directory for every call, so keep
+        # the camera/CCD files in the package cache instead (downloaded once)
+        localdatadir = local_prf_dir(sector, camera, ccd)
     key = (camera, ccd, sector, cb, rb, prf_path)
     prf = _PRF_CACHE.get(key)
     if prf is None:
         prf = TESS_PRF(camera, ccd, sector, cb, rb, localdatadir=localdatadir)
         _PRF_CACHE[key] = prf
     return prf
+
+
+_MAST_PRF = 'https://archive.stsci.edu/missions/tess/models/prf_fitsfiles/'
+
+
+def local_prf_dir(sector, camera, ccd):
+    """Directory usable as TESS_PRF(localdatadir=...) for this sector, holding the MAST PRF files of the
+    camera/CCD in the package cache (catalog_tools.cache_dir); downloaded on first use. Returns None if the
+    files cannot be fetched, in which case TESS_PRF falls back to reading MAST directly."""
+    from .catalog_tools import cache_dir
+    subdir = 'Sectors4+' if sector >= 4 else 'Sectors1_2_3'
+    root = cache_dir(os.path.join('prf', subdir))
+    d = os.path.join(root, f'cam{int(camera)}_ccd{int(ccd)}')
+    os.makedirs(d, exist_ok=True)
+    if len([f for f in os.listdir(d) if f.endswith('.fits')]) >= 25:
+        return root
+    try:
+        import requests
+        from bs4 import BeautifulSoup
+        url = _MAST_PRF + ('start_s0004/' if sector >= 4 else 'start_s0001/') + f'cam{int(camera)}_ccd{int(ccd)}/'
+        page = requests.get(url, timeout=60).text
+        names = [a.get('href') for a in BeautifulSoup(page, 'html.parser').find_all('a')
+                 if a.get('href', '').endswith('.fits') and 'phot' not in a.get('href')]
+        for name in names:
+            path = os.path.join(d, os.path.basename(name))
+            if os.path.exists(path):
+                continue
+            r = requests.get(url + name, timeout=120)
+            r.raise_for_status()
+            with open(path + '.part', 'wb') as f:
+                f.write(r.content)
+            os.replace(path + '.part', path)
+    except Exception as err:
+        warnings.warn(f'could not cache the PRF files locally ({err}); reading them from MAST')
+        return None
+    return root
 
 
 def polynomial_columns(stamp_size, order):
@@ -235,16 +276,17 @@ def select_neighbours_by_controls(prf, cent, target_dxdy, candidates, stamp_size
                 controls.append(c)
     if len(controls) == 0:
         return (candidates, np.inf) if return_score else candidates
-    ctrl_cols = [prf_column(prf, cent, c[0], c[1], stamp_size)[good] for c in controls]
+    C = np.column_stack([prf_column(prf, cent, c[0], c[1], stamp_size)[good] for c in controls])
 
     def score(idx, per_control=False):
         A, _ = build_design_matrix(prf, cent, target_dxdy, [candidates[i] for i in idx], stamp_size,
                                    poly_order=poly_order, include_psf_derivatives=include_psf_derivatives)
-        A = A[good]
-        v = []
-        for cc in ctrl_cols:
-            co = np.linalg.lstsq(np.column_stack([A, cc]), D.T, rcond=None)[0][-1]
-            v.append(np.var(slow(co)))
+        # the least-squares amplitude of a control column c appended to A is r.d / r.r with r the part of c
+        # orthogonal to the columns of A, so one QR of A serves every control (no lstsq per control)
+        Q, _ = np.linalg.qr(A[good])
+        R = C - Q @ (Q.T @ C)
+        co = (R.T @ D.T) / np.sum(R * R, axis=0)[:, None]
+        v = [np.var(slow(c)) for c in co]
         return np.array(v) if per_control else float(np.sum(v))
 
     def slow(series):
@@ -319,7 +361,8 @@ def select_scene_model(prf, cent, target_dxdy, candidates, stamp_size, stamp_cub
     return best[0], best[1]
 
 
-def fit_scene_lightcurve(stamp_cube, A, prior_flux=None, prior_strength=None, clip_sigma=None, protect=None):
+def fit_scene_lightcurve(stamp_cube, A, prior_flux=None, prior_strength=None, clip_sigma=None, protect=None, pixel_err=None,
+                         weighted=True):
     """Vectorized one-shot scene solve across an entire time series.
 
     Because `A` is frame-independent (position fixed), the whole time series
@@ -339,10 +382,26 @@ def fit_scene_lightcurve(stamp_cube, A, prior_flux=None, prior_strength=None, cl
     own PRF mismatch when it is bright. Off by default (clip_sigma=None): on SN 2020fqv
     it raised the scatter and on SN 2020yzo it did not catch the misbehaving pixels.
 
-    Returns (flux, e_flux, background, coeffs) where `flux`/`e_flux` are the
-    target (column 0) flux and its formal per-frame error, and `background`
-    is the fitted per-frame amplitude of the first background column (the
-    constant term).
+    With `pixel_err` (the per-pixel flux errors of the stamps, same shape as
+    `stamp_cube`), the target error of each frame is propagated from them
+    through the linear solve, e_t^2 = sum_p (H[0, p] err[t, p])^2 with
+    H = (A^T A)^-1 A^T, so it follows the frame's own noise (scattered light,
+    exposure). Without it, one error for all frames is taken from the robust
+    temporal scatter of the pixel residuals, which also contains model misfit
+    that does not reach the flux and overestimates the error 1.5-3x.
+
+    With `weighted` (default) and `pixel_err`, every frame is solved by
+    inverse-variance weighted least squares (weights 1/err^2), which is the
+    optimal estimator for a correct model and, for the undersampled TESS PRF,
+    also the robust one: it takes the amplitude from the many sky-limited
+    pixels instead of the few Poisson-dominated core pixels where the model
+    and the frame's jitter-smeared PSF disagree most. On SN 2020yzo's field it
+    takes the 1-h precision of T 8-10 stars from 424 to 233 ppm (3x3 aperture
+    262, TESS-SPOC SAP 345), with gains at every magnitude. The per-frame
+    normal equations are batched, so the cost is small.
+
+    Returns (flux, e_flux, coeffs) where `flux`/`e_flux` are the target
+    (column 0) flux and its per-frame error.
     """
     stamp_cube = np.asarray(stamp_cube, dtype=float)
     nfr = stamp_cube.shape[0]
@@ -359,6 +418,33 @@ def fit_scene_lightcurve(stamp_cube, A, prior_flux=None, prior_strength=None, cl
     Dg = D[:, good]
     bad_frames = ~np.all(np.isfinite(Dg), axis=1)
     Dg = np.where(np.isfinite(Dg), Dg, 0.0)
+
+    if weighted and pixel_err is not None and clip_sigma is None:
+        E = np.asarray(pixel_err, dtype=float).reshape(nfr, npix)[:, good]
+        W = np.where(np.isfinite(E) & (E > 0), 1.0 / E ** 2, 0.0)
+        W[bad_frames] = 0.0
+        # batched normal equations: N_t = A^T W_t A, b_t = A^T W_t d_t
+        N = np.einsum('pi,tp,pj->tij', Ag, W, Ag)
+        b = np.einsum('pi,tp,tp->ti', Ag, W, Dg)
+        if prior_strength is not None:
+            prior_strength = np.asarray(prior_strength, dtype=float)
+            prior_flux = np.asarray(prior_flux, dtype=float)
+            if not (np.all(np.isfinite(prior_strength)) and np.all(np.isfinite(prior_flux[prior_strength != 0]))):
+                raise ValueError('fit_scene_lightcurve: prior_flux/prior_strength must be finite wherever prior_strength is nonzero.')
+            N = N + np.diag(prior_strength)[None]
+            b = b + np.where(prior_strength != 0, prior_strength * prior_flux, 0.0)[None]
+        live_t = ~bad_frames & (W.sum(axis=1) > 0)
+        coeffs = np.full((Ag.shape[1], nfr), np.nan)
+        e_flux = np.full(nfr, np.nan)
+        if live_t.any():
+            try:
+                Ninv = np.linalg.inv(N[live_t])
+            except np.linalg.LinAlgError:
+                Ninv = np.linalg.pinv(N[live_t])
+            coeffs[:, live_t] = np.einsum('tij,tj->ti', Ninv, b[live_t]).T
+            e_flux[live_t] = np.sqrt(np.maximum(Ninv[:, 0, 0], 0))
+        flux = coeffs[0]
+        return flux, e_flux, coeffs
 
     ATA = Ag.T @ Ag
     if prior_strength is not None:
@@ -405,10 +491,16 @@ def fit_scene_lightcurve(stamp_cube, A, prior_flux=None, prior_strength=None, cl
             coeffs[:, i] = np.linalg.solve(ATAi, rhsi)
 
     flux = coeffs[0]
-    resid = Dg.T - Ag @ coeffs
-    med = np.median(resid, axis=0)
-    sigma = 1.4826 * np.median(np.abs(resid - med), axis=0)
-    e_flux = sigma * np.sqrt(ATA_inv[0, 0])
+    if pixel_err is not None:
+        E = np.asarray(pixel_err, dtype=float).reshape(nfr, npix)[:, good]
+        h0 = (ATA_inv @ Ag.T)[0]                     # weights of the target amplitude on each pixel
+        e_flux = np.sqrt(np.nansum((E * h0) ** 2, axis=1))
+        e_flux[~np.isfinite(E).all(axis=1)] = np.nan
+    else:
+        resid = Dg.T - Ag @ coeffs
+        med = np.median(resid, axis=0)
+        sigma = 1.4826 * np.median(np.abs(resid - med), axis=0)
+        e_flux = sigma * np.sqrt(ATA_inv[0, 0])
     flux[bad_frames] = np.nan
     e_flux[bad_frames] = np.nan
     coeffs[:, bad_frames] = np.nan

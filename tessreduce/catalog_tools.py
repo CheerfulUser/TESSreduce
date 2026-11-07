@@ -79,6 +79,18 @@ def Get_Catalogue(ra,dec,shape, Catalog = 'gaia'):
 _GAIA_CACHE = {}
 
 
+def cache_dir(sub=None):
+	"""
+	Directory for files the package downloads once and reuses (Gaia queries, PRF models):
+	$TESSREDUCE_CACHE or ~/.tessreduce, with an optional subdirectory. Created if needed.
+	"""
+	d = os.environ.get('TESSREDUCE_CACHE', os.path.join(os.path.expanduser('~'), '.tessreduce'))
+	if sub is not None:
+		d = os.path.join(d, sub)
+	os.makedirs(d, exist_ok=True)
+	return d
+
+
 def _query_gaia(coord, rad):
 	"""
 	Gaia DR3 sources within rad of coord, with the VizieR column names used across the
@@ -89,6 +101,15 @@ def _query_gaia(coord, rad):
 	key = (round(coord.ra.deg, 5), round(coord.dec.deg, 5), round(rad.arcsec, 1))
 	if key in _GAIA_CACHE:
 		return _GAIA_CACHE[key].copy()
+	# on disk across sessions as well, so a field is only ever queried once
+	disk = os.path.join(cache_dir('gaia'), 'gaia_%.5f_%.5f_%.1f.csv' % key)
+	if os.path.exists(disk):
+		try:
+			result = pd.read_csv(disk)
+			_GAIA_CACHE[key] = result
+			return result.copy()
+		except Exception:
+			pass
 	result = None
 	try:
 		from astroquery.gaia import Gaia
@@ -113,6 +134,10 @@ def _query_gaia(coord, rad):
 			result = viz['I/355/gaiadr3'].to_pandas()
 	if result is not None:
 		_GAIA_CACHE[key] = result
+		try:
+			result.to_csv(disk, index=False)
+		except Exception:
+			pass
 		result = result.copy()
 	return result
 
