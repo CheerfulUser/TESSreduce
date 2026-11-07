@@ -328,6 +328,20 @@ cube (fast and 6-h-slow robust scatter). Q3 TR vs ZTF/ATLAS on the Fausnaugh SNe
   without kernel matching reaches ~4.7 (ftl_hbs4_test): the kernel's field-mean correction over-corrects ftl, the
   per-star resampling term is what remains.
 
+- ftl_epsf_template.py (per-frame resampled template S(+s)[PSF(phi-s)], nothing fitted per frame): model PRF halves
+  the real-star orbit-1 step (total flux T 13.5-14.5 -16659 -> -7119 ppm, brightest -31523 -> -14263; diff-path
+  static residual -13643 -> -4405). The reference ePSF (frame_psf base nodes, 2x grid) as the shape FAILS for the
+  forward model: bilinear rendering at shifted phases is inexact, per-frame templates vary by tens of percent
+  (-627464 ppm) - a rendering limitation, not physics; a smooth (spline, >=4x) empirical PSF would be needed.
+  yzo run (windows around the day-21 jitter step) separates resampling from a real PSF change.
+
+- yzo (ftl_epsf_template.py yzo): the day-21 step (-1500..-3000 ppm, d17-20.5 vs d21.5-25) is unchanged by the
+  per-frame template -> a real PSF change (jitter regime), the kernel's job; the template only addresses the
+  pointing-offset resampling (ftl, 0.31 px between orbits). Package: scene_photom.resampled_target_columns +
+  per-frame design matrices in fit_scene_lightcurve (verified identical to the shared solve); constructor /
+  scene_photometry option resample_template (default False). Decision test running: run_field_set rtemp +
+  Fausnaugh set with resample_template=True (rtemp_chain.log).
+
 ## Pending
 Decisions for Ryan: commit/push the branch (nothing committed since 1ee426d); paper text for the week's changes;
 ozstar S34 rerun with the weighted fit (needs the push); TGLC / timescale curves when MAST cooperates.

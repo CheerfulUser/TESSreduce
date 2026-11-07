@@ -149,7 +149,7 @@ class tessreduce():
 				 savename=None,quality_bitmask='default',cache_dir=None,cache=True,catalogue_path=False,
 				 shift_method='sep_core',use_error_image=False,prf_path=None,verbose=1,col_offset=0,
 				 bkg_temporal_window=501,ref_ind=None,ref_type='stack',ref_time_window=2,vector_path=None,refine_shifts=True,
-				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,create_lc=True,center_mask=True,timing=False,event_time=None):
+				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,create_lc=True,center_mask=True,timing=False,event_time=None):
 
 		"""
 		Class for extracting reduced TESS photometry around a target coordinate or event. 
@@ -269,6 +269,9 @@ class tessreduce():
 		# sources step by ~1 % of their flux when the sky crossed the threshold (SN 2020ftl S23: -10 counts at day
 		# 2.3); a single scale is neutral for the false flux and precision over the seven-field set.
 		self._high_bkg_smooth = bkg_gauss_sigma if high_bkg_smooth is None else high_bkg_smooth
+		# scene photometry: target PRF column per frame as the aligner's resampling leaves it (scene_photom.
+		# resampled_target_columns); removes the phase-dependent flux change of static stars with the frame shift
+		self._resample_template = resample_template
 		self._center_mask = center_mask
 		self.imaging = imaging
 		self.parallel = parallel
@@ -2834,7 +2837,7 @@ class tessreduce():
 		return flux, eflux
 
 
-	def scene_photometry(self,xPix,yPix,size=9,bkg_poly_order=None,snap='ref',
+	def scene_photometry(self,xPix,yPix,size=9,bkg_poly_order=None,snap='ref',resample_template=None,
 						  neighbours=True,neighbour_prior_mag_tol=0.5,
 						  include_psf_derivatives=True,diff=None):
 		"""
@@ -2883,6 +2886,10 @@ class tessreduce():
 			Add PSF spatial-derivative columns at the target position to absorb
 			sharp subtraction-residual structure from imperfect difference-image
 			alignment/kernel-matching. The default is True.
+		resample_template : bool, optional
+			Use the resampled PRF of each frame as the target column (scene_photom.resampled_target_columns): the
+			aligner's shift of the undersampled PRF changes the fitted flux of a static star by up to a few per cent
+			with the frame shift, phase-dependent per star. Defaults to the constructor's resample_template.
 		diff : bool, optional
 			If True use the already-differenced flux cube; if False add self.ref
 			back before extracting the cutout. Defaults to self.diff.
@@ -3082,6 +3089,13 @@ class tessreduce():
 		# never reject the target core: its residuals are its own PRF mismatch when bright
 		core = np.zeros((size,size),bool)
 		core[half-1:half+2,half-1:half+2] = True
+		if resample_template is None:
+			resample_template = getattr(self,'_resample_template',False)
+		if resample_template and getattr(self,'shift',None) is not None and len(self.shift) == len(cutout):
+			# the target column of each frame is the resampled PRF; the other columns are shared
+			P = sp.resampled_target_columns(prf,cent,target_dxdy,size,self.shift)
+			A = np.repeat(A[None],len(cutout),axis=0)
+			A[:,:,0] = P
 		flux, eflux, coeffs = sp.fit_scene_lightcurve(cutout,A,prior_flux=prior_flux,prior_strength=prior_strength,protect=core,pixel_err=err_cut)
 		if err_cut is None:
 			# no pixel errors: the temporal scatter of the pixel residuals includes model misfit that never reaches

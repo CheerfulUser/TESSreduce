@@ -130,6 +130,38 @@ def prf_derivative_columns(prf, cent, dx, dy, stamp_size, eps=0.01):
     return dpdx, dpdy
 
 
+def resampled_target_columns(prf, cent, dxdy, stamp_size, shifts, pad=6, step=0.01, order=5):
+    """Target PRF column of every frame as the pipeline's resampling leaves it.
+
+    Frame t was shifted by shifts[t] = [dy, dx] (order-`order` spline, mode 'nearest') before the fixed-position
+    fit, so a static star that sits at phase (dx - sx, dy - sy) in the raw frame appears as S(+s)[PRF(phase - s)],
+    not as PRF(phase): for the undersampled TESS PRF the fitted amplitude of a constant star changes by up to a few
+    per cent with the shift, in a phase-dependent way that one kernel per frame cannot remove (SN 2020ftl S23:
+    orbit 1 sits 0.31 px from the orbit-2 reference, static stars step by -2.4..+0.2 %). The column is the forward
+    model of that operation with nothing fitted per frame; it equals prf_column at zero shift. Shifts are grouped
+    to `step` px so the rendering runs once per distinct shift (~100 per sector).
+
+    Returns (n_frames, stamp_size**2).
+    """
+    from scipy.ndimage import shift as nd_shift
+    big = 2 * pad + stamp_size
+    c = (big - 1) / 2
+    sl = slice(pad, pad + stamp_size)
+    r0 = prf.locate(c + dxdy[0], c + dxdy[1], (big, big))
+    r0 = r0 / np.nansum(r0)
+    norm = r0[sl, sl].sum()
+    sh = np.nan_to_num(np.asarray(shifts, float))
+    key = np.round(sh / step).astype(int)
+    uniq, inv = np.unique(key, axis=0, return_inverse=True)
+    cols = np.empty((len(uniq), stamp_size * stamp_size))
+    for k, u in enumerate(uniq):
+        sy, sx = u * step
+        r = prf.locate(c + dxdy[0] - sx, c + dxdy[1] - sy, (big, big))
+        r = r / np.nansum(r)
+        cols[k] = (nd_shift(r, [sy, sx], mode='nearest', order=order)[sl, sl] / norm).ravel()
+    return cols[np.asarray(inv).ravel()]
+
+
 def build_design_matrix(prf, cent, target_dxdy, neighbour_dxdys, stamp_size,
                          poly_order=2, include_psf_derivatives=True,
                          derivatives_for='target'):
@@ -400,6 +432,11 @@ def fit_scene_lightcurve(stamp_cube, A, prior_flux=None, prior_strength=None, cl
     262, TESS-SPOC SAP 345), with gains at every magnitude. The per-frame
     normal equations are batched, so the cost is small.
 
+    `A` may also be a per-frame design matrix (n_frames, n_pix, M), e.g. with
+    the target column of each frame from resampled_target_columns; the
+    per-frame normal equations then cost the same and the other paths (clip,
+    unweighted) are not available.
+
     Returns (flux, e_flux, coeffs) where `flux`/`e_flux` are the target
     (column 0) flux and its per-frame error.
     """
@@ -407,25 +444,36 @@ def fit_scene_lightcurve(stamp_cube, A, prior_flux=None, prior_strength=None, cl
     nfr = stamp_cube.shape[0]
     npix = stamp_cube.shape[1] * stamp_cube.shape[2]
     D = stamp_cube.reshape(nfr, npix)
+    A = np.asarray(A, dtype=float)
+    per_frame = A.ndim == 3
 
     # frames blanked to NaN (flagged/bad frames) must not remove every pixel:
     # choose pixels from the frames that have data, return NaN for the rest
     live = np.any(np.isfinite(D), axis=1)
-    good = np.all(np.isfinite(D[live]), axis=0) & np.all(np.isfinite(A), axis=1)
-    if good.sum() < A.shape[1] + 1:
+    good = np.all(np.isfinite(D[live]), axis=0) & np.all(np.isfinite(A), axis=(0, 2) if per_frame else 1)
+    if good.sum() < A.shape[-1] + 1:
         raise RuntimeError('Too few finite pixels for scene photometry.')
-    Ag = A[good]
+    Ag = A[:, good] if per_frame else A[good]
     Dg = D[:, good]
     bad_frames = ~np.all(np.isfinite(Dg), axis=1)
     Dg = np.where(np.isfinite(Dg), Dg, 0.0)
 
-    if weighted and pixel_err is not None and clip_sigma is None:
-        E = np.asarray(pixel_err, dtype=float).reshape(nfr, npix)[:, good]
-        W = np.where(np.isfinite(E) & (E > 0), 1.0 / E ** 2, 0.0)
+    if per_frame and (clip_sigma is not None or not weighted):
+        raise ValueError('fit_scene_lightcurve: a per-frame design matrix needs the weighted solve without clipping.')
+    if per_frame or (weighted and pixel_err is not None and clip_sigma is None):
+        if pixel_err is not None:
+            E = np.asarray(pixel_err, dtype=float).reshape(nfr, npix)[:, good]
+            W = np.where(np.isfinite(E) & (E > 0), 1.0 / E ** 2, 0.0)
+        else:
+            W = np.ones_like(Dg)
         W[bad_frames] = 0.0
         # batched normal equations: N_t = A^T W_t A, b_t = A^T W_t d_t
-        N = np.einsum('pi,tp,pj->tij', Ag, W, Ag)
-        b = np.einsum('pi,tp,tp->ti', Ag, W, Dg)
+        if per_frame:
+            N = np.einsum('tpi,tp,tpj->tij', Ag, W, Ag)
+            b = np.einsum('tpi,tp,tp->ti', Ag, W, Dg)
+        else:
+            N = np.einsum('pi,tp,pj->tij', Ag, W, Ag)
+            b = np.einsum('pi,tp,tp->ti', Ag, W, Dg)
         if prior_strength is not None:
             prior_strength = np.asarray(prior_strength, dtype=float)
             prior_flux = np.asarray(prior_flux, dtype=float)
@@ -434,7 +482,7 @@ def fit_scene_lightcurve(stamp_cube, A, prior_flux=None, prior_strength=None, cl
             N = N + np.diag(prior_strength)[None]
             b = b + np.where(prior_strength != 0, prior_strength * prior_flux, 0.0)[None]
         live_t = ~bad_frames & (W.sum(axis=1) > 0)
-        coeffs = np.full((Ag.shape[1], nfr), np.nan)
+        coeffs = np.full((Ag.shape[-1], nfr), np.nan)
         e_flux = np.full(nfr, np.nan)
         if live_t.any():
             try:
