@@ -342,6 +342,12 @@ cube (fast and 6-h-slow robust scatter). Q3 TR vs ZTF/ATLAS on the Fausnaugh SNe
   scene_photometry option resample_template (default False). Decision test running: run_field_set rtemp +
   Fausnaugh set with resample_template=True (rtemp_chain.log).
 
+- DECISION: resample_template stays opt-in. Field set (compare_variants defaults rtemp; pooled 876 stars): day-scale
+  ratio median 0.986 (53 % better), 1-h 1.003, Q2 unchanged to +0.06 counts; only s57 (200 s) gains clearly
+  (faint day-scale 0.70, but bright 1.14). Fausnaugh set neutral (8/12 marginally better, ftl 8.21 -> 8.61). The
+  pointing-offset term is real but small in most sectors and the model-PRF forward model is only half right, so the
+  day-scale budget is set elsewhere (PSF regime changes, background).
+
 ## Pending
 Decisions for Ryan: commit/push the branch (nothing committed since 1ee426d); paper text for the week's changes;
 ozstar S34 rerun with the weighted fit (needs the push); TGLC / timescale curves when MAST cooperates.
