@@ -149,7 +149,7 @@ class tessreduce():
 				 savename=None,quality_bitmask='default',cache_dir=None,cache=True,catalogue_path=False,
 				 shift_method='sep_core',use_error_image=False,prf_path=None,verbose=1,col_offset=0,
 				 bkg_temporal_window=501,ref_ind=None,ref_type='stack',ref_time_window=2,vector_path=None,refine_shifts=True,
-				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=False,create_lc=True,center_mask=True,timing=False,event_time=None):
+				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=True,create_lc=True,center_mask=True,timing=False,event_time=None):
 
 		"""
 		Class for extracting reduced TESS photometry around a target coordinate or event. 
@@ -275,6 +275,8 @@ class tessreduce():
 		self._kernel_min_ref = kernel_min_ref
 		self._kernel_radius = kernel_radius
 		self._kernel_ridge = kernel_ridge
+		# flux-conserving kernel (sum = 1) by default: TESS has no transparency changes, and a free kernel sum
+		# carries the field mean of per-star resampling errors into the static light at every position
 		self._kernel_conserve = kernel_conserve
 		self._center_mask = center_mask
 		self.imaging = imaging

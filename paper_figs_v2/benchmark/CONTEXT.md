@@ -40,7 +40,7 @@ entry is SUPERSEDED by the default below, pending the retest of its failure case
 2. Per-pixel error propagation (scene_pixel_err=True): formal/measured 2.46 (expect 2.45). E2.
 3. Matched-filter source hunt restricted to uncatalogued peaks (sourcehunt_method='matched'): injections >= 80
    counts hunted in 100 % of frames, paired Q2 1.000/1.003 vs legacy. Q5.
-4. Kernel matching per frame (kernel_match=True, 5 px, no smoothing) for the DIFFERENCE path; stars on the
+4. Kernel matching per frame (kernel_match=True, 5 px, no smoothing, FLUX-CONSERVING sum = 1 since 9 Nov) for the DIFFERENCE path; stars on the
    pre-kernel frames (star_frames='nokernel'): yzo day-21 static-star step +2979 -> -171 ppm; Fausnaugh set 9/12
    better early rms (bqr/jjf worse, attributed); ftl over-corrected (+2200..+4500 ppm static residual in orbit 1:
    the kernel removes the field mean of a per-star, phase-dependent resampling term). NOT yet retested on the
@@ -397,6 +397,14 @@ regime changes (yzo day 21: kernel handles the field mean), faint-star backgroun
   0.24 -> 0.85 lc units, no kernel 3.89); adw 1.01 -> 0.99; cdj/ghq unchanged; fqv unchanged (6.81). Smoothing on
   top of sum=1 hurts (fqv 8.4, ftl 2.8). Candidate default: field set + Fausnaugh set with kernel_conserve=True
   running (conserve_chain.log).
+
+- ADOPTED kernel_conserve=True (default, 2026-11-09). Field set vs defaults: Q2 false flux better or equal in every
+  field (cdj fast 1.93 -> 1.20, slow 1.63 -> 0.93; toi519 slow 1.12 -> 0.94; s32 0.51 -> 0.47; s57 0.61 -> 0.58;
+  yzo/s43/s67 within 0.02), star precision unaffected (stars on the pre-kernel frames). Fausnaugh set (ISIS units):
+  ftl 8.21 -> 6.80 (ISIS 6.54), jjf 3.81 -> 3.65, dgc 0.95 -> 0.69; worse axk 1.13 -> 1.27, kyx 2.33 -> 2.57, zr
+  0.52 -> 0.56, bqr (non-detection) shape 15 -> 26 %; 5/12 better. Six cases: ftl/yzo static residuals 4x smaller,
+  adw better, ghq/cdj/fqv unchanged. Physically justified (no transparency changes); the SN mix is noted as a
+  watch item for the kyx/axk fields.
 
 ## Pending
 Decisions for Ryan: commit/push the branch (nothing committed since 1ee426d); paper text for the week's changes;
