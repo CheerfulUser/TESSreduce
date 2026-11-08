@@ -388,6 +388,16 @@ regime changes (yzo day 21: kernel handles the field mean), faint-star backgroun
   on ghq) does not transfer to a per-frame unsmoothed linear kernel. The fqv scatter cost of the kernel default
   (4.80 -> 6.75 detrended) stands unresolved.
 
+- Kernel regularisation (kernel_variants_six.py, 2026-11-09; logs kernel_ridge_six.log, kernel_conserve_six.log):
+  ridge toward the identity (fraction of the median normal-matrix diagonal) switches the kernel off at any strength
+  >= 0.3 (yzo step and ghq bump return) -> not a middle ground at that scaling. Temporal smoothing 37 keeps the step
+  corrections, ghq 2.72 -> 2.57, fqv unchanged (its cost is a slow systematic, not noise). FLUX-CONSERVING kernel
+  (sum = 1, match_kernels(conserve=True), constructor kernel_conserve): ftl static orbit-1 residual +4678 -> +1162
+  ppm and early 8-h rms 2.02 -> 0.56 (no kernel 1.88); yzo static-star day-21 step -547 -> -162 ppm (SN diff step
+  0.24 -> 0.85 lc units, no kernel 3.89); adw 1.01 -> 0.99; cdj/ghq unchanged; fqv unchanged (6.81). Smoothing on
+  top of sum=1 hurts (fqv 8.4, ftl 2.8). Candidate default: field set + Fausnaugh set with kernel_conserve=True
+  running (conserve_chain.log).
+
 ## Pending
 Decisions for Ryan: commit/push the branch (nothing committed since 1ee426d); paper text for the week's changes;
 ozstar S34 rerun with the weighted fit (needs the push); TGLC / timescale curves when MAST cooperates.

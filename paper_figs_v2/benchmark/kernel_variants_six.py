@@ -15,8 +15,8 @@ from compare_targets_v2 import stats, VEC
 from fausnaugh_retest import bin8
 from fields import FIELDS
 from eval_reduction import EDGE
-VARIANTS = [('no kernel', None), ('all catalogue px (default)', dict()), ('min_ref 100', dict(min_ref=100)), ('min_ref 300', dict(min_ref=300)),
-            ('min_ref 1000', dict(min_ref=1000)), ('radius 25', dict(radius=25)), ('radius 25 + min_ref 300', dict(radius=25, min_ref=300))]
+VARIANTS = [('no kernel', None), ('all catalogue px (default)', dict()), ('sum=1', dict(conserve=True)), ('sum=1 + smooth 13', dict(conserve=True, smooth=13)),
+            ('sum=1 + smooth 37', dict(conserve=True, smooth=37)), ('smooth 37', dict(smooth=37))]
 def build(name):
     kw = dict(calibrate=False, plot=False, verbose=0, vector_path=VEC, quality_bitmask='default', kernel_match=False)
     with contextlib.redirect_stdout(io.StringIO()):

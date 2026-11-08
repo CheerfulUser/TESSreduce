@@ -15,7 +15,7 @@ def _shifted(reference, size):
 	return out
 
 
-def match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None, smooth=1, segments=None):
+def match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None, smooth=1, segments=None, ridge=0.0, conserve=False):
 	"""
 	Delta-function basis kernel matching (Bramich 2008). For each frame the kernel K and a constant b minimise
 	sum w (image - reference*K - b)^2 over the fit pixels, which is linear in the size*size kernel values.
@@ -40,6 +40,15 @@ def match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None, smoo
 		start), so the per-frame kernels can be averaged against their noise without losing a step. 1 = none.
 	segments : int array (n,), optional
 		Segment label per frame (e.g. orbits); the smoothing never crosses a boundary.
+	ridge : float, optional
+		Ridge toward the identity kernel (delta at the centre, free background), as a fraction of the median
+		diagonal of the normal matrix: the kernel only departs from 'no change' where the pixels demand it, which
+		limits the noise a per-frame 25-parameter fit injects. 0 = none.
+	conserve : bool, optional
+		Constrain the kernel sum to 1 (flux conservation, the Alard & Lupton convention with no photometric
+		scaling): TESS has no transparency changes, so a kernel sum != 1 is the field-mean of per-star
+		phase-dependent resampling errors (SN 2020ftl: 0.995), and scaling the static light at the target by it
+		puts a slow residual into the difference (host-dominated SN 2020fqv). The default is False.
 
 	Returns
 	-------
@@ -58,21 +67,41 @@ def match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None, smoo
 	Aw = A * sw[:, None]
 	Y = images[:, pix].T
 	n = len(images)
+	if ridge and ridge > 0:
+		# augmented rows: sqrt(lam) (K - delta) = 0 for the kernel columns, nothing on the background column
+		lam = ridge * np.median(np.einsum('pi,pi->i', Aw, Aw)[:-1])
+		R = np.zeros((size * size, A.shape[1]))
+		R[np.arange(size * size), np.arange(size * size)] = np.sqrt(lam)
+		delta = np.zeros(size * size)
+		delta[(size * size) // 2] = np.sqrt(lam)
+		Aw = np.vstack([Aw, R])
+		Y = np.vstack([Y, np.repeat(delta[:, None], n, axis=1)])
+		sw = np.r_[sw, np.ones(size * size)]
+		pad = size * size
+	else:
+		pad = 0
+	if conserve:
+		# heavy equality row: sum of the kernel values = 1
+		w_sum = 1e3 * np.sqrt(np.median(np.einsum('pi,pi->i', Aw[:Aw.shape[0] - pad], Aw[:Aw.shape[0] - pad])[:-1]))
+		row = np.zeros(A.shape[1]); row[:-1] = w_sum
+		Aw = np.vstack([Aw, row]); Y = np.vstack([Y, np.full((1, n), w_sum)]); sw = np.r_[sw, 1.0]; pad += 1
 	coef = np.full((n, A.shape[1]), np.nan)
 	good = np.all(np.isfinite(Y), axis=0)
 	if good.any():
 		coef[good] = np.linalg.lstsq(Aw, Y[:, good] * sw[:, None], rcond=None)[0].T
 	for i in np.where(~good)[0]:
 		ok = np.isfinite(Y[:, i])
-		if ok.sum() > 3 * A.shape[1]:
+		if ok.sum() - pad > 3 * A.shape[1]:
 			coef[i] = np.linalg.lstsq(Aw[ok], Y[ok, i] * sw[ok], rcond=None)[0]
-	# one clipping pass, frame by frame, only for frames with outlying fit pixels
-	res = (Y - A @ np.nan_to_num(coef).T) * sw[:, None]
+	# one clipping pass, frame by frame, only for frames with outlying fit pixels (augmented rows never clipped)
+	npx = Y.shape[0] - pad
+	res = (Y[:npx] - A @ np.nan_to_num(coef).T) * sw[:npx, None]
 	sig = 1.4826 * np.nanmedian(np.abs(res), axis=0)
 	bad = np.abs(res) > clip * sig
+	bad = np.vstack([bad, np.zeros((pad, n), bool)])
 	for i in np.where(bad.any(axis=0) & np.isfinite(coef).all(axis=1))[0]:
 		ok = np.isfinite(Y[:, i]) & ~bad[:, i]
-		if ok.sum() > 3 * A.shape[1]:
+		if ok.sum() - pad > 3 * A.shape[1]:
 			coef[i] = np.linalg.lstsq(Aw[ok], Y[ok, i] * sw[ok], rcond=None)[0]
 	if smooth and smooth > 1:
 		from scipy.ndimage import median_filter

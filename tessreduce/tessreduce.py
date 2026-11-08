@@ -149,7 +149,7 @@ class tessreduce():
 				 savename=None,quality_bitmask='default',cache_dir=None,cache=True,catalogue_path=False,
 				 shift_method='sep_core',use_error_image=False,prf_path=None,verbose=1,col_offset=0,
 				 bkg_temporal_window=501,ref_ind=None,ref_type='stack',ref_time_window=2,vector_path=None,refine_shifts=True,
-				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,create_lc=True,center_mask=True,timing=False,event_time=None):
+				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=False,create_lc=True,center_mask=True,timing=False,event_time=None):
 
 		"""
 		Class for extracting reduced TESS photometry around a target coordinate or event. 
@@ -274,6 +274,8 @@ class tessreduce():
 		self._resample_template = resample_template
 		self._kernel_min_ref = kernel_min_ref
 		self._kernel_radius = kernel_radius
+		self._kernel_ridge = kernel_ridge
+		self._kernel_conserve = kernel_conserve
 		self._center_mask = center_mask
 		self.imaging = imaging
 		self.parallel = parallel
@@ -3377,7 +3379,7 @@ class tessreduce():
 			orbs, counts = np.unique(segments, return_counts=True)
 			print(f'Orbit ref subtraction: {dict(zip(orbs, counts))} frames per orbit')
 
-	def kernel_matching(self,size=None,diff=True,target_radius=4,smooth=None,min_ref=None,radius=None):
+	def kernel_matching(self,size=None,diff=True,target_radius=4,smooth=None,min_ref=None,radius=None,ridge=None,conserve=None):
 		"""
 		Match the reference PSF to each frame with a delta-function basis kernel (Bramich 2008) and re-subtract.
 		The kernel is fitted on source pixels in the reference, excluding the target and the strap columns, so
@@ -3402,6 +3404,8 @@ class tessreduce():
 		from .delta_function_fitting import match_kernels
 		min_ref = getattr(self,'_kernel_min_ref',0) if min_ref is None else min_ref
 		radius = getattr(self,'_kernel_radius',None) if radius is None else radius
+		ridge = getattr(self,'_kernel_ridge',0.0) if ridge is None else ridge
+		conserve = getattr(self,'_kernel_conserve',False) if conserve is None else conserve
 		size = self._kernel_size if size is None else size
 		smooth = self._kernel_smooth if smooth is None else smooth
 		images = self.flux + self.ref if diff else deepcopy(self.flux)
@@ -3420,7 +3424,7 @@ class tessreduce():
 			fit_pix &= np.hypot(xx - float(x), yy - float(y)) <= radius
 		if fit_pix.sum() < 3 * size * size:
 			raise RuntimeError(f'kernel_matching: only {fit_pix.sum()} fit pixels (min_ref={min_ref}, radius={radius})')
-		d, kernel, bkg = match_kernels(images, self.ref, fit_pix, size=size, smooth=smooth, segments=segments)
+		d, kernel, bkg = match_kernels(images, self.ref, fit_pix, size=size, smooth=smooth, segments=segments, ridge=ridge, conserve=conserve)
 		self.delta_kernel = kernel
 		self.kernel_bkg = bkg
 		self.flux = d if diff else d + self.ref
