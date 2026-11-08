@@ -32,7 +32,30 @@ cube (fast and 6-h-slow robust scatter). Q3 TR vs ZTF/ATLAS on the Fausnaugh SNe
 - Cutouts: yzo `~/.lightkurve/cache/tesscut/tess-s0031-4-3_100.883958_-72.590369_90x90_astrocut.fits`,
   TOI-519 `tess-s0061-2-3_124.606950_-19.662917_90x90_astrocut.fits`.
 
-## Package changes on the branch (uncommitted)
+## Current defaults changed on this branch (evidence; commits af27aa1, 9d40d09, b3fff6a; summary 2026-11-08)
+Read with ../../../../writting/tessreduce_v2__ApJ_/CONTEXT.md (paper context; its 29 Oct "kernel matching parked"
+entry is SUPERSEDED by the default below, pending the retest of its failure cases fqv/ghq/adw/cdj recorded there).
+1. Weighted scene fit (inverse-variance per frame from the TPF error image): yzo T 8-10 434 -> 253 ppm, TOI-519
+   TR/PDCSAP 1.36 -> 1.06; Q2 unchanged on yzo, toi519 slow 0.55 -> 0.87 counts (watch). E13.
+2. Per-pixel error propagation (scene_pixel_err=True): formal/measured 2.46 (expect 2.45). E2.
+3. Matched-filter source hunt restricted to uncatalogued peaks (sourcehunt_method='matched'): injections >= 80
+   counts hunted in 100 % of frames, paired Q2 1.000/1.003 vs legacy. Q5.
+4. Kernel matching per frame (kernel_match=True, 5 px, no smoothing) for the DIFFERENCE path; stars on the
+   pre-kernel frames (star_frames='nokernel'): yzo day-21 static-star step +2979 -> -171 ppm; Fausnaugh set 9/12
+   better early rms (bqr/jjf worse, attributed); ftl over-corrected (+2200..+4500 ppm static residual in orbit 1:
+   the kernel removes the field mean of a per-star, phase-dependent resampling term). NOT yet retested on the
+   29 Oct failure cases (fqv step, ghq bump, adw, cdj) -> retest_parked_targets.py.
+5. Scattered-light frame flags lc_flags (mission Straylight bits, sky > 10x median); default bitmask kept.
+6. Single pass-2 background smoothing scale (high_bkg_smooth=None = bkg_gauss_sigma): ftl step -9.7 -> -0.6
+   counts, early rms 12.1 -> 8.2 ISIS units; neutral on 7 fields (Q2 within 0.07 counts).
+7. Speed (bit-identical): griddata weights once per mask, QR control scoring, Gaia/PRF caches; yzo 66 -> 39 s.
+Opt-in only (tested, not default): cotrend (field vector), resample_template (pooled day-scale 0.986, neutral),
+phot_method 'epsf'/'direct' (worse everywhere), event_time reference (Ryan: a workaround), star_frames='kernel'
+(day-scale 1001 -> 620 at a 1-h cost 251 -> 293), kernel_smooth > 1 (worse at 1 h).
+Known, unresolved: per-star resampling bias with inter-orbit pointing offsets (ftl: up to 2.4 %), the real PSF
+regime changes (yzo day 21: kernel handles the field mean), faint-star background leakage in high scattered light.
+
+## Package changes on the branch (committed af27aa1; this section is the 7 Nov speed record)
 - S1 `helpers.LinearBackgroundInterpolator` + `smooth_bkg_cube` (griddata weights once per mask); used by
   `background()`; identical to Smooth_bkg to 4e-14.
 - S2 `scene_photom.select_neighbours_by_controls.score`: QR projection instead of lstsq per control (1e-9 rel).
@@ -347,6 +370,13 @@ cube (fast and 6-h-slow robust scatter). Q3 TR vs ZTF/ATLAS on the Fausnaugh SNe
   (faint day-scale 0.70, but bright 1.14). Fausnaugh set neutral (8/12 marginally better, ftl 8.21 -> 8.61). The
   pointing-offset term is real but small in most sectors and the model-PRF forward model is only half right, so the
   day-scale budget is set elsewhere (PSF regime changes, background).
+
+- Retest of the 29 Oct kernel failure cases (benchmark/retest_parked_targets.py, 2026-11-09; pre-explosion rms in
+  e/s, 29 Oct / branch kernel on / branch kernel off): fqv 4.79 / 7.06 / 4.80 (gap step -4.92 / -3.47 / +0.59),
+  ghq 2.32 / 2.72 / 2.53 (bump +6.09 / +1.90 / +7.70), adw 1.15 / 1.01 / 1.08, cdj 1.21 / 1.02 / 1.07. The kernel
+  removes the ghq bump and the yzo step and helps adw/cdj, but costs fqv 47 % and ghq 8 % in pre-explosion scatter
+  -> the default is a trade, not a clean win; the October lessons (fit on bright-source pixels only, local kernel,
+  sharper reference) are the untested route to both. Kernel default kept pending Ryan's call.
 
 ## Pending
 Decisions for Ryan: commit/push the branch (nothing committed since 1ee426d); paper text for the week's changes;
