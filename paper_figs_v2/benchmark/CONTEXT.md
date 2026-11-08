@@ -378,6 +378,16 @@ regime changes (yzo day 21: kernel handles the field mean), faint-star backgroun
   -> the default is a trade, not a clean win; the October lessons (fit on bright-source pixels only, local kernel,
   sharper reference) are the untested route to both. Kernel default kept pending Ryan's call.
 
+- Kernel pixel selection (kernel_variants_six.py, 2026-11-09; options kernel_min_ref / kernel_radius added to
+  kernel_matching, defaults 0 / None): on 90x90 cutouts the bright-pixel and local fits are under-constrained
+  (41-240 pixels for 26 kernel parameters) and inject scatter: fqv min_ref 100 pre rms 18.0, radius 25 20.3
+  (default 7.06, none 7.25/4.80 detrended); min_ref 300 gives fqv 7.36/4.89 but step -5.06; ghq min_ref 100 bump
+  +9.3 (default +1.9); cdj radius 25 1.77 (default 1.02); yzo all variants remove the day-21 step; ftl radius 25
+  best early rms (1.37 vs 1.88 none / 2.02 default) but static residual still +2062 ppm. No variant beats the
+  all-catalogue-pixel fit across the six cases -> defaults unchanged; the October local-kernel result (27 sources
+  on ghq) does not transfer to a per-frame unsmoothed linear kernel. The fqv scatter cost of the kernel default
+  (4.80 -> 6.75 detrended) stands unresolved.
+
 ## Pending
 Decisions for Ryan: commit/push the branch (nothing committed since 1ee426d); paper text for the week's changes;
 ozstar S34 rerun with the weighted fit (needs the push); TGLC / timescale curves when MAST cooperates.
