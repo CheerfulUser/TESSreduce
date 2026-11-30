@@ -1828,7 +1828,7 @@ class tessreduce():
 					shifted[i] = _shift_one(shifted[i], self.shift[i])
 				self.flux = shifted
 		
-	def residual_shifts(self,min_ref=500,half=2,exclude_radius=6,max_sources=200):
+	def residual_shifts(self,min_ref=500,half=2,exclude_radius=6,max_sources=200,sat_frac=0.7):
 		"""
 		Per-frame residual translation of the difference images, shared by every bright
 		compact source. Each source stamp of the difference cube is modelled as
@@ -1848,6 +1848,9 @@ class tessreduce():
 		max_sources : int, optional
 			Maximum number of sources used, the brightest by reference peak (a cap keeps the solve cheap in
 			crowded fields). The default is 200.
+		sat_frac : float, optional
+			Peaks above this fraction of the reference maximum are left out (saturated or bleeding stars would
+			otherwise lead the brightest-first selection). The default is 0.7, as in the aligner.
 
 		Returns
 		-------
@@ -1860,7 +1863,8 @@ class tessreduce():
 		ys, xs = np.where((ref == maximum_filter(ref,7)) & (ref > min_ref))
 		tx, ty = [float(np.ravel(v)[0]) for v in self.wcs.all_world2pix(self.ra,self.dec,0)]
 		ok = ((ys > half + 2) & (xs > half + 2) & (ys < ref.shape[0] - half - 3) &
-			  (xs < ref.shape[1] - half - 3) & (np.hypot(xs - tx,ys - ty) > exclude_radius))
+			  (xs < ref.shape[1] - half - 3) & (np.hypot(xs - tx,ys - ty) > exclude_radius) &
+			  (ref[ys,xs] < sat_frac * np.nanmax(ref)))
 		e = np.full((len(self.flux),2),np.nan)
 		if ok.sum() < 3:
 			return e

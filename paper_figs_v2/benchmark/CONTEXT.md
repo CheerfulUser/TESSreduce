@@ -412,6 +412,11 @@ regime changes (yzo day 21: kernel handles the field mean), faint-star backgroun
   solve; yzo shifts/Q1/Q2 identical). James's #51 (random-200 cap + joblib chunks on residual_shifts, targeted at
   main from old dev) is superseded by this; still open pending Ryan's word on closing it. No crediting in code.
 
+- residual_shifts robustness (residual_shifts_robustness.py, TOI-519 10,654 frames): 67 peaks qualify on a 90x90
+  cut, so the 200 cap never acts there; brightest-200, random-200 and uncapped shifts identical (99th pct 0.0000 px,
+  rms 0.0011); batched solve 0.1 s vs 1.1 s for one lstsq per frame in joblib chunks on 18 cores. Saturated peaks
+  (> 0.7 x reference max, the aligner's convention) excluded from the brightest-first selection (sat_frac). Kept.
+
 ## Pending
 Decisions for Ryan: commit/push the branch (nothing committed since 1ee426d); paper text for the week's changes;
 ozstar S34 rerun with the weighted fit (needs the push); TGLC / timescale curves when MAST cooperates.
