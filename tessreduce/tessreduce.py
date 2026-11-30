@@ -1758,7 +1758,7 @@ class tessreduce():
 					shifted[i] = _shift_one(shifted[i], self.shift[i])
 				self.flux = shifted
 		
-	def residual_shifts(self,min_ref=500,half=2,exclude_radius=6):
+	def residual_shifts(self,min_ref=500,half=2,exclude_radius=6,max_sources=200):
 		"""
 		Per-frame residual translation of the difference images, shared by every bright
 		compact source. Each source stamp of the difference cube is modelled as
@@ -1775,12 +1775,15 @@ class tessreduce():
 			Half-width of each source stamp. The default is 2.
 		exclude_radius : float, optional
 			Sources within this many pixels of the target are not used. The default is 6.
+		max_sources : int, optional
+			Maximum number of sources used; a random subset is drawn if more qualify. The default is 200.
 
 		Returns
 		-------
 		e : np.array
 			(n_frames, 2) residual (ex, ey) in pixels, NaN where it could not be measured.
 		"""
+		from .helpers import _residual_shift_chunk
 		from scipy.ndimage import maximum_filter
 		ref = np.nan_to_num(self.ref)
 		gy, gx = np.gradient(ref)
@@ -1793,17 +1796,25 @@ class tessreduce():
 			return e
 		pix = np.zeros(ref.shape,bool)
 		lab = np.zeros(ref.shape,int)
-		for k,(y,x) in enumerate(zip(ys[ok],xs[ok])):
+		ys, xs = ys[ok], xs[ok]
+		if len(ys) > max_sources:
+			# a random subset keeps the solve cheap in crowded fields; fixed seed for reproducibility
+			pick = np.random.default_rng(0).choice(len(ys),max_sources,replace=False)
+			ys, xs = ys[pick], xs[pick]
+		for k,(y,x) in enumerate(zip(ys,xs)):
 			pix[y-half:y+half+1,x-half:x+half+1] = True
 			lab[y-half:y+half+1,x-half:x+half+1] = k
 		# each stamp gets its own constant; the translation is shared
-		A = np.column_stack([-gx[pix],-gy[pix],np.eye(ok.sum())[lab[pix]]])
-		for i in range(len(self.flux)):
-			d = self.flux[i][pix]
-			f = np.isfinite(d)
-			if f.sum() > 10 * ok.sum():
-				e[i] = np.linalg.lstsq(A[f],d[f],rcond=None)[0][:2]
-		return e
+		A = np.column_stack([-gx[pix],-gy[pix],np.eye(len(ys))[lab[pix]]])
+		stamps = self.flux[:,pix]
+		nchunk = max(1,min(len(stamps),self.num_cores * 4)) if self.parallel else 1
+		chunks = np.array_split(np.arange(len(stamps)),nchunk)
+		if self.parallel:
+			res = Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(
+				delayed(_residual_shift_chunk)(A,stamps[c]) for c in chunks)
+		else:
+			res = [_residual_shift_chunk(A,stamps[c]) for c in chunks]
+		return np.vstack(res)
 
 	def bin_data(self,lc=None,time_bin=6/24,frames = None):
 		"""

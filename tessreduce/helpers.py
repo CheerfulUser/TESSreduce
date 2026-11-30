@@ -171,6 +171,16 @@ def _shift_one(frame, s):
 		return shift(frame, [s[0], s[1]], mode='nearest', order=5)
 	return frame
 
+def _residual_shift_chunk(A, frames, min_frac=10):
+	"""Solve the shared-translation least squares for a chunk of stamp vectors; NaN rows where unmeasurable."""
+	n_src = A.shape[1] - 2
+	out = np.full((len(frames), 2), np.nan)
+	for i, d in enumerate(frames):
+		f = np.isfinite(d)
+		if f.sum() > min_frac * n_src:
+			out[i] = np.linalg.lstsq(A[f], d[f], rcond=None)[0][:2]
+	return out
+
 def _shift_ref_one(ref, frame_for_check, s):
 	if np.nansum(abs(frame_for_check)) > 0:
 		return shift(ref, [-s[1], -s[0]], mode='nearest', order=5)
