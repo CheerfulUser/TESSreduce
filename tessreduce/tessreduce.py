@@ -149,7 +149,7 @@ class tessreduce():
 				 savename=None,quality_bitmask='default',cache_dir=None,cache=True,catalogue_path=False,
 				 shift_method='sep_core',use_error_image=False,prf_path=None,verbose=1,col_offset=0,
 				 bkg_temporal_window=501,ref_ind=None,ref_type='stack',ref_time_window=2,vector_path=None,refine_shifts=True,
-				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=True,create_lc=True,center_mask=True,timing=False,event_time=None):
+				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=True,align_max_sources=200,create_lc=True,center_mask=True,timing=False,event_time=None):
 
 		"""
 		Class for extracting reduced TESS photometry around a target coordinate or event. 
@@ -278,6 +278,7 @@ class tessreduce():
 		# flux-conserving kernel (sum = 1) by default: TESS has no transparency changes, and a free kernel sum
 		# carries the field mean of per-star resampling errors into the static light at every position
 		self._kernel_conserve = kernel_conserve
+		self._align_max_sources = align_max_sources
 		self._center_mask = center_mask
 		self.imaging = imaging
 		self.parallel = parallel
@@ -1815,7 +1816,7 @@ class tessreduce():
 					shifted[i] = _shift_one(shifted[i], self.shift[i])
 				self.flux = shifted
 		
-	def residual_shifts(self,min_ref=500,half=2,exclude_radius=6):
+	def residual_shifts(self,min_ref=500,half=2,exclude_radius=6,max_sources=200):
 		"""
 		Per-frame residual translation of the difference images, shared by every bright
 		compact source. Each source stamp of the difference cube is modelled as
@@ -1832,6 +1833,9 @@ class tessreduce():
 			Half-width of each source stamp. The default is 2.
 		exclude_radius : float, optional
 			Sources within this many pixels of the target are not used. The default is 6.
+		max_sources : int, optional
+			Maximum number of sources used, the brightest by reference peak (a cap keeps the solve cheap in
+			crowded fields). The default is 200.
 
 		Returns
 		-------
@@ -1850,16 +1854,26 @@ class tessreduce():
 			return e
 		pix = np.zeros(ref.shape,bool)
 		lab = np.zeros(ref.shape,int)
-		for k,(y,x) in enumerate(zip(ys[ok],xs[ok])):
+		ys, xs = ys[ok], xs[ok]
+		if max_sources is not None and len(ys) > max_sources:
+			keep = np.argsort(ref[ys,xs])[::-1][:max_sources]
+			ys, xs = ys[keep], xs[keep]
+		ok = np.ones(len(ys),bool)
+		for k,(y,x) in enumerate(zip(ys,xs)):
 			pix[y-half:y+half+1,x-half:x+half+1] = True
 			lab[y-half:y+half+1,x-half:x+half+1] = k
 		# each stamp gets its own constant; the translation is shared
 		A = np.column_stack([-gx[pix],-gy[pix],np.eye(ok.sum())[lab[pix]]])
-		for i in range(len(self.flux)):
-			d = self.flux[i][pix]
-			f = np.isfinite(d)
+		D = np.asarray(self.flux)[:,pix]
+		fin = np.isfinite(D)
+		full = fin.all(axis=1)
+		# the design matrix is shared, so every frame without missing pixels is one matrix product
+		if full.any():
+			e[full] = (np.linalg.pinv(A) @ D[full].T)[:2].T
+		for i in np.flatnonzero(~full):
+			f = fin[i]
 			if f.sum() > 10 * ok.sum():
-				e[i] = np.linalg.lstsq(A[f],d[f],rcond=None)[0][:2]
+				e[i] = np.linalg.lstsq(A[f],D[i][f],rcond=None)[0][:2]
 		return e
 
 	def bin_data(self,lc=None,time_bin=6/24,frames = None):
@@ -3586,7 +3600,7 @@ class tessreduce():
 				elif self._shift_method == 'sep_core':
 					from .sep_aligner import SepAligner
 					try:
-						aligner = SepAligner.from_tessreduce(self)
+						aligner = SepAligner.from_tessreduce(self, max_sources=self._align_max_sources)
 						aligner.run(verbose=self._joblib_verbose)
 						if self._smooth_motion:
 							aligner.smooth_shift(time=self.mjd,
