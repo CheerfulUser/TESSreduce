@@ -148,7 +148,7 @@ class tessreduce():
 				 phot_method='scene',imaging=False,parallel=True,num_cores=-1,backend='loky',diagnostic_plot=False,plot=True,
 				 savename=None,quality_bitmask='default',cache_dir=None,cache=True,catalogue_path=False,
 				 shift_method='sep_core',use_error_image=False,prf_path=None,verbose=1,col_offset=0,
-				 bkg_temporal_window=501,ref_ind=None,ref_type='stack',ref_time_window=2,vector_path=None,refine_shifts=True,
+				 bkg_temporal_window=501,ref_ind=None,ref_type='stack',ref_time_window=2,ref_image=None,vector_path=None,refine_shifts=True,
 				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=True,align_max_sources=200,create_lc=True,center_mask=True,timing=False,event_time=None):
 
 		"""
@@ -302,6 +302,9 @@ class tessreduce():
 		self._bkg_temporal_window = bkg_temporal_window
 		self._force_ref_ind = ref_ind
 		self._event_time = event_time
+		# a reference image to use instead of making one (e.g. an earlier orbit's saved reference, so a new orbit
+		# is aligned to and subtracted against the same image): skips the reference frame / stack
+		self._ref_image = None if ref_image is None else np.array(strip_units(ref_image),dtype=float)
 		self._ref_type = ref_type
 		self._ref_time_window = ref_time_window
 		self._min_ref_frames = 100		# stack_ref's fallback when no usable frame is within ref_time_window
@@ -453,8 +456,8 @@ class tessreduce():
 			if self.sector is None:	# obviously need the sector
 				m = 'If flux is given, the sector must also be given.'
 				raise ValueError(m)
-			if self._force_ref_ind is None:		# this is because we dont have the quality flags anymore, so can't get a good ref easily
-				m = 'If flux is given, the reference frame index must also be given.'
+			if (self._force_ref_ind is None) & (self._ref_image is None):		# this is because we dont have the quality flags anymore, so can't get a good ref easily
+				m = 'If flux is given, the reference frame index (ref_ind) or a reference image (ref_image) must also be given.'
 				raise ValueError(m)
 			if self.camera is None:
 				m = 'If flux is given, the camera must also be given.'
@@ -1579,6 +1582,27 @@ class tessreduce():
 			self.ref = reference 
 			self.ref_ind = ref_ind
 			# self.flux -= base
+
+		if self._ref_image is not None:
+			# align to the given reference; ref_ind (chosen as above) is only kept for the photometry helpers
+			if self._ref_image.shape != data.shape[1:]:
+				m = f'ref_image has shape {self._ref_image.shape}, but the frames are {data.shape[1:]}.'
+				raise ValueError(m)
+			self.ref = deepcopy(self._ref_image)
+
+	def _diff_reference(self):
+		"""
+		Set self.ref for the difference images: the given ref_image, else the ref_ind frame ('single') or a
+		stack of the aligned frames near it ('stack'); then offset so its 1st percentile is zero (a no-op for a
+		ref_image saved after this offset).
+		"""
+		if self._ref_image is not None:
+			self.ref = deepcopy(self._ref_image)
+		elif self._ref_type.lower() == 'single':
+			self.ref = deepcopy(self.flux[self.ref_ind])
+		elif self._ref_type.lower() == 'stack':
+			self.stack_ref()
+		self.ref -= np.nanpercentile(self.ref, 1)
 
 	def stack_ref(self,time_restriction=None):
 		if time_restriction is None:
@@ -3683,11 +3707,7 @@ class tessreduce():
 					self.flux += test_seed
 				self.flux[_bad_frames] = np.nan
 				# subtract reference
-				if self._ref_type.lower() == 'single':
-					self.ref = deepcopy(self.flux[self.ref_ind])
-				elif self._ref_type.lower() == 'stack':
-					self.stack_ref()
-				self.ref -= np.nanpercentile(self.ref, 1)
+				self._diff_reference()
 				self.flux -= self.ref
 
 				if self.align and self._refine_shifts:
@@ -3710,11 +3730,7 @@ class tessreduce():
 						if test_seed is not None:
 							self.flux += test_seed
 						self.flux[_bad_frames] = np.nan
-						if self._ref_type.lower() == 'single':
-							self.ref = deepcopy(self.flux[self.ref_ind])
-						elif self._ref_type.lower() == 'stack':
-							self.stack_ref()
-						self.ref -= np.nanpercentile(self.ref, 1)
+						self._diff_reference()
 						self.flux -= self.ref
 						if self.verbose > 0:
 							print('refined shifts: median |residual| %.4f px' % np.nanmedian(np.hypot(e[:,0],e[:,1])))
