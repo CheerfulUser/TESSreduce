@@ -406,6 +406,12 @@ regime changes (yzo day 21: kernel handles the field mean), faint-star backgroun
   adw better, ghq/cdj/fqv unchanged. Physically justified (no transparency changes); the SN mix is noted as a
   watch item for the kyx/axk fields.
 
+- RELEASE 2.1.0 (2026-11-30): dev (primary feature line) merged into main via PR #52 (aa0103c), tag v2.1.0. dev now
+  also holds main's #48/#49, Hugh's #50 (stack_ref one-sided cut + nearest-frames fallback, tests/test_stack_ref.py)
+  and the alignment caps (SepAligner brightest 200 = align_max_sources; residual_shifts brightest 200 + one batched
+  solve; yzo shifts/Q1/Q2 identical). James's #51 (random-200 cap + joblib chunks on residual_shifts, targeted at
+  main from old dev) is superseded by this; still open pending Ryan's word on closing it. No crediting in code.
+
 ## Pending
 Decisions for Ryan: commit/push the branch (nothing committed since 1ee426d); paper text for the week's changes;
 ozstar S34 rerun with the weighted fit (needs the push); TGLC / timescale curves when MAST cooperates.
