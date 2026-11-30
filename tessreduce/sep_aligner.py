@@ -507,6 +507,8 @@ class SepAligner:
         re-estimated internally per frame).
     flux : (T, H, W) ndarray
         Datacube of science frames.  First axis is time.
+    max_sources : int or None, optional
+        Keep only the brightest N reference sources (SEP flux) for the alignment. Default 200; None = all.
     n_jobs : int, optional
         Number of parallel workers (joblib).  -1 = all CPUs.  Default -1.
     thresh : float, optional
@@ -567,6 +569,7 @@ class SepAligner:
                  edge_margin:  int = 3,
                  coarse_steps: int = 21,
                  clip_sigma:   float = 3.0,
+                 max_sources:  Optional[int] = 200,
                  pixel_mask:     Optional[np.ndarray] = None,
                  use_pixel_mask: bool = True,
                  source_mask:    Optional[np.ndarray] = None):
@@ -590,6 +593,9 @@ class SepAligner:
         self.edge_margin = edge_margin
         self.coarse_steps = coarse_steps
         self.clip_sigma = clip_sigma
+        # at most this many sources constrain the shifts, the brightest in the reference (SEP flux); the shift
+        # precision is set by the bright stars, and in dense fields thousands of faint cores only add cost
+        self.max_sources = max_sources
 
         # Build a 2-D boolean mask excluding strap (bit 4) and blended source
         # (bit 2) pixels from star selection
@@ -693,12 +699,16 @@ class SepAligner:
             self._sub_ref[self._sub_ref < np.percentile(self._sub_ref, 30)]))
         bkg_rms = max(bkg_rms, 1e-6)
 
+        # brightest first, so the max_sources cut keeps the stars that set the shift precision
+        ri = np.asarray(ri)[np.argsort(self._src_ref['flux'][ri])[::-1]]
         cores, positions, weights = _build_ref_cores(
             self._sub_ref, self._src_ref, ri,
             p['stamp_half'], p['core_half'], bkg_rms)
 
         if cores is None or len(cores) < 2:
             raise RuntimeError('[SepAligner] fewer than 2 usable sources in reference frame')
+        if self.max_sources is not None and len(cores) > self.max_sources:
+            cores, positions, weights = cores[:self.max_sources], positions[:self.max_sources], weights[:self.max_sources]
 
         print(f'[SepAligner] {len(cores)} sources selected for alignment')
 

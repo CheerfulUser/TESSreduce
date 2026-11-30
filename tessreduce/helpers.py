@@ -195,9 +195,88 @@ def _background2d_frame(frame, box_size, filter_size, sigma, maxiters, mask=None
 		return np.full_like(frame, np.nanmedian(frame))
 
 def parallel_background2d(cube, box_size=5, filter_size=3, sigma=3, maxiters=5, n_jobs=-1, mask=None, backend='loky', verbose=0):
+	masks = mask if np.ndim(mask) == 3 else [mask] * len(cube)   # 3D mask: one per frame
 	return np.array(Parallel(n_jobs=n_jobs, backend=backend, verbose=verbose)(
-		delayed(_background2d_frame)(frame, box_size, filter_size, sigma, maxiters, mask)
-		for frame in cube))
+		delayed(_background2d_frame)(frame, box_size, filter_size, sigma, maxiters, mk)
+		for frame, mk in zip(cube, masks)))
+
+class LinearBackgroundInterpolator:
+	"""
+	Interpolate the unmasked pixels of (ny, nx) frames over the masked ones: linear inside the convex hull
+	of the valid pixels and nearest-neighbour outside it, exactly as Smooth_bkg(interpolate=True) does with
+	scipy griddata. The valid-pixel set is the same for every frame, so the Delaunay triangulation, the
+	barycentric weights and the nearest indices are built once and every frame is one sparse matrix product.
+
+	Parameters
+	----------
+	valid : np.array (ny, nx) bool
+		Pixels whose values are interpolated from (the unmasked, finite pixels).
+	"""
+	def __init__(self, valid):
+		import scipy.sparse as sps
+		from scipy.spatial import Delaunay, cKDTree
+		valid = np.asarray(valid, bool)
+		ny, nx = valid.shape
+		yy, xx = np.mgrid[0:ny, 0:nx]
+		self.shape = (ny, nx)
+		self.vidx = np.flatnonzero(valid.ravel())
+		pts = np.column_stack([xx.ravel()[self.vidx], yy.ravel()[self.vidx]]).astype(float)
+		q = np.column_stack([xx.ravel(), yy.ravel()]).astype(float)
+		tri = Delaunay(pts)
+		s = tri.find_simplex(q)
+		inside = s >= 0
+		rows, cols, vals = [], [], []
+		if inside.any():
+			T = tri.transform[s[inside]]
+			b = np.einsum('nij,nj->ni', T[:, :2], q[inside] - T[:, 2])
+			w = np.column_stack([b, 1 - b.sum(axis=1)])
+			rows.append(np.repeat(np.flatnonzero(inside), 3))
+			cols.append(tri.simplices[s[inside]].ravel())
+			vals.append(w.ravel())
+		if (~inside).any():
+			_, nn = cKDTree(pts).query(q[~inside])
+			rows.append(np.flatnonzero(~inside))
+			cols.append(nn)
+			vals.append(np.ones((~inside).sum()))
+		self.W = sps.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+								shape=(ny * nx, len(self.vidx)))
+
+	def __call__(self, frames, gauss_smooth=0):
+		"""Background of each (ny, nx) frame of `frames`; only the valid pixels are read."""
+		f = np.asarray(frames, float)
+		single = f.ndim == 2
+		f = f.reshape(-1, self.shape[0] * self.shape[1])[:, self.vidx]
+		out = (self.W @ f.T).T.reshape(-1, *self.shape)
+		if gauss_smooth > 0:
+			out = np.array([gaussian_filter(o, gauss_smooth) for o in out])
+		return out[0] if single else out
+
+
+def smooth_bkg_cube(flux, mask, gauss_smooth=0, interpolate=False, n_jobs=1, backend='loky', verbose=0):
+	"""
+	Smooth_bkg of every frame of `flux` under `mask` (1 = usable, NaN = masked; 2D or one per frame).
+	Frames that share the static 2D mask and have no further non-finite pixels are interpolated together
+	with one LinearBackgroundInterpolator; every other frame goes through Smooth_bkg itself, so the result
+	is the same as calling Smooth_bkg frame by frame.
+	"""
+	flux = np.asarray(flux)
+	mask = np.asarray(mask)
+	if not interpolate or mask.ndim == 3:
+		return np.array(Parallel(n_jobs=n_jobs, backend=backend, verbose=verbose)(
+			delayed(Smooth_bkg)(frame, gauss_smooth, interpolate) for frame in flux * mask))
+	static = np.isfinite(mask)
+	n_static = static.sum()
+	finite = np.isfinite(flux) & static
+	shared = finite.sum(axis=(1, 2)) == n_static
+	out = np.full(flux.shape, np.nan)
+	if shared.any() and n_static > 10:
+		out[shared] = LinearBackgroundInterpolator(static)(flux[shared], gauss_smooth)
+	rest = np.flatnonzero(~shared)
+	if len(rest):
+		out[rest] = Parallel(n_jobs=n_jobs, backend=backend, verbose=verbose)(
+			delayed(Smooth_bkg)(flux[i] * mask, gauss_smooth, interpolate) for i in rest)
+	return out
+
 
 def Smooth_bkg(data, gauss_smooth=0, interpolate=False, extrapolate=True):
 	"""
@@ -656,14 +735,13 @@ def sn_lookup(name,time='disc',buffer=0,print_table=True, df = False):
 		secs = sec_times.loc[outSecs].reset_index()
 		if type(time) == str:
 			if (time.lower() == 'disc') | (time.lower() == 'discovery'):
-				disc_start = secs['mjd_start'].values - disc_t.mjd
-				disc_end = secs['mjd_end'].values - disc_t.mjd
+				event_mjd = disc_t.mjd
 			elif (time.lower() == 'max') | (time.lower() == 'peak'):
-				disc_start = secs['mjd_start'].values - max_t.mjd
-				disc_end = secs['mjd_end'].values - max_t.mjd
+				event_mjd = max_t.mjd
 		else:
-			disc_start = secs['mjd_start'].values - time
-			disc_end = secs['mjd_end'].values - time
+			event_mjd = time
+		disc_start = secs['mjd_start'].values - event_mjd
+		disc_end = secs['mjd_end'].values - event_mjd
 
 		covers = []
 		differences = []
@@ -684,12 +762,12 @@ def sn_lookup(name,time='disc',buffer=0,print_table=True, df = False):
 			covers += [cover]
 			differences += [dif]
 			tab += [[secs.Sector.values[i], cover, dif]]
-			tr_list += [[ra, dec, secs.Sector.values[i], cover]]
+			tr_list += [[ra, dec, secs.Sector.values[i], cover, float(event_mjd)]]
 
 		if print_table: 
 			print(tabulate(tab, headers=['Sector', 'Covers','Time difference \n(days)'], tablefmt='orgtbl'))
 		if df:
-			return pd.DataFrame(tr_list, columns = ['RA', 'DEC','Sector','Covers'])
+			return pd.DataFrame(tr_list, columns = ['RA', 'DEC','Sector','Covers','EventMJD'])
 		else:
 			return tr_list
 	else:
@@ -777,10 +855,14 @@ def spacetime_lookup(ra,dec,time=None,buffer=0,print_table=True, df = False, pri
 		return None
 
 
-def par_psf_source_mask(data,prf,sigma=5):
-
+def par_psf_source_mask_legacy(data,prf,sigma=5):
+	"""
+	The source hunt of TESSreduce v2.0: photutils StarFinder with an absolute threshold of the frame median +
+	sigma * clipped std and the PRF as kernel. StarFinder normalises the kernel to peak 1 (sum ~4 for the TESS
+	PRF) and compares the threshold with the convolved image, so in practice only the strongest few local
+	maxima of a frame were masked. Kept for reproducing earlier reductions (sourcehunt_method='legacy').
+	"""
 	mean, med, std = sigma_clipped_stats(data, sigma=3.0)
-
 	finder = StarFinder(med + sigma*std,kernel=prf,exclude_border=False)
 	res = finder.find_stars(deepcopy(data))
 	m = np.ones_like(data)
@@ -791,6 +873,38 @@ def par_psf_source_mask(data,prf,sigma=5):
 		fwhm[fwhm < 6] = 6
 		for i in range(len(x)):
 			m[y[i]-fwhm[i]//2:y[i]+fwhm[i]//2,x[i]-fwhm[i]//2:x[i]+fwhm[i]//2] = 0
+	return m
+
+
+def par_psf_source_mask(data,prf,sigma=5,max_half=7,exclude=None):
+	"""
+	Mask PRF-like sources in one difference frame that are not in the catalogue mask (transients, asteroids),
+	so the background does not absorb their flux. A matched filter: the sky-subtracted frame is convolved with
+	the PRF (unit sum), divided by the clipped noise of the frame scaled by the filter norm, and every local
+	maximum above `sigma` in that S/N map is masked over a box that grows with its S/N (half-width 3 to
+	max_half pixels). Peaks inside `exclude` (the catalogue source mask: those sources are masked already, and
+	their subtraction residuals are not uncatalogued sources) are ignored. Returns 1 where usable, 0 where masked.
+	"""
+	from scipy.ndimage import maximum_filter, median_filter
+	d = np.array(data, dtype=float)
+	bad = ~np.isfinite(d)
+	d[bad] = np.nanmedian(d)
+	# scattered light varies across the cutout: remove a coarse median surface, not one level
+	d = d - median_filter(d, size=21, mode='nearest')
+	_, _, std = sigma_clipped_stats(d, sigma=3.0)
+	if not (np.isfinite(std) and std > 0):
+		return np.ones_like(d)
+	k = np.asarray(prf, dtype=float)
+	k = k / k.sum()
+	snr = fftconvolve(d, k[::-1, ::-1], mode='same') / (std * np.sqrt((k ** 2).sum()))
+	peaks = (snr == maximum_filter(snr, size=5)) & (snr > sigma) & ~bad
+	if exclude is not None:
+		peaks &= ~np.asarray(exclude, bool)
+	m = np.ones_like(d)
+	ys, xs = np.where(peaks)
+	for y, x in zip(ys, xs):
+		half = int(np.clip(3 + np.log10(snr[y, x] / sigma) * 2, 3, max_half))
+		m[max(y - half, 0):y + half + 1, max(x - half, 0):x + half + 1] = 0
 	return m
 
 
@@ -1463,7 +1577,7 @@ def _fix_bkg_frame(bkg_i, flux_i, bkgmask_i, prev_i, high_bkg_i,
 				   strap, strap_cols, has_straps, src_mask_2d,
 				   eff_box, disk, yy, xx, NY, NX,
 				   n_sigma, anom_box, anom_box_fine, sep_thresh, sep_snr_thresh,
-				   sep_validate, gauss_smooth, bad_bkg_sigma, bad_bkg_min_area):
+				   sep_validate, gauss_smooth, bad_bkg_sigma, bad_bkg_min_area, high_bkg_smooth=2.0):
 	from photutils.background import Background2D, MedianBackground
 	data_src = np.isnan(bkgmask_i) if bkgmask_i is not None else src_mask_2d
 	phot_mask = strap | data_src
@@ -1592,7 +1706,7 @@ def _fix_bkg_frame(bkg_i, flux_i, bkgmask_i, prev_i, high_bkg_i,
 		w[sharp_mask] = 0.0
 		w[phot_mask] = 0.0
 		frame = (1 - w) * frame + w * prev_i
-	smooth_sigma = 2.0 if is_high_bkg else gauss_smooth
+	smooth_sigma = high_bkg_smooth if is_high_bkg else gauss_smooth
 	fixed = gaussian_filter(frame, sigma=smooth_sigma)
 	if has_straps and flux_i is not None:
 		_, excess, _ = sigma_clipped_stats((flux_i - fixed)[:, strap_cols], axis=0)
@@ -1652,7 +1766,7 @@ def _fit_residual_bkg(residual, exclude_mask, res_box, n_sigma):
 def fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=None, n_sigma=5.0,
 							  box_size=16, anom_box=30, anom_box_fine=4, dilate_r=2, gauss_smooth=2,
 							  sep_thresh=3.0, sep_snr_thresh=2.0, sep_validate=True,
-							  high_bkg_frames=None, high_bkg_thresh=200.0,
+							  high_bkg_frames=None, high_bkg_thresh=200.0, high_bkg_smooth=2.0,
 							  bad_bkg_sigma=10.0, bad_bkg_min_area=100, n_jobs=-1, backend='loky', verbose=0):
 	"""
 	Fix anomalies (asteroids, cosmic rays) in a background cube.
@@ -1728,7 +1842,7 @@ def fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=None, 
 			strap, strap_cols, has_straps, src_mask_2d,
 			eff_box, disk, yy, xx, NY, NX,
 			n_sigma, anom_box, anom_box_fine, sep_thresh, sep_snr_thresh,
-			sep_validate, gauss_smooth, bad_bkg_sigma, bad_bkg_min_area,
+			sep_validate, gauss_smooth, bad_bkg_sigma, bad_bkg_min_area, high_bkg_smooth,
 		)
 		for i in range(T)
 	)
