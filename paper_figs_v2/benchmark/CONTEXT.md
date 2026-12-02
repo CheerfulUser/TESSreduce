@@ -417,6 +417,12 @@ regime changes (yzo day 21: kernel handles the field mean), faint-star backgroun
   rms 0.0011); batched solve 0.1 s vs 1.1 s for one lstsq per frame in joblib chunks on 18 cores. Saturated peaks
   (> 0.7 x reference max, the aligner's convention) excluded from the brightest-first selection (sat_frac). Kept.
 
+- PR #53 (Hugh, ref_image: supply a reference image, e.g. orbit 1's saved Ref.npy for orbit-by-orbit TESSELLATE
+  reductions) merged into dev 2026-12-02 (926a20b), Claude co-author line in his commit allowed by Ryan.
+  TODO (not now, Ryan): real-data test - reduce yzo orbit 2 against its orbit-1 reference vs the full-sector
+  reduction; continuity across the orbit join, static-star residuals (inter-orbit pointing offset -> per-star
+  resampling term, up to 2.4 % on ftl), false flux. Also open: orbit_ref=True silently overrides ref_image.
+
 ## Pending
 Decisions for Ryan: commit/push the branch (nothing committed since 1ee426d); paper text for the week's changes;
 ozstar S34 rerun with the weighted fit (needs the push); TGLC / timescale curves when MAST cooperates.
