@@ -169,6 +169,8 @@ def warmup_gpu_kernels(tpf_path, gaia_csv, vec_dir, prf_dir, extra_kw):
 	dt = time.perf_counter() - t0
 	del inst
 	gc.collect()
+	cp.get_default_memory_pool().free_all_blocks()
+	cp.get_default_pinned_memory_pool().free_all_blocks()
 	return float(dt)
 
 
@@ -355,32 +357,51 @@ def compare_cubes(tess_cpu, tess_gpu):
 	ok_sh = np.all(np.isfinite(dsh), axis=1)
 
 	dref = np.asarray(tess_gpu.ref, dtype=np.float64) - np.asarray(tess_cpu.ref, dtype=np.float64)
-	dbkg = np.asarray(tess_gpu.bkg, dtype=np.float64) - np.asarray(tess_cpu.bkg, dtype=np.float64)
-	dflx = np.asarray(tess_gpu.flux, dtype=np.float64) - np.asarray(tess_cpu.flux, dtype=np.float64)
+	ref_mad = robust_std(dref)
+	ref_max = float(np.nanmax(np.abs(dref)))
+	del dref
 
-	# Noise-normalized difference relative to per-pixel temporal MAD of the CPU difference cube
-	flx_c = np.asarray(tess_cpu.flux, dtype=np.float64)
-	med_pix = np.nanmedian(flx_c, axis=0)
-	sig_pix = 1.4826 * np.nanmedian(np.abs(flx_c - med_pix[None, :, :]), axis=0)
+	dbkg = np.asarray(tess_gpu.bkg, dtype=np.float64) - np.asarray(tess_cpu.bkg, dtype=np.float64)
+	bkg_mad = robust_std(dbkg)
+	bkg_p99 = float(np.nanpercentile(np.abs(dbkg), 99))
+	bkg_max = float(np.nanmax(np.abs(dbkg)))
+	del dbkg
+
+	# Chunked per-pixel temporal MAD to keep peak RAM low on 266x266 cubes
+	ny, nx = tess_cpu.ref.shape
+	sig_pix = np.empty((ny, nx), dtype=np.float64)
+	for r0 in range(0, ny, 32):
+		r1 = min(ny, r0 + 32)
+		strip = np.asarray(tess_cpu.flux[:, r0:r1, :], dtype=np.float64)
+		m_s = np.nanmedian(strip, axis=0)
+		sig_pix[r0:r1, :] = 1.4826 * np.nanmedian(np.abs(strip - m_s[None, :, :]), axis=0)
 	sig_safe = np.where(np.isfinite(sig_pix) & (sig_pix > 1e-6), sig_pix, np.nan)
-	dflx_sigma = dflx / sig_safe[None, :, :]
+
+	dflx = np.asarray(tess_gpu.flux, dtype=np.float64) - np.asarray(tess_cpu.flux, dtype=np.float64)
+	flux_mad = robust_std(dflx)
+	flux_p99 = float(np.nanpercentile(np.abs(dflx), 99))
+	flux_max = float(np.nanmax(np.abs(dflx)))
+	dflx /= sig_safe[None, :, :]
+	flux_mad_sig = robust_std(dflx)
+	flux_p99_sig = float(np.nanpercentile(np.abs(dflx[np.isfinite(dflx)]), 99))
+	del dflx
 
 	parity = dict(
 		shift_rms_dy_mpx=float(1e3 * np.sqrt(np.mean(dsh[ok_sh, 0] ** 2))) if ok_sh.any() else float('nan'),
 		shift_rms_dx_mpx=float(1e3 * np.sqrt(np.mean(dsh[ok_sh, 1] ** 2))) if ok_sh.any() else float('nan'),
 		shift_p99_abs_mpx=float(1e3 * np.nanpercentile(np.abs(dsh[ok_sh]), 99)) if ok_sh.any() else float('nan'),
 		shift_max_abs_mpx=float(1e3 * np.nanmax(np.abs(dsh[ok_sh]))) if ok_sh.any() else float('nan'),
-		ref_mad_counts=robust_std(dref),
-		ref_max_abs_counts=float(np.nanmax(np.abs(dref))),
-		bkg_mad_counts=robust_std(dbkg),
-		bkg_p99_abs_counts=float(np.nanpercentile(np.abs(dbkg), 99)),
-		bkg_max_abs_counts=float(np.nanmax(np.abs(dbkg))),
-		flux_mad_counts=robust_std(dflx),
-		flux_p99_abs_counts=float(np.nanpercentile(np.abs(dflx), 99)),
-		flux_max_abs_counts=float(np.nanmax(np.abs(dflx))),
-		flux_mad_in_pixel_sigma=robust_std(dflx_sigma),
-		flux_p99_in_pixel_sigma=float(np.nanpercentile(np.abs(dflx_sigma[np.isfinite(dflx_sigma)]), 99)),
-		flux_nan_count_cpu=int(np.isnan(flx_c).sum()),
+		ref_mad_counts=ref_mad,
+		ref_max_abs_counts=ref_max,
+		bkg_mad_counts=bkg_mad,
+		bkg_p99_abs_counts=bkg_p99,
+		bkg_max_abs_counts=bkg_max,
+		flux_mad_counts=flux_mad,
+		flux_p99_abs_counts=flux_p99,
+		flux_max_abs_counts=flux_max,
+		flux_mad_in_pixel_sigma=flux_mad_sig,
+		flux_p99_in_pixel_sigma=flux_p99_sig,
+		flux_nan_count_cpu=int(np.isnan(tess_cpu.flux).sum()),
 		flux_nan_count_gpu=int(np.isnan(tess_gpu.flux).sum()),
 	)
 

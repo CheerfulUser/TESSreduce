@@ -2232,7 +2232,13 @@ class tessreduce():
 				if not m.fitted:
 					m.fit()
 				tar, tar_err = m.photometry(xf,yf)
-		nan_ind = np.where(np.nansum(self.flux,axis=(1,2))==0,True,False)
+		_fp = (id(self.flux), self.flux.shape, float(np.nansum(self.flux[:, ::16, ::16])))
+		_zc = getattr(self, '_zero_frame_cache', None)
+		if _zc is not None and _zc[0] == _fp:
+			nan_ind = _zc[1].copy()
+		else:
+			nan_ind = np.where(np.nansum(self.flux,axis=(1,2))==0,True,False)
+			self._zero_frame_cache = (_fp, nan_ind.copy())
 		nan_ind[self.ref_ind] = False
 		tar[nan_ind] = np.nan
 		tar_err[nan_ind] = np.nan
