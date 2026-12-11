@@ -1731,14 +1731,16 @@ def gpu_blend_dynamic_background(bkg_new, bkg_prev, flux, sigma=2.0, sharp_masks
 		w = cp.clip(delta / (float(sigma) * scale[:, None, None] + 1e-10), 0.0, 1.0)
 		w_zero = w == 0
 		if bool(cp.any(w_zero)):
-			w_med = cpx_ndi.median_filter(w_zero.astype(cp.float32), size=(1, 7, 7), mode='reflect') > 0.5
+			box7 = cp.ones((1, 7, 7), dtype=cp.int32)
+			w_med = cpx_ndi.convolve(w_zero.astype(cp.int32), box7, mode='reflect') >= 25
 			diff_mask = w_zero & (~w_med)
 			w = cp.where(w_med, 0.0, w)
 			if bool(cp.any(diff_mask)):
-				# Exact normalized Gaussian convolution matching astropy interpolate_replace_nans(Gaussian2DKernel(1.0))
+				# Exact normalized Gaussian convolution matching astropy interpolate_replace_nans(Gaussian2DKernel(1.0)),
+				# where boundary='fill', fill_value=0.0 treats out-of-bounds pixels as valid 0.0 (cval=0 in num, cval=1 in den).
 				valid_w = ~diff_mask
 				w_num = cpx_ndi.convolve(cp.where(valid_w, w, 0.0), gkern_g, mode='constant', cval=0.0)
-				w_den = cpx_ndi.convolve(valid_w.astype(cp.float64), gkern_g, mode='constant', cval=0.0)
+				w_den = cpx_ndi.convolve(valid_w.astype(cp.float64), gkern_g, mode='constant', cval=1.0)
 				w_rep = cp.where(w_den > 1e-12, w_num / cp.where(w_den > 1e-12, w_den, 1.0), 0.0)
 				w = cp.where(diff_mask, w_rep, w)
 		w = cp.where(cp.isfinite(w), w, 0.0)

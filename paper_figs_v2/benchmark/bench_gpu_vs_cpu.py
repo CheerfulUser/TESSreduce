@@ -41,7 +41,7 @@ sys.path.insert(0, REPO)
 
 import tessreduce as tr  # noqa: E402
 from tessreduce import scene_photom as sp  # noqa: E402
-from tessreduce.catalog_tools import external_load_cat  # noqa: E402
+from tessreduce.catalog_tools import Get_Catalogue  # noqa: E402
 from tessreduce.gpu_backend import gpu_available, vectorized_correlation_cor  # noqa: E402
 from tessreduce.lastpercent import _correct_pixel_correlation, _find_bkg_cor  # noqa: E402
 
@@ -103,14 +103,13 @@ def ensure_gaia_csv(gaia_csv_path, tpf_path):
 	if gaia_csv_path and os.path.isfile(gaia_csv_path):
 		return gaia_csv_path
 	with fits.open(tpf_path, memmap=True) as hdul:
-		wcs = WCS(hdul[1].header)
+		wcs = WCS(hdul[2].header)
 		sample = hdul[1].data['FLUX'][0]
 		ny, nx = sample.shape
 	ra_c, dec_c = wcs.all_pix2world(nx / 2.0, ny / 2.0, 0)
-	# Footprint radius + margin in arcsec (21 arcsec/px * half-diagonal * 1.25)
-	rad_arcsec = float(np.hypot(nx, ny) * 0.5 * 21.0 * 1.25)
-	mag_lim = 19.5 if max(nx, ny) <= 120 else 18.5
-	df = external_load_cat(float(ra_c), float(dec_c), magnitude_limit=mag_lim, radius_arcsec=rad_arcsec)
+	df = Get_Catalogue(float(ra_c), float(dec_c), (1, int(ny), int(nx)), Catalog='gaia')
+	if 'RA_ICRS' in df.columns and 'ra' not in df.columns:
+		df = df.rename(columns={'RA_ICRS': 'ra', 'DE_ICRS': 'dec'})
 	os.makedirs(os.path.dirname(os.path.abspath(gaia_csv_path)), exist_ok=True)
 	df.to_csv(gaia_csv_path, index=False)
 	return gaia_csv_path
@@ -134,7 +133,7 @@ def warmup_gpu_kernels(tpf_path, gaia_csv, vec_dir, prf_dir, extra_kw):
 	with fits.open(tpf_path, memmap=True) as hdul:
 		hdr0 = hdul[0].header
 		hdr1 = hdul[1].header
-		wcs = WCS(hdr1)
+		wcs = WCS(hdul[2].header)
 		col_d = hdul[1].data
 		qual = np.asarray(col_d['QUALITY'])
 		btjd = np.asarray(col_d['TIME'], dtype=float)
