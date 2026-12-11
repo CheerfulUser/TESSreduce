@@ -2172,21 +2172,35 @@ class tessreduce():
 		m = sigma_clip((self.ref)*ap_sky,sigma=1).mask
 		ap_sky[m] = np.nan
 		
-		if not diff and self.diff:
-			data = data + self.ref
-		elif diff and not self.diff and self.ref is not None:
-			data = data - self.ref
 		if mask is not None:
 			ap_sky = mask.copy().astype(float)
 			ap_sky[ap_sky==0] = np.nan
-		mean_sky, sky_med, sky_std = sigma_clipped_stats(ap_sky*data,axis=(1,2))
-		#sky_med = np.nanmedian(ap_sky*data,axis=(1,2))
-		#sky_std = np.nanstd(ap_sky*data,axis=(1,2))
+			sy, sx = np.where(np.isfinite(ap_sky) | (ap_tar > 0))
+		else:
+			sh = max(sky_out // 2, tar_ap // 2) + 1
+			sy = np.array([max(0, y - sh), min(data.shape[1] - 1, y + sh)])
+			sx = np.array([max(0, x - sh), min(data.shape[2] - 1, x + sh)])
+
+		if len(sy) > 0:
+			y0_b, y1_b = int(sy.min()), int(sy.max()) + 1
+			x0_b, x1_b = int(sx.min()), int(sx.max()) + 1
+			sub_data = data[:, y0_b:y1_b, x0_b:x1_b]
+			if not diff and self.diff:
+				sub_data = sub_data + self.ref[y0_b:y1_b, x0_b:x1_b]
+			elif diff and not self.diff and self.ref is not None:
+				sub_data = sub_data - self.ref[y0_b:y1_b, x0_b:x1_b]
+			mean_sky, sky_med, sky_std = sigma_clipped_stats(ap_sky[y0_b:y1_b, x0_b:x1_b] * sub_data, axis=(1, 2))
+		else:
+			y0_b = y1_b = x0_b = x1_b = 0
+			sub_data = None
+			sky_med = np.full(len(data), np.nan)
+			sky_std = np.full(len(data), np.nan)
+
 		if phot_method == 'aperture':
-			tar = np.nansum(data*ap_tar,axis=(1,2))
+			tar = np.nansum(sub_data * ap_tar[y0_b:y1_b, x0_b:x1_b], axis=(1, 2)) if sub_data is not None else np.zeros(len(data))
 			tar -= sky_med * tar_ap**2
 			if self._use_error_image:
-				tar_err = np.nansum((self.eflux)*ap_tar,axis=(1,2))#sky_std * tar_ap**2
+				tar_err = np.nansum((self.eflux[:, y0_b:y1_b, x0_b:x1_b]) * ap_tar[y0_b:y1_b, x0_b:x1_b], axis=(1, 2))
 			else:
 				tar_err = sky_std * tar_ap**2
 			# aperture correction onto the PRF flux scale used by the field calibration
@@ -2261,7 +2275,12 @@ class tessreduce():
 		sky = np.array([time, sky_med, sky_std])
 		
 		if plot:
-			self.dif_diag_plot(ap_tar,ap_sky,lc = lc,sky=sky,data=data)
+			plot_data = data
+			if not diff and self.diff:
+				plot_data = data + self.ref
+			elif diff and not self.diff and self.ref is not None:
+				plot_data = data - self.ref
+			self.dif_diag_plot(ap_tar,ap_sky,lc = lc,sky=sky,data=plot_data)
 			plt.show()
 			if savename is not None:
 				plt.savefig(savename + '_diff_diag.pdf', bbox_inches = "tight")

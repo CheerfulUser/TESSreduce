@@ -358,7 +358,7 @@ def _get_raw_kernels():
 	}
 	''', 'quintic_align_gn')
 
-	# 3. Exact 21x21 mode='nearest' 2-D median filter using shared-memory tiling + quickselect
+	# 3. Exact 21x21 mode='nearest' 2-D median filter using shared-memory tiling + zero-spill register binary search
 	_RAW_KERNELS['median21'] = cp.RawKernel(r'''
 	extern "C" __global__ void median2d_21x21_nearest(
 		const float* __restrict__ inp,
@@ -392,34 +392,39 @@ def _get_raw_kernels():
 		int oy = by0 + ty;
 		if (ox >= NX || oy >= NY) return;
 
-		float buf[441];
-		int idx = 0;
-		#pragma unroll
+		float lo = tile[ty][tx];
+		float hi = lo;
 		for (int dy = 0; dy < 21; ++dy) {
-			#pragma unroll
 			for (int dx = 0; dx < 21; ++dx) {
-				buf[idx++] = tile[ty + dy][tx + dx];
+				float v = tile[ty + dy][tx + dx];
+				if (v < lo) lo = v;
+				if (v > hi) hi = v;
 			}
 		}
 
-		// Quickselect for k = 220 (exact median of 441 elements)
-		int left = 0, right = 440, k = 220;
-		while (left < right) {
-			float pivot = buf[(left + right) >> 1];
-			int i = left, j = right;
-			while (i <= j) {
-				while (buf[i] < pivot) ++i;
-				while (buf[j] > pivot) --j;
-				if (i <= j) {
-					float tmp = buf[i]; buf[i] = buf[j]; buf[j] = tmp;
-					++i; --j;
+		// Exact value-snapping binary search for rank k = 220 of 441 floats in shared SRAM (0 bytes local memory!)
+		for (int step = 0; step < 26; ++step) {
+			if (lo >= hi) break;
+			float mid = 0.5f * lo + 0.5f * hi;
+			if (mid >= hi) mid = lo;
+			int cnt_le = 0;
+			float max_le = lo;
+			float min_gt = hi;
+			for (int dy = 0; dy < 21; ++dy) {
+				for (int dx = 0; dx < 21; ++dx) {
+					float v = tile[ty + dy][tx + dx];
+					if (v <= mid) {
+						++cnt_le;
+						if (v > max_le) max_le = v;
+					} else {
+						if (v < min_gt) min_gt = v;
+					}
 				}
 			}
-			if (k <= j) right = j;
-			else if (k >= i) left = i;
-			else break;
+			if (cnt_le > 220) hi = max_le;
+			else lo = min_gt;
 		}
-		out[((size_t)b * NY + oy) * NX + ox] = buf[220];
+		out[((size_t)b * NY + oy) * NX + ox] = hi;
 	}
 	''', 'median2d_21x21_nearest')
 
@@ -499,6 +504,220 @@ def _get_raw_kernels():
 		}
 	}
 	''', 'interp_nans_axis0_f32')
+
+	# 6. Shared-memory single-launch box sigma-clipping and block MAD kernels (eliminates 3,600 Thrust DRAM sorts)
+	_box_stats_src = r'''
+	extern "C" __device__ double block_order_stat_64(
+		const double* s_val, int npix, int k, double lo0, double hi0,
+		int* s_cnt, double* s_mx, double* s_mn
+	) {
+		int tid = threadIdx.x;
+		double a = lo0, b = hi0;
+		for (int step = 0; step < 56; ++step) {
+			if (a >= b) break;
+			double mid = 0.5 * a + 0.5 * b;
+			if (mid >= b) mid = a;
+			int c = 0;
+			double mx = a, mn = b;
+			for (int i = tid; i < npix; i += 64) {
+				double v = s_val[i];
+				if (isfinite(v)) {
+					if (v <= mid) { ++c; if (v > mx) mx = v; }
+					else { if (v < mn) mn = v; }
+				}
+			}
+			s_cnt[tid] = c;
+			s_mx[tid] = mx;
+			s_mn[tid] = mn;
+			__syncthreads();
+			for (int s = 32; s > 0; s >>= 1) {
+				if (tid < s) {
+					s_cnt[tid] += s_cnt[tid + s];
+					if (s_mx[tid + s] > s_mx[tid]) s_mx[tid] = s_mx[tid + s];
+					if (s_mn[tid + s] < s_mn[tid]) s_mn[tid] = s_mn[tid + s];
+				}
+				__syncthreads();
+			}
+			if (s_cnt[0] > k) b = s_mx[0];
+			else a = s_mn[0];
+			__syncthreads();
+		}
+		return b;
+	}
+
+	extern "C" __device__ double block_nanmedian_64(
+		const double* s_val, int npix, int* out_n,
+		int* s_cnt, double* s_mx, double* s_mn
+	) {
+		int tid = threadIdx.x;
+		int c = 0;
+		double lo = 1e308, hi = -1e308;
+		for (int i = tid; i < npix; i += 64) {
+			double v = s_val[i];
+			if (isfinite(v)) {
+				++c;
+				if (v < lo) lo = v;
+				if (v > hi) hi = v;
+			}
+		}
+		s_cnt[tid] = c;
+		s_mn[tid] = lo;
+		s_mx[tid] = hi;
+		__syncthreads();
+		for (int s = 32; s > 0; s >>= 1) {
+			if (tid < s) {
+				s_cnt[tid] += s_cnt[tid + s];
+				if (s_mn[tid + s] < s_mn[tid]) s_mn[tid] = s_mn[tid + s];
+				if (s_mx[tid + s] > s_mx[tid]) s_mx[tid] = s_mx[tid + s];
+			}
+			__syncthreads();
+		}
+		int N = s_cnt[0];
+		double LO = s_mn[0], HI = s_mx[0];
+		__syncthreads();
+		*out_n = N;
+		if (N == 0) return nan("");
+		if (N == 1 || LO >= HI) return LO;
+		if (N & 1) {
+			return block_order_stat_64(s_val, npix, N >> 1, LO, HI, s_cnt, s_mx, s_mn);
+		} else {
+			double v1 = block_order_stat_64(s_val, npix, (N >> 1) - 1, LO, HI, s_cnt, s_mx, s_mn);
+			double v2 = block_order_stat_64(s_val, npix, (N >> 1), v1, HI, s_cnt, s_mx, s_mn);
+			return 0.5 * (v1 + v2);
+		}
+	}
+
+	extern "C" __global__ void sigma_clip_boxes_f64(
+		const double* __restrict__ boxes,
+		double* __restrict__ out_med,
+		int total_boxes, int npix, double sig_lo, double sig_hi, int maxiters, double thresh
+	) {
+		extern __shared__ double s_val[];
+		__shared__ int s_cnt[64];
+		__shared__ double s_mx[64];
+		__shared__ double s_mn[64];
+
+		int bid = blockIdx.x;
+		if (bid >= total_boxes) return;
+		int tid = threadIdx.x;
+		const double* src = boxes + (size_t)bid * npix;
+		for (int i = tid; i < npix; i += 64) {
+			double v = src[i];
+			s_val[i] = isfinite(v) ? v : nan("");
+		}
+		__syncthreads();
+
+		int ngood = 0;
+		for (int it = 0; it < maxiters; ++it) {
+			double med = block_nanmedian_64(s_val, npix, &ngood, s_cnt, s_mx, s_mn);
+			if (ngood <= 0) break;
+
+			double lsum = 0.0;
+			for (int i = tid; i < npix; i += 64) {
+				double v = s_val[i];
+				if (isfinite(v)) lsum += v;
+			}
+			s_mx[tid] = lsum;
+			__syncthreads();
+			for (int s = 32; s > 0; s >>= 1) {
+				if (tid < s) s_mx[tid] += s_mx[tid + s];
+				__syncthreads();
+			}
+			double mu = s_mx[0] / (double)ngood;
+			__syncthreads();
+
+			double lssq = 0.0;
+			for (int i = tid; i < npix; i += 64) {
+				double v = s_val[i];
+				if (isfinite(v)) { double d = v - mu; lssq += d * d; }
+			}
+			s_mx[tid] = lssq;
+			__syncthreads();
+			for (int s = 32; s > 0; s >>= 1) {
+				if (tid < s) s_mx[tid] += s_mx[tid + s];
+				__syncthreads();
+			}
+			double std_v = sqrt(s_mx[0] / (double)ngood);
+			__syncthreads();
+
+			int lclip = 0;
+			double lo_lim = -sig_lo * std_v;
+			double hi_lim = sig_hi * std_v;
+			for (int i = tid; i < npix; i += 64) {
+				double v = s_val[i];
+				if (isfinite(v)) {
+					double d = v - med;
+					if (d < lo_lim || d > hi_lim) {
+						s_val[i] = nan("");
+						++lclip;
+					}
+				}
+			}
+			s_cnt[tid] = lclip;
+			__syncthreads();
+			for (int s = 32; s > 0; s >>= 1) {
+				if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+				__syncthreads();
+			}
+			int tot_clip = s_cnt[0];
+			__syncthreads();
+			if (tot_clip == 0) break;
+		}
+
+		double final_med = block_nanmedian_64(s_val, npix, &ngood, s_cnt, s_mx, s_mn);
+		if (tid == 0) {
+			out_med[bid] = ((double)ngood <= thresh) ? nan("") : final_med;
+		}
+	}
+
+	extern "C" __global__ void block_mad_boxes_f64(
+		const double* __restrict__ resid,
+		const bool* __restrict__ valid_m,
+		const int* __restrict__ blk_pix,
+		double* __restrict__ out_mad,
+		int B, int n_blocks, int n_frame_pix, int npix
+	) {
+		extern __shared__ double s_val[];
+		__shared__ int s_cnt[64];
+		__shared__ double s_mx[64];
+		__shared__ double s_mn[64];
+
+		int gid = blockIdx.x;
+		int total = B * n_blocks;
+		if (gid >= total) return;
+		int b = gid / n_blocks;
+		int j = gid % n_blocks;
+		int tid = threadIdx.x;
+
+		const double* f_res = resid + (size_t)b * n_frame_pix;
+		const bool* f_vm = valid_m + (size_t)b * n_frame_pix;
+		const int* pix_idx = blk_pix + (size_t)j * npix;
+
+		for (int i = tid; i < npix; i += 64) {
+			int p = pix_idx[i];
+			double v = f_res[p];
+			s_val[i] = (f_vm[p] && isfinite(v)) ? v : nan("");
+		}
+		__syncthreads();
+
+		int ngood = 0;
+		double med = block_nanmedian_64(s_val, npix, &ngood, s_cnt, s_mx, s_mn);
+		if (ngood < 4) {
+			if (tid == 0) out_mad[gid] = 1.0 / 0.0;
+			return;
+		}
+		for (int i = tid; i < npix; i += 64) {
+			double v = s_val[i];
+			if (isfinite(v)) s_val[i] = fabs(v - med);
+		}
+		__syncthreads();
+		int dum = 0;
+		double mad = 1.4826 * block_nanmedian_64(s_val, npix, &dum, s_cnt, s_mx, s_mn);
+		if (tid == 0) out_mad[gid] = mad;
+	}
+	'''
+	_RAW_KERNELS['sigma_clip_boxes'] = cp.RawKernel(_box_stats_src, 'sigma_clip_boxes_f64')
+	_RAW_KERNELS['block_mad_boxes'] = cp.RawKernel(_box_stats_src, 'block_mad_boxes_f64')
 
 	return _RAW_KERNELS
 
@@ -1082,6 +1301,21 @@ def _gpu_background2d_batch(frames_gpu, box_size, filter_size=3, sigma=3.0, maxi
 
 	def box_stat(arr_4d):
 		# arr_4d: (B, ny_b, nx_b, npix)
+		npix_b = arr_4d.shape[-1]
+		if npix_b <= 4096:
+			contig = cp.ascontiguousarray(arr_4d, dtype=cp.float64)
+			n_tot = int(contig.size // npix_b)
+			out_m = cp.empty(n_tot, dtype=cp.float64)
+			sig_v = float(sigma) if sigma is not None else 0.0
+			n_it = int(maxiters) if (sigma is not None and maxiters > 0) else 0
+			rk_box = _get_raw_kernels()['sigma_clip_boxes']
+			rk_box(
+				(n_tot,), (64,),
+				(contig, out_m, np.int32(n_tot), np.int32(npix_b),
+				 np.float64(sig_v), np.float64(sig_v), np.int32(n_it), np.float64(thresh)),
+				shared_mem=npix_b * 8,
+			)
+			return out_m.reshape(arr_4d.shape[:-1])
 		b_work = arr_4d.copy()
 		if sigma is not None and maxiters > 0:
 			for _ in range(maxiters):
@@ -1195,14 +1429,30 @@ def _gpu_block_sigma(resid_gpu, valid_mask_gpu, box):
 		cached = (cp.asarray(blk_pix_np, dtype=cp.int32), nr, nc)
 		_BLOCK_SIGMA_CACHE[key] = cached
 	blk_pix_g, nr, nc = cached
+	npix_b = eff_box * eff_box
+	n_blocks = nr * nc
 
-	masked_r = cp.where(valid_mask_gpu, resid_gpu, cp.nan)
-	blks = masked_r.reshape(B, NY * NX)[:, blk_pix_g]  # (B, nr*nc, eff_box^2)
-	cnt = cp.sum(~cp.isnan(blks), axis=2)
-	med = cp.nanmedian(blks, axis=2, keepdims=True)
-	mad = 1.4826 * cp.nanmedian(cp.abs(blks - med), axis=2)
-	ok = (cnt >= 4).reshape(B, nr, nc)
-	val_3d = cp.where(ok, mad.reshape(B, nr, nc), cp.inf)
+	if npix_b <= 4096:
+		res_c = cp.ascontiguousarray(resid_gpu, dtype=cp.float64)
+		vm_c = cp.ascontiguousarray(valid_mask_gpu, dtype=cp.bool_)
+		mad_out = cp.empty(B * n_blocks, dtype=cp.float64)
+		rk_bmad = _get_raw_kernels()['block_mad_boxes']
+		rk_bmad(
+			(B * n_blocks,), (64,),
+			(res_c, vm_c, blk_pix_g, mad_out,
+			 np.int32(B), np.int32(n_blocks), np.int32(NY * NX), np.int32(npix_b)),
+			shared_mem=npix_b * 8,
+		)
+		val_3d = mad_out.reshape(B, nr, nc)
+		ok = cp.isfinite(val_3d)
+	else:
+		masked_r = cp.where(valid_mask_gpu, resid_gpu, cp.nan)
+		blks = masked_r.reshape(B, NY * NX)[:, blk_pix_g]  # (B, nr*nc, eff_box^2)
+		cnt = cp.sum(~cp.isnan(blks), axis=2)
+		med = cp.nanmedian(blks, axis=2, keepdims=True)
+		mad = 1.4826 * cp.nanmedian(cp.abs(blks - med), axis=2)
+		ok = (cnt >= 4).reshape(B, nr, nc)
+		val_3d = cp.where(ok, mad.reshape(B, nr, nc), cp.inf)
 
 	has_rem_r = (NY % eff_box != 0) and (nr > 1)
 	has_rem_c = (NX % eff_box != 0) and (nc > 1)
@@ -1352,10 +1602,12 @@ def gpu_fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=No
 			lap_mad = cp.nanmedian(cp.abs(lap_abs_g - lap_med), axis=(1, 2), keepdims=True)
 			is_sharp_g = lap_abs_g > (lap_med + 3.0 * 1.4826 * lap_mad)
 
-			# Run SEP compact-spike extraction on CPU lap_abs arrays (tiny C call per frame)
+			# Run SEP compact-spike extraction on CPU lap_abs arrays across worker threads (SEP C calls release GIL)
+			from concurrent.futures import ThreadPoolExecutor
 			lap_abs_cpu = cp.asnumpy(lap_abs_g)
 			sep_masks_cpu = np.zeros((len(low_idx), NY, NX), dtype=bool)
-			for k in range(len(low_idx)):
+
+			def _sep_one(k):
 				la = np.ascontiguousarray(lap_abs_cpu[k], dtype=np.float64)
 				_b = _sep.Background(la)
 				lap_sub = la - _b.back()
@@ -1366,7 +1618,7 @@ def gpu_fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=No
 				except Exception:
 					objects = ()
 				if len(objects) == 0:
-					continue
+					return
 				noise = float(np.nanmedian(lap_err))
 				sm_k = sep_masks_cpu[k]
 				for obj in objects:
@@ -1395,6 +1647,9 @@ def gpu_fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=No
 					if true_r is None or true_r < 2 or true_r > 5:
 						continue
 					sm_k[y0_b:y1_b, x0_b:x1_b] |= dist <= true_r
+
+			with ThreadPoolExecutor(max_workers=min(8, max(1, len(low_idx)))) as pool:
+				list(pool.map(_sep_one, range(len(low_idx))))
 
 			sep_mask_g = cp.asarray(sep_masks_cpu)
 			sharp_low = sep_mask_g.copy()
