@@ -261,7 +261,7 @@ def make_quality_figure(yzo_q5, toi, s27, results_dir, out_dir):
 def main():
 	ap = argparse.ArgumentParser()
 	ap.add_argument('--results-dir', default=DEFAULT_RESULTS)
-	ap.add_argument('--yzo-timing', default='yzo_90x90_s31_v4_gpu_vs_cpu.json')
+	ap.add_argument('--yzo-timing', default='yzo_90x90_s31_v5_gpu_vs_cpu.json')
 	ap.add_argument('--yzo-q5', default='yzo_90x90_s31_gpu_vs_cpu.json')
 	ap.add_argument('--toi', default='toi519_90x90_s61_200s_gpu_vs_cpu.json')
 	ap.add_argument('--s27', default='s27_cut50_266x266_tessellate_gpu_vs_cpu.json')

@@ -137,7 +137,10 @@ def warmup_gpu_kernels(tpf_path, gaia_csv, vec_dir, prf_dir, extra_kw):
 		col_d = hdul[1].data
 		qual = np.asarray(col_d['QUALITY'])
 		btjd = np.asarray(col_d['TIME'], dtype=float)
-		good = np.flatnonzero((qual == 0) & np.isfinite(btjd))[:36]
+		good_all = np.flatnonzero((qual == 0) & np.isfinite(btjd))
+		# Pick a 36-frame quiet-background contiguous window so every low-background GPU kernel is compiled
+		mid = len(good_all) // 2
+		good = good_all[mid:mid + 36] if len(good_all) >= 72 else good_all[:36]
 		flux = np.asarray(col_d['FLUX'][good], dtype=np.float64)
 		eflux = np.asarray(col_d['FLUX_ERR'][good], dtype=np.float32)
 		mjd = btjd[good] + 56999.5

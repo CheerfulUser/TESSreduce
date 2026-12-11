@@ -815,9 +815,17 @@ def _get_raw_kernels():
 def _gpu_sigma_clipped_stats(arr, sigma=3.0, sigma_lower=None, sigma_upper=None, maxiters=5, axis=None):
 	"""Vectorized GPU equivalent of astropy.stats.sigma_clipped_stats (cenfunc='median', stdfunc='std')."""
 	cp, _, _ = _require_gpu()
+	work = arr.astype(cp.float64, copy=True)
+	if work.size == 0:
+		if axis is None:
+			return cp.asarray(cp.nan), cp.asarray(cp.nan), cp.asarray(cp.nan)
+		axes = (axis,) if isinstance(axis, int) else tuple(axis)
+		axes = tuple(a % work.ndim for a in axes)
+		out_shape = tuple(s for i, s in enumerate(work.shape) if i not in axes)
+		nan_out = cp.full(out_shape, cp.nan, dtype=cp.float64)
+		return nan_out, nan_out.copy(), nan_out.copy()
 	sig_lo = sigma if sigma_lower is None else sigma_lower
 	sig_hi = sigma if sigma_upper is None else sigma_upper
-	work = arr.astype(cp.float64, copy=True)
 	for _ in range(maxiters):
 		med = cp.nanmedian(work, axis=axis, keepdims=True)
 		std = cp.nanstd(work, axis=axis, keepdims=True)
@@ -2242,6 +2250,8 @@ def gpu_rerun_diff_resid_mask(flux, bkg_smth):
 	bkg_g = cp.asarray(bkg_smth, dtype=cp.float64)
 	mean_bkg = cp.nanmean(bkg_g, axis=(1, 2))
 	low_idx = cp.flatnonzero(mean_bkg < 300.0)
+	if int(low_idx.size) == 0:
+		return np.zeros(bkg_smth.shape[1:], dtype=np.float64)
 	low = bkg_g[low_idx]
 	fixed_bkg = cpx_ndi.gaussian_filter1d(low, sigma=6.0, axis=0)
 	flux_low = cp.asarray(flux, dtype=cp.float64)[low_idx]
