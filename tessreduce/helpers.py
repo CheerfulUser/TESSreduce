@@ -1818,6 +1818,7 @@ def fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=None, 
 				gauss_smooth=gauss_smooth, sep_thresh=sep_thresh, sep_snr_thresh=sep_snr_thresh,
 				sep_validate=sep_validate, high_bkg_frames=high_bkg_frames, high_bkg_thresh=high_bkg_thresh,
 				high_bkg_smooth=high_bkg_smooth, bad_bkg_sigma=bad_bkg_sigma, bad_bkg_min_area=bad_bkg_min_area,
+				n_jobs=n_jobs, backend=backend,
 			)
 
 	T, NY, NX = bkg.shape

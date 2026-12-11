@@ -10,6 +10,7 @@ Frame-independent 2-D stages stream in chunks of 512 frames so peak VRAM stays b
 even on 200-s cadence 266 x 266 cuts.
 """
 
+import os
 import warnings
 import numpy as np
 from scipy.signal import savgol_coeffs
@@ -718,6 +719,49 @@ def _get_raw_kernels():
 	'''
 	_RAW_KERNELS['sigma_clip_boxes'] = cp.RawKernel(_box_stats_src, 'sigma_clip_boxes_f64')
 	_RAW_KERNELS['block_mad_boxes'] = cp.RawKernel(_box_stats_src, 'block_mad_boxes_f64')
+
+	# 7. Exact Euclidean nearest-valid-pixel lookup for diff_mask = w_zero & (~w_med_7x7),
+	# where >=25 valid pixels exist inside +-3 px so nearest valid pixel is guaranteed within +-5 px.
+	_RAW_KERNELS['nearest_valid_11x11'] = cp.RawKernel(r'''
+	extern "C" __global__ void nearest_valid_11x11_f64(
+		const double* __restrict__ w_in,
+		const bool* __restrict__ diff_mask,
+		double* __restrict__ w_out,
+		int B, int NY, int NX
+	) {
+		int idx = blockDim.x * blockIdx.x + threadIdx.x;
+		int total = B * NY * NX;
+		if (idx >= total) return;
+
+		if (!diff_mask[idx]) {
+			w_out[idx] = w_in[idx];
+			return;
+		}
+		int x = idx % NX;
+		int tmp = idx / NX;
+		int y = tmp % NY;
+		int b = tmp / NY;
+		const double* wf = w_in + (size_t)b * NY * NX;
+		const bool* dmf = diff_mask + (size_t)b * NY * NX;
+
+		int best_d2 = 1000000;
+		double best_val = 0.0;
+		for (int dy = -5; dy <= 5; ++dy) {
+			int ny = y + dy;
+			if (ny < 0 || ny >= NY) continue;
+			for (int dx = -5; dx <= 5; ++dx) {
+				int nx = x + dx;
+				if (nx < 0 || nx >= NX) continue;
+				int d2 = dy * dy + dx * dx;
+				if (d2 < best_d2 && !dmf[ny * NX + nx]) {
+					best_d2 = d2;
+					best_val = wf[ny * NX + nx];
+				}
+			}
+		}
+		w_out[idx] = best_val;
+	}
+	''', 'nearest_valid_11x11_f64')
 
 	return _RAW_KERNELS
 
@@ -1483,11 +1527,60 @@ def _gpu_block_sigma(resid_gpu, valid_mask_gpu, box):
 	return sigma
 
 
+def _sep_lap_slice(lap_slice, xx_cpu, yy_cpu, sep_thresh, sep_snr_thresh):
+	"""Top-level picklable SEP compact-spike extractor for a contiguous slice of Laplacian maps."""
+	import sep as _sep
+
+	n_f, NY, NX = lap_slice.shape
+	out = np.zeros((n_f, NY, NX), dtype=bool)
+	for k in range(n_f):
+		la = np.ascontiguousarray(lap_slice[k], dtype=np.float64)
+		_b = _sep.Background(la)
+		lap_sub = la - _b.back()
+		lap_err = _b.rms()
+		snr_map = lap_sub / (lap_err + 1e-10)
+		try:
+			objects = _sep.extract(lap_sub, thresh=sep_thresh, err=lap_err)
+		except Exception:
+			objects = ()
+		if len(objects) == 0:
+			continue
+		noise = float(np.nanmedian(lap_err))
+		sm_k = out[k]
+		for obj in objects:
+			cx, cy = float(obj['x']), float(obj['y'])
+			ix, iy = int(round(cx)), int(round(cy))
+			y0_b, y1_b = max(0, iy - 21), min(NY, iy + 22)
+			x0_b, x1_b = max(0, ix - 21), min(NX, ix + 22)
+			if y1_b <= y0_b or x1_b <= x0_b:
+				continue
+			ap_sub = np.zeros((y1_b - y0_b, x1_b - x0_b), dtype=bool)
+			_sep.mask_ellipse(ap_sub, cx - x0_b, cy - y0_b, obj['a'], obj['b'], obj['theta'], r=3.0)
+			if ap_sub.sum() == 0 or snr_map[y0_b:y1_b, x0_b:x1_b][ap_sub].mean() <= sep_snr_thresh:
+				continue
+			dist = np.sqrt((xx_cpu[y0_b:y1_b, x0_b:x1_b] - cx) ** 2 + (yy_cpu[y0_b:y1_b, x0_b:x1_b] - cy) ** 2)
+			lap_box = lap_sub[y0_b:y1_b, x0_b:x1_b]
+			true_r = None
+			for r in range(2, 20):
+				ann = (dist >= r - 0.5) & (dist < r + 0.5)
+				if ann.sum() == 0:
+					break
+				if lap_box[ann].mean() < noise:
+					true_r = r - 1
+					break
+			else:
+				true_r = 19
+			if true_r is None or true_r < 2 or true_r > 5:
+				continue
+			sm_k[y0_b:y1_b, x0_b:x1_b] |= dist <= true_r
+	return out
+
+
 def gpu_fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=None, n_sigma=5.0,
 								 box_size=16, anom_box=30, anom_box_fine=4, dilate_r=2, gauss_smooth=2,
 								 sep_thresh=3.0, sep_snr_thresh=2.0, sep_validate=True,
 								 high_bkg_frames=None, high_bkg_thresh=200.0, high_bkg_smooth=2.0,
-								 bad_bkg_sigma=10.0, bad_bkg_min_area=100, chunk=256):
+								 bad_bkg_sigma=10.0, bad_bkg_min_area=100, n_jobs=-1, backend='loky', chunk=256):
 	"""
 	Batched GPU execution of helpers.fix_background_anomalies().
 	Runs Background2D trend/residual surfaces, block MAD clipping, Laplacian filtering,
@@ -1602,54 +1695,22 @@ def gpu_fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=No
 			lap_mad = cp.nanmedian(cp.abs(lap_abs_g - lap_med), axis=(1, 2), keepdims=True)
 			is_sharp_g = lap_abs_g > (lap_med + 3.0 * 1.4826 * lap_mad)
 
-			# Run SEP compact-spike extraction on CPU lap_abs arrays across worker threads (SEP C calls release GIL)
-			from concurrent.futures import ThreadPoolExecutor
+			# Run SEP compact-spike extraction directly (or across coarse loky slices on large 266x266 frames;
+			# SEP holds the GIL so Python threads contend, whereas direct C or multi-process slices do not).
 			lap_abs_cpu = cp.asnumpy(lap_abs_g)
-			sep_masks_cpu = np.zeros((len(low_idx), NY, NX), dtype=bool)
-
-			def _sep_one(k):
-				la = np.ascontiguousarray(lap_abs_cpu[k], dtype=np.float64)
-				_b = _sep.Background(la)
-				lap_sub = la - _b.back()
-				lap_err = _b.rms()
-				snr_map = lap_sub / (lap_err + 1e-10)
-				try:
-					objects = _sep.extract(lap_sub, thresh=sep_thresh, err=lap_err)
-				except Exception:
-					objects = ()
-				if len(objects) == 0:
-					return
-				noise = float(np.nanmedian(lap_err))
-				sm_k = sep_masks_cpu[k]
-				for obj in objects:
-					cx, cy = float(obj['x']), float(obj['y'])
-					ix, iy = int(round(cx)), int(round(cy))
-					y0_b, y1_b = max(0, iy - 21), min(NY, iy + 22)
-					x0_b, x1_b = max(0, ix - 21), min(NX, ix + 22)
-					if y1_b <= y0_b or x1_b <= x0_b:
-						continue
-					ap_sub = np.zeros((y1_b - y0_b, x1_b - x0_b), dtype=bool)
-					_sep.mask_ellipse(ap_sub, cx - x0_b, cy - y0_b, obj['a'], obj['b'], obj['theta'], r=3.0)
-					if ap_sub.sum() == 0 or snr_map[y0_b:y1_b, x0_b:x1_b][ap_sub].mean() <= sep_snr_thresh:
-						continue
-					dist = np.sqrt((xx_cpu[y0_b:y1_b, x0_b:x1_b] - cx) ** 2 + (yy_cpu[y0_b:y1_b, x0_b:x1_b] - cy) ** 2)
-					lap_box = lap_sub[y0_b:y1_b, x0_b:x1_b]
-					true_r = None
-					for r in range(2, 20):
-						ann = (dist >= r - 0.5) & (dist < r + 0.5)
-						if ann.sum() == 0:
-							break
-						if lap_box[ann].mean() < noise:
-							true_r = r - 1
-							break
-					else:
-						true_r = 19
-					if true_r is None or true_r < 2 or true_r > 5:
-						continue
-					sm_k[y0_b:y1_b, x0_b:x1_b] |= dist <= true_r
-
-			with ThreadPoolExecutor(max_workers=min(8, max(1, len(low_idx)))) as pool:
-				list(pool.map(_sep_one, range(len(low_idx))))
+			n_low = len(low_idx)
+			eff_workers = (os.cpu_count() or 4) if (n_jobs is None or n_jobs < 0) else int(n_jobs)
+			eff_workers = min(max(1, eff_workers), 8)
+			if eff_workers > 1 and backend != 'threading' and (n_low * NY * NX >= 4_000_000) and n_low >= 16:
+				from joblib import Parallel, delayed
+				splits = np.array_split(np.arange(n_low), min(eff_workers, n_low // 8))
+				parts = Parallel(n_jobs=len(splits), backend=backend)(
+					delayed(_sep_lap_slice)(lap_abs_cpu[sp], xx_cpu, yy_cpu, sep_thresh, sep_snr_thresh)
+					for sp in splits
+				)
+				sep_masks_cpu = np.concatenate(parts, axis=0)
+			else:
+				sep_masks_cpu = _sep_lap_slice(lap_abs_cpu, xx_cpu, yy_cpu, sep_thresh, sep_snr_thresh)
 
 			sep_mask_g = cp.asarray(sep_masks_cpu)
 			sharp_low = sep_mask_g.copy()
@@ -1698,7 +1759,6 @@ def gpu_fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=No
 
 		# Dynamic blend inside _fix_bkg_frame when prev_g is provided
 		if prev_g is not None and flux_g is not None:
-			from scipy.ndimage import distance_transform_edt as cpu_edt
 			resid_new = cp.abs(flux_g - frame_g)
 			resid_prev = cp.abs(flux_g - prev_g)
 			delta = resid_new - resid_prev
@@ -1711,15 +1771,14 @@ def gpu_fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=No
 				diff_mask = w_zero & (~w_med)
 				w = cp.where(w_med, 0.0, w)
 				if bool(cp.any(diff_mask)):
-					dm_cpu = cp.asnumpy(diff_mask)
-					w_cpu = cp.asnumpy(w)
-					for k in np.flatnonzero(dm_cpu.any(axis=(1, 2))):
-						wk = w_cpu[k]
-						dmk = dm_cpu[k]
-						wk[dmk] = np.nan
-						_, idx_edt = cpu_edt(np.isnan(wk), return_indices=True)
-						wk[dmk] = wk[tuple(idx_edt[:, dmk])]
-					w = cp.asarray(w_cpu)
+					rk_nv = _get_raw_kernels()['nearest_valid_11x11']
+					w_in_c = cp.ascontiguousarray(w, dtype=cp.float64)
+					dm_c = cp.ascontiguousarray(diff_mask, dtype=cp.bool_)
+					w_out = cp.empty_like(w_in_c)
+					tot_w = B * NY * NX
+					rk_nv(((tot_w + 255) // 256,), (256,),
+						  (w_in_c, dm_c, w_out, np.int32(B), np.int32(NY), np.int32(NX)))
+					w = w_out
 			w = cp.where(sharp_g | phot_mask_g, 0.0, w)
 			frame_g = (1.0 - w) * frame_g + w * prev_g
 
