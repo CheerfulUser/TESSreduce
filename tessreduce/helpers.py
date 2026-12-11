@@ -1624,7 +1624,7 @@ def _fix_bkg_frame(bkg_i, flux_i, bkgmask_i, prev_i, high_bkg_i,
 		sigma_coarse = _block_sigma(resid, anom_box)
 		flagged_coarse = (np.abs(resid) > n_sigma * sigma_coarse) & ~phot_mask
 		import sep as _sep
-		lap_abs = np.abs(laplace(frame)).astype(np.float64)
+		lap_abs = np.require(np.abs(laplace(frame)), dtype=np.float64, requirements=('C', 'W'))
 		_bkg = _sep.Background(lap_abs)
 		lap_sub = lap_abs - _bkg.back()
 		lap_err = _bkg.rms()

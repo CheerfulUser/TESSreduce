@@ -1614,7 +1614,7 @@ def _sep_lap_slice(lap_slice, xx_cpu, yy_cpu, sep_thresh, sep_snr_thresh):
 	n_f, NY, NX = lap_slice.shape
 	out = np.zeros((n_f, NY, NX), dtype=bool)
 	for k in range(n_f):
-		la = np.ascontiguousarray(lap_slice[k], dtype=np.float64)
+		la = np.require(lap_slice[k], dtype=np.float64, requirements=('C', 'W'))
 		_b = _sep.Background(la)
 		lap_sub = la - _b.back()
 		lap_err = _b.rms()
