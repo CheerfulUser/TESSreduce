@@ -763,6 +763,50 @@ def _get_raw_kernels():
 	}
 	''', 'nearest_valid_11x11_f64')
 
+	# 8. Single-launch register-only 3x3 constant-NaN mesh median filter (photutils _filter_grid)
+	_RAW_KERNELS['nanmedian_3x3'] = cp.RawKernel(r'''
+	extern "C" __global__ void nanmedian_3x3_f64(
+		const double* __restrict__ inp,
+		double* __restrict__ out,
+		int B, int MY, int MX
+	) {
+		int idx = blockDim.x * blockIdx.x + threadIdx.x;
+		int total = B * MY * MX;
+		if (idx >= total) return;
+
+		int x = idx % MX;
+		int tmp = idx / MX;
+		int y = tmp % MY;
+		int b = tmp / MY;
+		const double* m = inp + (size_t)b * MY * MX;
+
+		double buf[9];
+		int cnt = 0;
+		for (int dy = -1; dy <= 1; ++dy) {
+			int ny = y + dy;
+			if (ny < 0 || ny >= MY) continue;
+			for (int dx = -1; dx <= 1; ++dx) {
+				int nx = x + dx;
+				if (nx < 0 || nx >= MX) continue;
+				double v = m[ny * MX + nx];
+				if (isfinite(v)) {
+					int j = cnt++;
+					while (j > 0 && buf[j - 1] > v) {
+						buf[j] = buf[j - 1];
+						--j;
+					}
+					buf[j] = v;
+				}
+			}
+		}
+		if (cnt == 0) {
+			out[idx] = nan("");
+		} else {
+			out[idx] = 0.5 * (buf[(cnt - 1) >> 1] + buf[cnt >> 1]);
+		}
+	}
+	''', 'nanmedian_3x3_f64')
+
 	return _RAW_KERNELS
 
 
@@ -1298,21 +1342,45 @@ def _gpu_shepard_idw_fill_mesh(mesh_gpu, n_neighbors=10):
 		for loc_i, f_i in enumerate(partial_idx):
 			groups.setdefault(nan_cpu[loc_i].tobytes(), []).append((loc_i, int(f_i)))
 
+		k_max = min(int(n_neighbors), M)
+		dst_parts = []
+		src_parts = []
+		wt_parts = []
+
 		for key_bytes, items in groups.items():
-			cache_key = (My, Mx, n_neighbors, key_bytes)
+			cache_key = (My, Mx, k_max, key_bytes)
 			cached = _SHEPARD_CACHE.get(cache_key)
 			if cached is None:
 				sample_mask = nan_cpu[items[0][0]]
-				b_idx_np, g_ord_np, w_np = _shepard_idw_weights_cpu(sample_mask, n_neighbors=n_neighbors)
-				cached = (cp.asarray(b_idx_np), cp.asarray(g_ord_np), cp.asarray(w_np, dtype=cp.float64))
-				if len(_SHEPARD_CACHE) > 64:
+				b_idx_np, g_ord_np, w_np = _shepard_idw_weights_cpu(sample_mask, n_neighbors=k_max)
+				if g_ord_np.shape[1] < k_max:
+					pad_w = k_max - g_ord_np.shape[1]
+					g_ord_np = np.pad(g_ord_np, ((0, 0), (0, pad_w)), mode='edge')
+					w_np = np.pad(w_np, ((0, 0), (0, pad_w)), mode='constant', constant_values=0.0)
+				cached = (
+					np.ascontiguousarray(b_idx_np, dtype=np.int32),
+					np.ascontiguousarray(g_ord_np, dtype=np.int32),
+					np.ascontiguousarray(w_np, dtype=np.float64),
+				)
+				if len(_SHEPARD_CACHE) > 512:
 					_SHEPARD_CACHE.clear()
 				_SHEPARD_CACHE[cache_key] = cached
-			b_idx_g, g_ord_g, w_g = cached
-			f_list = cp.asarray([it[1] for it in items], dtype=cp.int32)
-			vals_k = flat[f_list[:, None, None], g_ord_g[None, :, :]]  # (Bg, n_bad, k)
-			filled = cp.sum(vals_k * w_g[None, :, :], axis=2)          # (Bg, n_bad)
-			flat[f_list[:, None], b_idx_g[None, :]] = filled
+			b_idx_np, g_ord_np, w_np = cached
+			if len(b_idx_np) == 0:
+				continue
+			f_base = np.asarray([it[1] * M for it in items], dtype=np.int32)
+			nf = len(f_base)
+			nb = len(b_idx_np)
+			dst_parts.append((f_base[:, None] + b_idx_np[None, :]).reshape(-1))
+			src_parts.append((f_base[:, None, None] + g_ord_np[None, :, :]).reshape(-1, k_max))
+			wt_parts.append(np.broadcast_to(w_np[None, :, :], (nf, nb, k_max)).reshape(-1, k_max))
+
+		if dst_parts:
+			dst_g = cp.asarray(np.concatenate(dst_parts, axis=0), dtype=cp.int32)
+			src_g = cp.asarray(np.concatenate(src_parts, axis=0), dtype=cp.int32)
+			wt_g = cp.asarray(np.concatenate(wt_parts, axis=0), dtype=cp.float64)
+			flat_1d = flat.ravel()
+			flat_1d[dst_g] = cp.sum(flat_1d[src_g] * wt_g, axis=1)
 
 	return out, ~all_nan
 
@@ -1391,7 +1459,16 @@ def _gpu_background2d_batch(frames_gpu, box_size, filter_size=3, sigma=3.0, maxi
 
 	# 3x3 nanmedian filter with mode='constant', cval=np.nan (photutils _filter_grid)
 	fh = int(filter_size) // 2
-	if fh > 0 and (My > 1 or Mx > 1):
+	if fh == 1 and (My > 1 or Mx > 1):
+		mesh_c = cp.ascontiguousarray(mesh, dtype=cp.float64)
+		mesh_out = cp.empty_like(mesh_c)
+		tot_m = B * My * Mx
+		_get_raw_kernels()['nanmedian_3x3'](
+			((tot_m + 255) // 256,), (256,),
+			(mesh_c, mesh_out, np.int32(B), np.int32(My), np.int32(Mx)),
+		)
+		mesh = mesh_out
+	elif fh > 0 and (My > 1 or Mx > 1):
 		padded = cp.pad(mesh, ((0, 0), (fh, fh), (fh, fh)), mode='constant', constant_values=cp.nan)
 		fw = 2 * fh + 1
 		stack = cp.stack(
@@ -1527,6 +1604,9 @@ def _gpu_block_sigma(resid_gpu, valid_mask_gpu, box):
 	return sigma
 
 
+_ANN_EDGES_2_6 = np.array([1.5, 2.5, 3.5, 4.5, 5.5, 6.5], dtype=np.float64)
+
+
 def _sep_lap_slice(lap_slice, xx_cpu, yy_cpu, sep_thresh, sep_snr_thresh):
 	"""Top-level picklable SEP compact-spike extractor for a contiguous slice of Laplacian maps."""
 	import sep as _sep
@@ -1545,34 +1625,38 @@ def _sep_lap_slice(lap_slice, xx_cpu, yy_cpu, sep_thresh, sep_snr_thresh):
 			objects = ()
 		if len(objects) == 0:
 			continue
-		noise = float(np.nanmedian(lap_err))
+		noise = float(np.median(lap_err))
 		sm_k = out[k]
 		for obj in objects:
 			cx, cy = float(obj['x']), float(obj['y'])
 			ix, iy = int(round(cx)), int(round(cy))
-			y0_b, y1_b = max(0, iy - 21), min(NY, iy + 22)
-			x0_b, x1_b = max(0, ix - 21), min(NX, ix + 22)
-			if y1_b <= y0_b or x1_b <= x0_b:
+			rad_ap = int(np.ceil(3.0 * max(float(obj['a']), float(obj['b'])))) + 2
+			y0_a, y1_a = max(0, iy - rad_ap), min(NY, iy + rad_ap + 1)
+			x0_a, x1_a = max(0, ix - rad_ap), min(NX, ix + rad_ap + 1)
+			if y1_a <= y0_a or x1_a <= x0_a:
 				continue
-			ap_sub = np.zeros((y1_b - y0_b, x1_b - x0_b), dtype=bool)
-			_sep.mask_ellipse(ap_sub, cx - x0_b, cy - y0_b, obj['a'], obj['b'], obj['theta'], r=3.0)
-			if ap_sub.sum() == 0 or snr_map[y0_b:y1_b, x0_b:x1_b][ap_sub].mean() <= sep_snr_thresh:
+			ap_sub = np.zeros((y1_a - y0_a, x1_a - x0_a), dtype=bool)
+			_sep.mask_ellipse(ap_sub, cx - x0_a, cy - y0_a, obj['a'], obj['b'], obj['theta'], r=3.0)
+			if ap_sub.sum() == 0 or snr_map[y0_a:y1_a, x0_a:x1_a][ap_sub].mean() <= sep_snr_thresh:
 				continue
-			dist = np.sqrt((xx_cpu[y0_b:y1_b, x0_b:x1_b] - cx) ** 2 + (yy_cpu[y0_b:y1_b, x0_b:x1_b] - cy) ** 2)
-			lap_box = lap_sub[y0_b:y1_b, x0_b:x1_b]
+			y0_r, y1_r = max(0, iy - 7), min(NY, iy + 8)
+			x0_r, x1_r = max(0, ix - 7), min(NX, ix + 8)
+			if y1_r <= y0_r or x1_r <= x0_r:
+				continue
+			dist = np.sqrt((xx_cpu[y0_r:y1_r, x0_r:x1_r] - cx) ** 2 + (yy_cpu[y0_r:y1_r, x0_r:x1_r] - cy) ** 2)
+			bins = np.searchsorted(_ANN_EDGES_2_6, dist.ravel(), side='right')
+			cnt = np.bincount(bins, minlength=7)
+			wsum = np.bincount(bins, weights=lap_sub[y0_r:y1_r, x0_r:x1_r].ravel(), minlength=7)
 			true_r = None
-			for r in range(2, 20):
-				ann = (dist >= r - 0.5) & (dist < r + 0.5)
-				if ann.sum() == 0:
+			for b_idx in range(1, 6):  # corresponds to r = 2, 3, 4, 5, 6
+				if cnt[b_idx] == 0:
 					break
-				if lap_box[ann].mean() < noise:
-					true_r = r - 1
+				if (wsum[b_idx] / cnt[b_idx]) < noise:
+					true_r = b_idx
 					break
-			else:
-				true_r = 19
 			if true_r is None or true_r < 2 or true_r > 5:
 				continue
-			sm_k[y0_b:y1_b, x0_b:x1_b] |= dist <= true_r
+			sm_k[y0_r:y1_r, x0_r:x1_r] |= dist <= true_r
 	return out
 
 
@@ -1641,233 +1725,239 @@ def gpu_fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=No
 	sharp_masks = np.zeros((T, NY, NX), dtype=bool)
 	bad_bkg_masks = np.zeros((T, NY, NX), dtype=bool)
 
-	for s0 in range(0, T, chunk):
-		s1 = min(T, s0 + chunk)
-		B = s1 - s0
-		frame_g = cp.asarray(bkg[s0:s1], dtype=cp.float64)
-		flux_g = cp.asarray(flux[s0:s1], dtype=cp.float64) if flux is not None else None
-		prev_g = cp.asarray(bkg_prev[s0:s1], dtype=cp.float64) if bkg_prev is not None else None
+	eff_workers = (os.cpu_count() or 4) if (n_jobs is None or n_jobs < 0) else int(n_jobs)
+	eff_workers = min(max(1, eff_workers), 8)
+	# SEP C extensions hold the GIL; always use a multi-process pool rather than Python threads
+	sep_backend = 'loky' if backend == 'threading' else backend
+	eff_chunk = max(int(chunk), 512) if (NY * NX <= 16384) else int(chunk)
+	use_sep_pool = (eff_workers > 1) and (int(np.sum(~high_bkg_frames)) >= 32)
+	from contextlib import nullcontext
+	from joblib import Parallel, delayed
+	pool_ctx = Parallel(n_jobs=eff_workers, backend=sep_backend) if use_sep_pool else nullcontext()
 
-		if bkgmask_arr is None:
-			data_src_g = cp.broadcast_to(src_mask_2d_g[None, :, :], (B, NY, NX))
-		elif bkgmask_arr.ndim == 2:
-			data_src_g = cp.broadcast_to(cp.isnan(cp.asarray(bkgmask_arr))[None, :, :], (B, NY, NX))
-		else:
-			data_src_g = cp.isnan(cp.asarray(bkgmask_arr[s0:s1]))
+	with pool_ctx as sep_pool:
+		for s0 in range(0, T, eff_chunk):
+			s1 = min(T, s0 + eff_chunk)
+			B = s1 - s0
+			frame_g = cp.asarray(bkg[s0:s1], dtype=cp.float64)
+			flux_g = cp.asarray(flux[s0:s1], dtype=cp.float64) if flux is not None else None
+			prev_g = cp.asarray(bkg_prev[s0:s1], dtype=cp.float64) if bkg_prev is not None else None
 
-		phot_mask_g = strap_g[None, :, :] | data_src_g
-
-		if has_straps and flux_g is not None:
-			diff_straps = (flux_g - frame_g)[:, :, strap_cols_g]
-			_, excess_g, _ = _gpu_sigma_clipped_stats(diff_straps, sigma=3.0, maxiters=5, axis=1)
-			frame_g[:, :, strap_cols_g] -= excess_g[:, None, :]
-
-		# Photutils default sigma_clip is SigmaClip(sigma=3.0, maxiters=10)
-		trend_g = _gpu_background2d_batch(
-			frame_g, box_size=eff_box, filter_size=3, sigma=3.0, maxiters=10,
-			mask_gpu=phot_mask_g, exclude_percentile=50.0,
-		)
-		resid_g = frame_g - trend_g
-		valid_mask_g = ~phot_mask_g
-
-		hb_slice = high_bkg_frames[s0:s1]
-		low_idx = np.flatnonzero(~hb_slice)
-		sharp_g = cp.zeros((B, NY, NX), dtype=cp.bool_)
-
-		if len(low_idx) > 0:
-			li_g = cp.asarray(low_idx, dtype=cp.int32)
-			r_low = resid_g[li_g]
-			vm_low = valid_mask_g[li_g]
-			pm_low = phot_mask_g[li_g]
-			f_low = frame_g[li_g]
-
-			sig_coarse = _gpu_block_sigma(r_low, vm_low, anom_box)
-			flagged_coarse = (cp.abs(r_low) > (n_sigma * sig_coarse)) & (~pm_low)
-
-			# Compute 2-D Laplacian on GPU across all low-bkg frames at once
-			lap_low = cp.empty_like(f_low)
-			rk_lap = _get_raw_kernels()['laplace_reflect']
-			tot_low = len(low_idx) * NY * NX
-			rk_lap(((tot_low + 255) // 256,), (256,),
-				   (f_low, lap_low, np.int32(len(low_idx)), np.int32(NY), np.int32(NX)))
-			lap_abs_g = cp.abs(lap_low)
-			lap_med = cp.nanmedian(lap_abs_g, axis=(1, 2), keepdims=True)
-			lap_mad = cp.nanmedian(cp.abs(lap_abs_g - lap_med), axis=(1, 2), keepdims=True)
-			is_sharp_g = lap_abs_g > (lap_med + 3.0 * 1.4826 * lap_mad)
-
-			# Run SEP compact-spike extraction directly (or across coarse loky slices on large 266x266 frames;
-			# SEP holds the GIL so Python threads contend, whereas direct C or multi-process slices do not).
-			lap_abs_cpu = cp.asnumpy(lap_abs_g)
-			n_low = len(low_idx)
-			eff_workers = (os.cpu_count() or 4) if (n_jobs is None or n_jobs < 0) else int(n_jobs)
-			eff_workers = min(max(1, eff_workers), 8)
-			if eff_workers > 1 and backend != 'threading' and (n_low * NY * NX >= 4_000_000) and n_low >= 16:
-				from joblib import Parallel, delayed
-				splits = np.array_split(np.arange(n_low), min(eff_workers, n_low // 8))
-				parts = Parallel(n_jobs=len(splits), backend=backend)(
-					delayed(_sep_lap_slice)(lap_abs_cpu[sp], xx_cpu, yy_cpu, sep_thresh, sep_snr_thresh)
-					for sp in splits
-				)
-				sep_masks_cpu = np.concatenate(parts, axis=0)
+			if bkgmask_arr is None:
+				data_src_g = cp.broadcast_to(src_mask_2d_g[None, :, :], (B, NY, NX))
+			elif bkgmask_arr.ndim == 2:
+				data_src_g = cp.broadcast_to(cp.isnan(cp.asarray(bkgmask_arr))[None, :, :], (B, NY, NX))
 			else:
-				sep_masks_cpu = _sep_lap_slice(lap_abs_cpu, xx_cpu, yy_cpu, sep_thresh, sep_snr_thresh)
+				data_src_g = cp.isnan(cp.asarray(bkgmask_arr[s0:s1]))
 
-			sep_mask_g = cp.asarray(sep_masks_cpu)
-			sharp_low = sep_mask_g.copy()
+			phot_mask_g = strap_g[None, :, :] | data_src_g
 
-			if sep_validate:
-				if bool(cp.any(flagged_coarse)):
-					labeled, n_comp = cpx_ndi.label(flagged_coarse, structure=struct_2d_g)
-					if n_comp > 0:
-						n_bins = int(n_comp) + 1
-						lf = labeled.ravel()
-						eb_3d = cp.broadcast_to(edge_border[None, :, :], flagged_coarse.shape)
-						t_edge = cp.bincount(lf, weights=eb_3d.ravel().astype(cp.float64), minlength=n_bins) > 0
-						t_sep = cp.bincount(lf, weights=sep_mask_g.ravel().astype(cp.float64), minlength=n_bins) > 0
-						t_shp = cp.bincount(lf, weights=is_sharp_g.ravel().astype(cp.float64), minlength=n_bins) > 0
-						keep_lbl = (~(t_edge & (~t_sep))) & t_shp & t_sep
-						keep_lbl[0] = False
-						sharp_low |= keep_lbl[labeled]
-			else:
-				sharp_low |= flagged_coarse & is_sharp_g
+			if has_straps and flux_g is not None:
+				diff_straps = (flux_g - frame_g)[:, :, strap_cols_g]
+				_, excess_g, _ = _gpu_sigma_clipped_stats(diff_straps, sigma=3.0, maxiters=5, axis=1)
+				frame_g[:, :, strap_cols_g] -= excess_g[:, None, :]
 
-			smooth_low = flagged_coarse & (~sharp_low)
-			any_anom = cp.any(sharp_low, axis=(1, 2)) | cp.any(smooth_low, axis=(1, 2))
-			if bool(cp.any(any_anom)):
-				ai = cp.flatnonzero(any_anom)
-				f_anom = f_low[ai]
-				pm_anom = pm_low[ai]
-				sh_anom = sharp_low[ai]
-				sm_anom = smooth_low[ai]
+			# Photutils default sigma_clip is SigmaClip(sigma=3.0, maxiters=10)
+			trend_g = _gpu_background2d_batch(
+				frame_g, box_size=eff_box, filter_size=3, sigma=3.0, maxiters=10,
+				mask_gpu=phot_mask_g, exclude_percentile=50.0,
+			)
+			resid_g = frame_g - trend_g
+			valid_mask_g = ~phot_mask_g
 
-				trend_fine = _gpu_background2d_batch(
-					f_anom, box_size=eff_fine, filter_size=3, sigma=3.0, maxiters=10,
-					mask_gpu=(pm_anom | sh_anom), exclude_percentile=50.0,
-				)
-				f_anom = cp.where(sh_anom & (~pm_anom), trend_fine, f_anom)
-				resid_fine = f_anom - trend_fine
-				sig_fine = _gpu_block_sigma(resid_fine, ~pm_anom, anom_box_fine)
-				flagged_fine = (cp.abs(resid_fine) > (n_sigma * sig_fine)) & (~pm_anom)
-				confirmed = sm_anom & flagged_fine
-				if bool(cp.any(confirmed)):
-					dil = cpx_ndi.binary_dilation(confirmed, structure=disk_g[None, :, :]) & (~pm_anom)
-					f_anom = cp.where(dil, trend_fine, f_anom)
-				f_low[ai] = f_anom
+			hb_slice = high_bkg_frames[s0:s1]
+			low_idx = np.flatnonzero(~hb_slice)
+			sharp_g = cp.zeros((B, NY, NX), dtype=cp.bool_)
 
-			frame_g[li_g] = f_low
-			sharp_g[li_g] = sharp_low
-
-		# Dynamic blend inside _fix_bkg_frame when prev_g is provided
-		if prev_g is not None and flux_g is not None:
-			resid_new = cp.abs(flux_g - frame_g)
-			resid_prev = cp.abs(flux_g - prev_g)
-			delta = resid_new - resid_prev
-			_, _, scale = _gpu_sigma_clipped_stats(resid_prev, sigma=3.0, maxiters=5, axis=(1, 2))
-			w = cp.clip(delta / (scale[:, None, None] + 1e-10), 0.0, 1.0)
-			w_zero = w == 0
-			if bool(cp.any(w_zero)):
-				box7 = cp.ones((1, 7, 7), dtype=cp.int32)
-				w_med = cpx_ndi.convolve(w_zero.astype(cp.int32), box7, mode='reflect') >= 25
-				diff_mask = w_zero & (~w_med)
-				w = cp.where(w_med, 0.0, w)
-				if bool(cp.any(diff_mask)):
-					rk_nv = _get_raw_kernels()['nearest_valid_11x11']
-					w_in_c = cp.ascontiguousarray(w, dtype=cp.float64)
-					dm_c = cp.ascontiguousarray(diff_mask, dtype=cp.bool_)
-					w_out = cp.empty_like(w_in_c)
-					tot_w = B * NY * NX
-					rk_nv(((tot_w + 255) // 256,), (256,),
-						  (w_in_c, dm_c, w_out, np.int32(B), np.int32(NY), np.int32(NX)))
-					w = w_out
-			w = cp.where(sharp_g | phot_mask_g, 0.0, w)
-			frame_g = (1.0 - w) * frame_g + w * prev_g
-
-		# Spatial Gaussian smoothing (separate sigma if high_bkg_smooth != gauss_smooth)
-		fixed_g = cp.empty_like(frame_g)
-		if float(high_bkg_smooth) == float(gauss_smooth):
-			fixed_g = cpx_ndi.gaussian_filter(frame_g, sigma=(0.0, float(gauss_smooth), float(gauss_smooth)))
-		else:
 			if len(low_idx) > 0:
 				li_g = cp.asarray(low_idx, dtype=cp.int32)
-				fixed_g[li_g] = cpx_ndi.gaussian_filter(
-					frame_g[li_g], sigma=(0.0, float(gauss_smooth), float(gauss_smooth)))
-			hi_idx = np.flatnonzero(hb_slice)
-			if len(hi_idx) > 0:
-				hi_g = cp.asarray(hi_idx, dtype=cp.int32)
-				fixed_g[hi_g] = cpx_ndi.gaussian_filter(
-					frame_g[hi_g], sigma=(0.0, float(high_bkg_smooth), float(high_bkg_smooth)))
+				r_low = resid_g[li_g]
+				vm_low = valid_mask_g[li_g]
+				pm_low = phot_mask_g[li_g]
+				f_low = frame_g[li_g]
 
-		if has_straps and flux_g is not None:
-			diff_straps2 = (flux_g - fixed_g)[:, :, strap_cols_g]
-			_, excess2_g, _ = _gpu_sigma_clipped_stats(diff_straps2, sigma=3.0, maxiters=5, axis=1)
-			fixed_g[:, :, strap_cols_g] += excess2_g[:, None, :]
+				sig_coarse = _gpu_block_sigma(r_low, vm_low, anom_box)
+				flagged_coarse = (cp.abs(r_low) > (n_sigma * sig_coarse)) & (~pm_low)
 
-		# Bad background high-Laplacian area mask
-		lap_f = cp.empty_like(fixed_g)
-		rk_lap = _get_raw_kernels()['laplace_reflect']
-		tot_b = B * NY * NX
-		rk_lap(((tot_b + 255) // 256,), (256,), (fixed_g, lap_f, np.int32(B), np.int32(NY), np.int32(NX)))
-		lap_fa = cp.abs(lap_f)
-		lmed = cp.nanmedian(lap_fa, axis=(1, 2), keepdims=True)
-		lmad = cp.nanmedian(cp.abs(lap_fa - lmed), axis=(1, 2), keepdims=True)
-		high_lap = lap_fa > (lmed + bad_bkg_sigma * 1.4826 * lmad)
+				# Compute 2-D Laplacian on GPU across all low-bkg frames at once
+				lap_low = cp.empty_like(f_low)
+				rk_lap = _get_raw_kernels()['laplace_reflect']
+				tot_low = len(low_idx) * NY * NX
+				rk_lap(((tot_low + 255) // 256,), (256,),
+					   (f_low, lap_low, np.int32(len(low_idx)), np.int32(NY), np.int32(NX)))
+				lap_abs_g = cp.abs(lap_low)
+				lap_med = cp.nanmedian(lap_abs_g, axis=(1, 2), keepdims=True)
+				lap_mad = cp.nanmedian(cp.abs(lap_abs_g - lap_med), axis=(1, 2), keepdims=True)
+				is_sharp_g = lap_abs_g > (lap_med + 3.0 * 1.4826 * lap_mad)
 
-		bad_chunk = cp.zeros((B, NY, NX), dtype=cp.bool_)
-		if bool(cp.any(high_lap)):
-			lbl, n_l = cpx_ndi.label(high_lap, structure=struct_2d_g)
-			if n_l > 0:
-				areas = cp.bincount(lbl.ravel(), minlength=int(n_l) + 1)
-				keep = areas >= bad_bkg_min_area
-				keep[0] = False
-				if bool(cp.any(keep)):
-					bad_chunk = keep[lbl]
+				lap_abs_cpu = cp.asnumpy(lap_abs_g)
+				n_low = len(low_idx)
+				if sep_pool is not None and n_low >= 32:
+					splits = np.array_split(np.arange(n_low), min(eff_workers, max(1, n_low // 16)))
+					parts = sep_pool(
+						delayed(_sep_lap_slice)(lap_abs_cpu[sp], xx_cpu, yy_cpu, sep_thresh, sep_snr_thresh)
+						for sp in splits
+					)
+					sep_masks_cpu = np.concatenate(parts, axis=0)
+				else:
+					sep_masks_cpu = _sep_lap_slice(lap_abs_cpu, xx_cpu, yy_cpu, sep_thresh, sep_snr_thresh)
 
-		# Step 6: _fit_residual_bkg surface correction when flux and bkgmask are supplied
-		if flux_g is not None and bkgmask_arr is not None:
-			res_in = flux_g - fixed_g
-			unmasked_cnt = cp.sum(~data_src_g, axis=(1, 2))
-			can_fit = unmasked_cnt >= 4
-			if bool(cp.any(can_fit)):
-				masked_res = cp.where((~data_src_g) & cp.isfinite(res_in), res_in, cp.nan)
-				rmed = cp.nanmedian(masked_res, axis=(1, 2), keepdims=True)
-				rstd = cp.nanstd(masked_res, axis=(1, 2), keepdims=True)
-				rmed = cp.where(cp.isfinite(rmed), rmed, 0.0)
-				rstd = cp.where(cp.isfinite(rstd), rstd, 0.0)
-				trans_mask = data_src_g | (cp.abs(res_in - rmed) > 5.0 * rstd)
+				sep_mask_g = cp.asarray(sep_masks_cpu)
+				sharp_low = sep_mask_g.copy()
 
-				corr_g = _gpu_background2d_batch(
-					res_in, box_size=res_box, filter_size=3, sigma=3.0, maxiters=5,
-					mask_gpu=trans_mask, exclude_percentile=10.0, fill_value=0.0,
-				)
-				corr_g = cp.where(can_fit[:, None, None], corr_g, 0.0)
-				corr_resid = res_in - corr_g
-				cr_masked = cp.where(~data_src_g, corr_resid, cp.nan)
-				_, _, cr_std = _gpu_sigma_clipped_stats(cr_masked, sigma=3.0, maxiters=5, axis=(1, 2))
-				flagged_cr = cp.abs(corr_resid) > (n_sigma * cr_std[:, None, None])
+				if sep_validate:
+					if bool(cp.any(flagged_coarse)):
+						labeled, n_comp = cpx_ndi.label(flagged_coarse, structure=struct_2d_g)
+						if n_comp > 0:
+							n_bins = int(n_comp) + 1
+							lf = labeled.ravel()
+							eb_3d = cp.broadcast_to(edge_border[None, :, :], flagged_coarse.shape)
+							t_edge = cp.bincount(lf, weights=eb_3d.ravel().astype(cp.float64), minlength=n_bins) > 0
+							t_sep = cp.bincount(lf, weights=sep_mask_g.ravel().astype(cp.float64), minlength=n_bins) > 0
+							t_shp = cp.bincount(lf, weights=is_sharp_g.ravel().astype(cp.float64), minlength=n_bins) > 0
+							keep_lbl = (~(t_edge & (~t_sep))) & t_shp & t_sep
+							keep_lbl[0] = False
+							sharp_low |= keep_lbl[labeled]
+				else:
+					sharp_low |= flagged_coarse & is_sharp_g
 
-				if bool(cp.any(flagged_cr)):
-					lap_cr = cp.empty_like(corr_resid)
-					rk_lap(((tot_b + 255) // 256,), (256,),
-						   (corr_resid, lap_cr, np.int32(B), np.int32(NY), np.int32(NX)))
-					lap_cra = cp.abs(lap_cr)
-					crm = cp.nanmedian(lap_cra, axis=(1, 2), keepdims=True)
-					crs = cp.nanmedian(cp.abs(lap_cra - crm), axis=(1, 2), keepdims=True)
-					is_shp_cr = lap_cra > (crm + 3.0 * 1.4826 * crs)
-					lbl_c, n_c = cpx_ndi.label(flagged_cr, structure=struct_2d_g)
-					if n_c > 0:
-						nb = int(n_c) + 1
-						lf = lbl_c.ravel()
-						csz = cp.bincount(lf, minlength=nb)
-						scnt = cp.bincount(lf, weights=is_shp_cr.ravel().astype(cp.float64), minlength=nb)
-						sup = (scnt / cp.maximum(csz, 1)) >= 0.3
-						sup[0] = False
-						if bool(cp.any(sup)):
-							corr_g = cp.where(sup[lbl_c], 0.0, corr_g)
-				fixed_g += corr_g
+				smooth_low = flagged_coarse & (~sharp_low)
+				any_anom = cp.any(sharp_low, axis=(1, 2)) | cp.any(smooth_low, axis=(1, 2))
+				if bool(cp.any(any_anom)):
+					ai = cp.flatnonzero(any_anom)
+					f_anom = f_low[ai]
+					pm_anom = pm_low[ai]
+					sh_anom = sharp_low[ai]
+					sm_anom = smooth_low[ai]
 
-		bkg_fixed[s0:s1] = cp.asnumpy(fixed_g)
-		sharp_masks[s0:s1] = cp.asnumpy(sharp_g)
-		bad_bkg_masks[s0:s1] = cp.asnumpy(bad_chunk)
+					trend_fine = _gpu_background2d_batch(
+						f_anom, box_size=eff_fine, filter_size=3, sigma=3.0, maxiters=10,
+						mask_gpu=(pm_anom | sh_anom), exclude_percentile=50.0,
+					)
+					f_anom = cp.where(sh_anom & (~pm_anom), trend_fine, f_anom)
+					resid_fine = f_anom - trend_fine
+					sig_fine = _gpu_block_sigma(resid_fine, ~pm_anom, anom_box_fine)
+					flagged_fine = (cp.abs(resid_fine) > (n_sigma * sig_fine)) & (~pm_anom)
+					confirmed = sm_anom & flagged_fine
+					if bool(cp.any(confirmed)):
+						dil = cpx_ndi.binary_dilation(confirmed, structure=disk_g[None, :, :]) & (~pm_anom)
+						f_anom = cp.where(dil, trend_fine, f_anom)
+					f_low[ai] = f_anom
+
+				frame_g[li_g] = f_low
+				sharp_g[li_g] = sharp_low
+
+			# Dynamic blend inside _fix_bkg_frame when prev_g is provided
+			if prev_g is not None and flux_g is not None:
+				resid_new = cp.abs(flux_g - frame_g)
+				resid_prev = cp.abs(flux_g - prev_g)
+				delta = resid_new - resid_prev
+				_, _, scale = _gpu_sigma_clipped_stats(resid_prev, sigma=3.0, maxiters=5, axis=(1, 2))
+				w = cp.clip(delta / (scale[:, None, None] + 1e-10), 0.0, 1.0)
+				w_zero = w == 0
+				if bool(cp.any(w_zero)):
+					box7 = cp.ones((1, 7, 7), dtype=cp.int32)
+					w_med = cpx_ndi.convolve(w_zero.astype(cp.int32), box7, mode='reflect') >= 25
+					diff_mask = w_zero & (~w_med)
+					w = cp.where(w_med, 0.0, w)
+					if bool(cp.any(diff_mask)):
+						rk_nv = _get_raw_kernels()['nearest_valid_11x11']
+						w_in_c = cp.ascontiguousarray(w, dtype=cp.float64)
+						dm_c = cp.ascontiguousarray(diff_mask, dtype=cp.bool_)
+						w_out = cp.empty_like(w_in_c)
+						tot_w = B * NY * NX
+						rk_nv(((tot_w + 255) // 256,), (256,),
+							  (w_in_c, dm_c, w_out, np.int32(B), np.int32(NY), np.int32(NX)))
+						w = w_out
+				w = cp.where(sharp_g | phot_mask_g, 0.0, w)
+				frame_g = (1.0 - w) * frame_g + w * prev_g
+
+			# Spatial Gaussian smoothing (separate sigma if high_bkg_smooth != gauss_smooth)
+			fixed_g = cp.empty_like(frame_g)
+			if float(high_bkg_smooth) == float(gauss_smooth):
+				fixed_g = cpx_ndi.gaussian_filter(frame_g, sigma=(0.0, float(gauss_smooth), float(gauss_smooth)))
+			else:
+				if len(low_idx) > 0:
+					li_g = cp.asarray(low_idx, dtype=cp.int32)
+					fixed_g[li_g] = cpx_ndi.gaussian_filter(
+						frame_g[li_g], sigma=(0.0, float(gauss_smooth), float(gauss_smooth)))
+				hi_idx = np.flatnonzero(hb_slice)
+				if len(hi_idx) > 0:
+					hi_g = cp.asarray(hi_idx, dtype=cp.int32)
+					fixed_g[hi_g] = cpx_ndi.gaussian_filter(
+						frame_g[hi_g], sigma=(0.0, float(high_bkg_smooth), float(high_bkg_smooth)))
+
+			if has_straps and flux_g is not None:
+				diff_straps2 = (flux_g - fixed_g)[:, :, strap_cols_g]
+				_, excess2_g, _ = _gpu_sigma_clipped_stats(diff_straps2, sigma=3.0, maxiters=5, axis=1)
+				fixed_g[:, :, strap_cols_g] += excess2_g[:, None, :]
+
+			# Bad background high-Laplacian area mask
+			lap_f = cp.empty_like(fixed_g)
+			rk_lap = _get_raw_kernels()['laplace_reflect']
+			tot_b = B * NY * NX
+			rk_lap(((tot_b + 255) // 256,), (256,), (fixed_g, lap_f, np.int32(B), np.int32(NY), np.int32(NX)))
+			lap_fa = cp.abs(lap_f)
+			lmed = cp.nanmedian(lap_fa, axis=(1, 2), keepdims=True)
+			lmad = cp.nanmedian(cp.abs(lap_fa - lmed), axis=(1, 2), keepdims=True)
+			high_lap = lap_fa > (lmed + bad_bkg_sigma * 1.4826 * lmad)
+
+			bad_chunk = cp.zeros((B, NY, NX), dtype=cp.bool_)
+			if bool(cp.any(high_lap)):
+				lbl, n_l = cpx_ndi.label(high_lap, structure=struct_2d_g)
+				if n_l > 0:
+					areas = cp.bincount(lbl.ravel(), minlength=int(n_l) + 1)
+					keep = areas >= bad_bkg_min_area
+					keep[0] = False
+					if bool(cp.any(keep)):
+						bad_chunk = keep[lbl]
+
+			# Step 6: _fit_residual_bkg surface correction when flux and bkgmask are supplied
+			if flux_g is not None and bkgmask_arr is not None:
+				res_in = flux_g - fixed_g
+				unmasked_cnt = cp.sum(~data_src_g, axis=(1, 2))
+				can_fit = unmasked_cnt >= 4
+				if bool(cp.any(can_fit)):
+					masked_res = cp.where((~data_src_g) & cp.isfinite(res_in), res_in, cp.nan)
+					rmed = cp.nanmedian(masked_res, axis=(1, 2), keepdims=True)
+					rstd = cp.nanstd(masked_res, axis=(1, 2), keepdims=True)
+					rmed = cp.where(cp.isfinite(rmed), rmed, 0.0)
+					rstd = cp.where(cp.isfinite(rstd), rstd, 0.0)
+					trans_mask = data_src_g | (cp.abs(res_in - rmed) > 5.0 * rstd)
+
+					corr_g = _gpu_background2d_batch(
+						res_in, box_size=res_box, filter_size=3, sigma=3.0, maxiters=5,
+						mask_gpu=trans_mask, exclude_percentile=10.0, fill_value=0.0,
+					)
+					corr_g = cp.where(can_fit[:, None, None], corr_g, 0.0)
+					corr_resid = res_in - corr_g
+					cr_masked = cp.where(~data_src_g, corr_resid, cp.nan)
+					_, _, cr_std = _gpu_sigma_clipped_stats(cr_masked, sigma=3.0, maxiters=5, axis=(1, 2))
+					flagged_cr = cp.abs(corr_resid) > (n_sigma * cr_std[:, None, None])
+
+					if bool(cp.any(flagged_cr)):
+						lap_cr = cp.empty_like(corr_resid)
+						rk_lap(((tot_b + 255) // 256,), (256,),
+							   (corr_resid, lap_cr, np.int32(B), np.int32(NY), np.int32(NX)))
+						lap_cra = cp.abs(lap_cr)
+						crm = cp.nanmedian(lap_cra, axis=(1, 2), keepdims=True)
+						crs = cp.nanmedian(cp.abs(lap_cra - crm), axis=(1, 2), keepdims=True)
+						is_shp_cr = lap_cra > (crm + 3.0 * 1.4826 * crs)
+						lbl_c, n_c = cpx_ndi.label(flagged_cr, structure=struct_2d_g)
+						if n_c > 0:
+							nb = int(n_c) + 1
+							lf = lbl_c.ravel()
+							csz = cp.bincount(lf, minlength=nb)
+							scnt = cp.bincount(lf, weights=is_shp_cr.ravel().astype(cp.float64), minlength=nb)
+							sup = (scnt / cp.maximum(csz, 1)) >= 0.3
+							sup[0] = False
+							if bool(cp.any(sup)):
+								corr_g = cp.where(sup[lbl_c], 0.0, corr_g)
+					fixed_g += corr_g
+
+			bkg_fixed[s0:s1] = cp.asnumpy(fixed_g)
+			sharp_masks[s0:s1] = cp.asnumpy(sharp_g)
+			bad_bkg_masks[s0:s1] = cp.asnumpy(bad_chunk)
 
 	return bkg_fixed, sharp_masks, bad_bkg_masks
 

@@ -1634,27 +1634,38 @@ def _fix_bkg_frame(bkg_i, flux_i, bkgmask_i, prev_i, high_bkg_i,
 		except Exception:
 			objects = []
 		sep_mask = np.zeros((NY, NX), dtype=bool)
-		noise = np.nanmedian(lap_err)
+		noise = float(np.median(lap_err))
+		ann_edges = np.array([1.5, 2.5, 3.5, 4.5, 5.5, 6.5], dtype=np.float64)
 		for obj in objects:
-			ap_mask = np.zeros((NY, NX), dtype=bool)
-			_sep.mask_ellipse(ap_mask, obj['x'], obj['y'], obj['a'], obj['b'], obj['theta'], r=3.0)
-			if ap_mask.sum() == 0 or snr_map[ap_mask].mean() <= sep_snr_thresh:
+			cx, cy = float(obj['x']), float(obj['y'])
+			ix, iy = int(round(cx)), int(round(cy))
+			rad_ap = int(np.ceil(3.0 * max(float(obj['a']), float(obj['b'])))) + 2
+			y0_a, y1_a = max(0, iy - rad_ap), min(NY, iy + rad_ap + 1)
+			x0_a, x1_a = max(0, ix - rad_ap), min(NX, ix + rad_ap + 1)
+			if y1_a <= y0_a or x1_a <= x0_a:
 				continue
-			cx, cy = obj['x'], obj['y']
-			dist = np.sqrt((xx - cx)**2 + (yy - cy)**2)
+			ap_sub = np.zeros((y1_a - y0_a, x1_a - x0_a), dtype=bool)
+			_sep.mask_ellipse(ap_sub, cx - x0_a, cy - y0_a, obj['a'], obj['b'], obj['theta'], r=3.0)
+			if ap_sub.sum() == 0 or snr_map[y0_a:y1_a, x0_a:x1_a][ap_sub].mean() <= sep_snr_thresh:
+				continue
+			y0_r, y1_r = max(0, iy - 7), min(NY, iy + 8)
+			x0_r, x1_r = max(0, ix - 7), min(NX, ix + 8)
+			if y1_r <= y0_r or x1_r <= x0_r:
+				continue
+			dist = np.sqrt((xx[y0_r:y1_r, x0_r:x1_r] - cx)**2 + (yy[y0_r:y1_r, x0_r:x1_r] - cy)**2)
+			bins = np.searchsorted(ann_edges, dist.ravel(), side='right')
+			cnt = np.bincount(bins, minlength=7)
+			wsum = np.bincount(bins, weights=lap_sub[y0_r:y1_r, x0_r:x1_r].ravel(), minlength=7)
 			true_r = None
-			for r in range(2, 20):
-				ann = (dist >= r - 0.5) & (dist < r + 0.5)
-				if ann.sum() == 0:
+			for b_idx in range(1, 6):
+				if cnt[b_idx] == 0:
 					break
-				if lap_sub[ann].mean() < noise:
-					true_r = r - 1
+				if (wsum[b_idx] / cnt[b_idx]) < noise:
+					true_r = b_idx
 					break
-			else:
-				true_r = 19
 			if true_r is None or true_r < 2 or true_r > 5:
 				continue
-			sep_mask |= dist <= true_r
+			sep_mask[y0_r:y1_r, x0_r:x1_r] |= dist <= true_r
 		lap_med = np.nanmedian(lap_abs)
 		lap_mad = np.nanmedian(np.abs(lap_abs - lap_med))
 		is_sharp = lap_abs > lap_med + 3 * 1.4826 * lap_mad

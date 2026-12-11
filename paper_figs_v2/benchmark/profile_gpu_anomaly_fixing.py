@@ -98,6 +98,15 @@ def main():
 	sep_mask_g = cp.asarray(sep_masks_cpu)
 	timings['cpu_sep_lap_slice_serial_s'] = sync_time(t0)
 
+	from joblib import Parallel, delayed
+	with Parallel(n_jobs=8, backend='loky') as pool:
+		splits = np.array_split(np.arange(B), 8)
+		_ = pool(delayed(_sep_lap_slice)(lap_abs_cpu[:1], xx, yy, 3.0, 2.0) for _ in range(8))
+		t0 = time.perf_counter()
+		parts = pool(delayed(_sep_lap_slice)(lap_abs_cpu[sp], xx, yy, 3.0, 2.0) for sp in splits)
+		sep_mask_g = cp.asarray(np.concatenate(parts, axis=0))
+		timings['cpu_sep_lap_slice_8core_s'] = sync_time(t0)
+
 	t0 = time.perf_counter()
 	struct_2d_g = cp.zeros((3, 3, 3), dtype=cp.int32)
 	struct_2d_g[1, 1, :] = 1

@@ -255,6 +255,57 @@ class TestCpuMathematicalIdentities(unittest.TestCase):
 
 			assert_allclose(sigma, ref_sig, rtol=0, atol=0)
 
+	def test_sep_lap_slice_matches_legacy_full_frame_loop_bit_identically(self):
+		"""Cropped 15x15 searchsorted+bincount SEP radial check must match legacy full-frame range(2,20) bit-for-bit."""
+		import sep as _sep
+		from tessreduce.gpu_backend import _sep_lap_slice
+
+		rng = np.random.default_rng(2026)
+		T, NY, NX = 8, 90, 96
+		yy, xx = np.mgrid[:NY, :NX]
+		lap_cube = np.abs(rng.normal(0.0, 1.5, (T, NY, NX)))
+		# Inject compact spikes (true_r in 2..5), single-pixel spikes (true_r=1), and broad structures (true_r > 5)
+		for f in range(T):
+			lap_cube[f, 20 + f:23 + f, 30:33] += 40.0
+			lap_cube[f, 55, 62] += 90.0
+			lap_cube[f, 60:76, 10:26] += 35.0
+			lap_cube[f, 1:4, 2:5] += 50.0  # near border
+
+		fast = _sep_lap_slice(lap_cube, xx, yy, 3.0, 2.0)
+
+		legacy = np.zeros_like(fast)
+		for k in range(T):
+			la = np.ascontiguousarray(lap_cube[k], dtype=np.float64)
+			_b = _sep.Background(la)
+			lap_sub = la - _b.back()
+			lap_err = _b.rms()
+			snr_map = lap_sub / (lap_err + 1e-10)
+			objects = _sep.extract(lap_sub, thresh=3.0, err=lap_err)
+			noise = np.nanmedian(lap_err)
+			for obj in objects:
+				ap_mask = np.zeros((NY, NX), dtype=bool)
+				_sep.mask_ellipse(ap_mask, obj['x'], obj['y'], obj['a'], obj['b'], obj['theta'], r=3.0)
+				if ap_mask.sum() == 0 or snr_map[ap_mask].mean() <= 2.0:
+					continue
+				cx, cy = obj['x'], obj['y']
+				dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+				true_r = None
+				for r in range(2, 20):
+					ann = (dist >= r - 0.5) & (dist < r + 0.5)
+					if ann.sum() == 0:
+						break
+					if lap_sub[ann].mean() < noise:
+						true_r = r - 1
+						break
+				else:
+					true_r = 19
+				if true_r is None or true_r < 2 or true_r > 5:
+					continue
+				legacy[k] |= dist <= true_r
+
+		self.assertTrue(int(fast.sum()) > 0)
+		assert_allclose(fast, legacy, rtol=0, atol=0)
+
 
 @unittest.skipUnless(gpu_available(), 'CUDA GPU / CuPy not available on this host')
 class TestGpuKernelParity(unittest.TestCase):
