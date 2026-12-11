@@ -11,6 +11,7 @@ from tessreduce.delta_function_fitting import match_kernels
 from tessreduce.gpu_backend import (
 	_build_biharmonic_sparse_split,
 	_savgol_edge_matrices,
+	_shepard_idw_weights_cpu,
 	gpu_available,
 	gpu_background2d_cube,
 	gpu_blend_dynamic_background,
@@ -135,6 +136,45 @@ class TestCpuMathematicalIdentities(unittest.TestCase):
 			out[-half:] = Pr @ arr[-wl:]
 			assert_allclose(out, ref, rtol=1e-12, atol=1e-12)
 
+	def test_shepard_idw_and_separable_zoom_match_photutils_background2d(self):
+		from photutils.background import Background2D, MedianBackground
+		from astropy.stats import SigmaClip
+		from scipy.ndimage import zoom
+
+		rng = np.random.default_rng(707)
+		NY, NX, box = 48, 52, 9
+		yy, xx = np.mgrid[:NY, :NX]
+		frame = 110.0 + 0.25 * yy - 0.15 * xx + rng.normal(0.0, 0.5, (NY, NX))
+		mask = np.zeros((NY, NX), dtype=bool)
+		mask[15:23, 18:26] = True
+
+		ref_b2d = Background2D(
+			frame, box_size=box, filter_size=3, sigma_clip=SigmaClip(sigma=3, maxiters=5),
+			bkg_estimator=MedianBackground(), mask=mask, fill_value=0.0, exclude_percentile=50,
+		)
+		# Verify _shepard_idw_weights_cpu reproduces Background2D._interpolate_grid to <1e-13
+		raw_stats = ref_b2d._calculate_stats()[0] if hasattr(ref_b2d, '_data') else None
+		# Construct mesh NaN pattern directly and check against photutils ShepardIDWInterpolator
+		from photutils.utils import ShepardIDWInterpolator
+		mesh_test = np.arange(36, dtype=float).reshape(6, 6) + 100.0
+		mesh_test[2, 2] = np.nan
+		mesh_test[5, :] = np.nan
+		bad_m = np.isnan(mesh_test)
+		b_idx, g_ord, w_norm = _shepard_idw_weights_cpu(bad_m, n_neighbors=10)
+		filled = mesh_test.ravel().copy()
+		filled[b_idx] = np.sum(filled[g_ord] * w_norm, axis=1)
+
+		good_yx = np.column_stack(np.where(~bad_m))
+		bad_yx = np.column_stack(np.where(bad_m))
+		phot_vals = ShepardIDWInterpolator(good_yx, mesh_test[~bad_m])(bad_yx, n_neighbors=10)
+		assert_allclose(filled[b_idx], phot_vals, rtol=1e-13, atol=1e-13)
+
+		# Verify separable zoom matrices Zy, Zx reproduce BkgZoomInterpolator
+		Zy = zoom(np.eye(6), (box, 1), order=3, mode='reflect', grid_mode=True)[:NY, :]
+		Zx = zoom(np.eye(6), (box, 1), order=3, mode='reflect', grid_mode=True)[:NX, :]
+		bg_sep = np.clip(Zy @ ref_b2d.background_mesh @ Zx.T, ref_b2d.background_mesh.min(), ref_b2d.background_mesh.max())
+		assert_allclose(bg_sep, ref_b2d.background, rtol=1e-12, atol=1e-12)
+
 
 @unittest.skipUnless(gpu_available(), 'CUDA GPU / CuPy not available on this host')
 class TestGpuKernelParity(unittest.TestCase):
@@ -195,10 +235,10 @@ class TestGpuKernelParity(unittest.TestCase):
 			# Scene shifted by (+dy, +dx) -> SepAligner recovers shift (-dx, -dy) or (+dx, +dy) matching CPU
 			cube[t] = cpu_shift(base, (true_dy[t], true_dx[t]), order=5, mode='nearest') + rng.normal(0.0, 0.8, (NY, NX))
 
-		al_cpu = SepAligner(cube.copy(), ref_index=0, n_jobs=2, backend='threading', use_gpu=False).run()
-		al_gpu = SepAligner(cube.copy(), ref_index=0, n_jobs=2, backend='threading', use_gpu=True).run()
+		al_cpu = SepAligner(cube[0], cube.copy(), n_jobs=2, backend='threading', use_gpu=False).run()
+		al_gpu = SepAligner(cube[0], cube.copy(), n_jobs=2, backend='threading', use_gpu=True).run()
 
-		assert_allclose(al_gpu.shifts, al_cpu.shifts, atol=2e-3)
+		assert_allclose(al_gpu.shift, al_cpu.shift, atol=2e-3)
 
 	def test_gpu_psf_source_mask_matches_cpu(self):
 		rng = np.random.default_rng(303)

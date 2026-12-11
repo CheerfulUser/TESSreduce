@@ -451,6 +451,55 @@ def _get_raw_kernels():
 	}
 	''', 'laplace2d_reflect')
 
+	# 5. Parallel 1-D linear NaN interpolation along axis=0 matching per-pixel np.interp
+	_RAW_KERNELS['interp_nans_f32'] = cp.RawKernel(r'''
+	extern "C" __global__ void interp_nans_axis0_f32(
+		float* __restrict__ sub,
+		const float* __restrict__ t_seg,
+		int N, int K
+	) {
+		int k = blockDim.x * blockIdx.x + threadIdx.x;
+		if (k >= K) return;
+
+		int first_valid = -1;
+		for (int i = 0; i < N; ++i) {
+			if (isfinite(sub[(size_t)i * K + k])) {
+				first_valid = i;
+				break;
+			}
+		}
+		if (first_valid < 0) {
+			for (int i = 0; i < N; ++i) sub[(size_t)i * K + k] = 0.0f;
+			return;
+		}
+		float first_val = sub[(size_t)first_valid * K + k];
+		for (int i = 0; i < first_valid; ++i) {
+			sub[(size_t)i * K + k] = first_val;
+		}
+
+		int prev = first_valid;
+		for (int nxt = first_valid + 1; nxt < N; ++nxt) {
+			float v_nxt = sub[(size_t)nxt * K + k];
+			if (isfinite(v_nxt)) {
+				if (nxt > prev + 1) {
+					float v_prv = sub[(size_t)prev * K + k];
+					float t0 = t_seg[prev];
+					float dt = t_seg[nxt] - t0;
+					for (int i = prev + 1; i < nxt; ++i) {
+						float alpha = (dt > 0.0f) ? ((t_seg[i] - t0) / dt) : 0.0f;
+						sub[(size_t)i * K + k] = (1.0f - alpha) * v_prv + alpha * v_nxt;
+					}
+				}
+				prev = nxt;
+			}
+		}
+		float last_val = sub[(size_t)prev * K + k];
+		for (int i = prev + 1; i < N; ++i) {
+			sub[(size_t)i * K + k] = last_val;
+		}
+	}
+	''', 'interp_nans_axis0_f32')
+
 	return _RAW_KERNELS
 
 
@@ -518,32 +567,14 @@ def _gpu_interp_nans_axis0(seg_gpu, t_seg_gpu):
 		return seg_gpu
 
 	cols = cp.flatnonzero(has_nan)
-	sub = flat[:, cols].copy()
-	v_sub = valid[:, cols]
-	all_bad = ~cp.any(v_sub, axis=0)
-
-	idx = cp.arange(N, dtype=cp.int32)[:, None]
-	prev_idx = cp.maximum.accumulate(cp.where(v_sub, idx, -1), axis=0)
-	rev_v = v_sub[::-1]
-	rev_idx = cp.maximum.accumulate(cp.where(rev_v, idx, -1), axis=0)
-	next_idx = (N - 1) - rev_idx[::-1]
-
-	lead = prev_idx < 0
-	trail = next_idx >= N
-	prev_c = cp.where(lead, cp.clip(next_idx, 0, N - 1), prev_idx)
-	next_c = cp.where(trail, cp.clip(prev_c, 0, N - 1), next_idx)
-
-	col_idx = cp.arange(sub.shape[1], dtype=cp.int32)[None, :]
-	y0 = sub[prev_c, col_idx]
-	y1 = sub[next_c, col_idx]
-	t0 = t_seg_gpu[prev_c]
-	t1 = t_seg_gpu[next_c]
-	dt = t1 - t0
-	alpha = cp.where(dt > 0, (t_seg_gpu[:, None] - t0) / cp.where(dt > 0, dt, 1.0), 0.0)
-	filled = (1.0 - alpha) * y0 + alpha * y1
-	if bool(cp.any(all_bad)):
-		filled[:, all_bad] = 0.0
-	flat[:, cols] = cp.where(v_sub, sub, filled.astype(flat.dtype))
+	K = int(cols.size)
+	sub = cp.ascontiguousarray(flat[:, cols], dtype=cp.float32)
+	t_f32 = cp.ascontiguousarray(t_seg_gpu, dtype=cp.float32)
+	rk = _get_raw_kernels()['interp_nans_f32']
+	threads = 256
+	blocks = (K + threads - 1) // threads
+	rk((blocks,), (threads,), (sub, t_f32, np.int32(N), np.int32(K)))
+	flat[:, cols] = sub.astype(flat.dtype, copy=False)
 	return seg_gpu
 
 
@@ -931,42 +962,64 @@ def _get_zoom_matrices(my, mx, by, bx, ny, nx):
 	return res
 
 
+_SHEPARD_CACHE = {}
+
+
+def _shepard_idw_weights_cpu(bad_mask_2d, n_neighbors=10):
+	"""Exact cKDTree 1/r Shepard weights matching photutils.utils.ShepardIDWInterpolator tie-breaking."""
+	from scipy.spatial import cKDTree
+
+	good_yx = np.column_stack(np.where(~bad_mask_2d))
+	bad_yx = np.column_stack(np.where(bad_mask_2d))
+	g_idx = np.flatnonzero(~bad_mask_2d.ravel()).astype(np.int32)
+	b_idx = np.flatnonzero(bad_mask_2d.ravel()).astype(np.int32)
+	k = min(int(n_neighbors), len(good_yx))
+	tree = cKDTree(good_yx, leafsize=10)
+	dists, ord_k = tree.query(bad_yx, k=k, eps=0.0)
+	if k == 1:
+		dists = dists[:, None]
+		ord_k = ord_k[:, None]
+	w = 1.0 / np.maximum(dists, 1e-12)
+	w_norm = w / np.sum(w, axis=1, keepdims=True)
+	return b_idx, g_idx[ord_k], w_norm
+
+
 def _gpu_shepard_idw_fill_mesh(mesh_gpu, n_neighbors=10):
-	"""Fill NaN cells in (B, My, Mx) low-resolution background meshes using 10-NN Shepard 1/r IDW."""
+	"""Fill NaN cells in (B, My, Mx) low-resolution background meshes using exact photutils Shepard 1/r IDW."""
 	cp, _, _ = _require_gpu()
-	has_nan_frame = cp.any(cp.isnan(mesh_gpu), axis=(1, 2))
+	nan_mask_g = cp.isnan(mesh_gpu)
+	has_nan_frame = cp.any(nan_mask_g, axis=(1, 2))
 	if not bool(cp.any(has_nan_frame)):
-		return mesh_gpu, ~cp.all(cp.isnan(mesh_gpu), axis=(1, 2))
+		return mesh_gpu, ~cp.all(nan_mask_g, axis=(1, 2))
 
 	B, My, Mx = mesh_gpu.shape
 	M = My * Mx
-	yy, xx = cp.mgrid[:My, :Mx]
-	coords = cp.column_stack([yy.ravel(), xx.ravel()]).astype(cp.float64)
-	dist = cp.sqrt(cp.sum((coords[:, None, :] - coords[None, :, :]) ** 2, axis=-1))
-
 	out = mesh_gpu.copy()
-	all_nan = cp.all(cp.isnan(mesh_gpu), axis=(1, 2))
-	partial_idx = cp.flatnonzero(has_nan_frame & (~all_nan))
+	all_nan = cp.all(nan_mask_g, axis=(1, 2))
+	partial_idx = cp.asnumpy(cp.flatnonzero(has_nan_frame & (~all_nan)))
 	flat = out.reshape(B, M)
 
-	for b in partial_idx.tolist():
-		row = flat[b]
-		bad = cp.isnan(row)
-		good = ~bad
-		g_idx = cp.flatnonzero(good)
-		b_idx = cp.flatnonzero(bad)
-		d_sub = dist[b_idx][:, g_idx]
-		k = min(n_neighbors, int(g_idx.size))
-		if k < int(g_idx.size):
-			ord_k = cp.argpartition(d_sub, k - 1, axis=1)[:, :k]
-			r_idx = cp.arange(b_idx.size)[:, None]
-			d_k = d_sub[r_idx, ord_k]
-			v_k = row[g_idx[ord_k]]
-		else:
-			d_k = d_sub
-			v_k = cp.broadcast_to(row[g_idx][None, :], d_sub.shape)
-		w = 1.0 / cp.maximum(d_k, 1e-12)
-		flat[b, b_idx] = cp.sum(w * v_k, axis=1) / cp.sum(w, axis=1)
+	if len(partial_idx) > 0:
+		nan_cpu = cp.asnumpy(nan_mask_g[partial_idx])  # tiny (B_part, My, Mx) bool array
+		groups = {}
+		for loc_i, f_i in enumerate(partial_idx):
+			groups.setdefault(nan_cpu[loc_i].tobytes(), []).append((loc_i, int(f_i)))
+
+		for key_bytes, items in groups.items():
+			cache_key = (My, Mx, n_neighbors, key_bytes)
+			cached = _SHEPARD_CACHE.get(cache_key)
+			if cached is None:
+				sample_mask = nan_cpu[items[0][0]]
+				b_idx_np, g_ord_np, w_np = _shepard_idw_weights_cpu(sample_mask, n_neighbors=n_neighbors)
+				cached = (cp.asarray(b_idx_np), cp.asarray(g_ord_np), cp.asarray(w_np, dtype=cp.float64))
+				if len(_SHEPARD_CACHE) > 64:
+					_SHEPARD_CACHE.clear()
+				_SHEPARD_CACHE[cache_key] = cached
+			b_idx_g, g_ord_g, w_g = cached
+			f_list = cp.asarray([it[1] for it in items], dtype=cp.int32)
+			vals_k = flat[f_list[:, None, None], g_ord_g[None, :, :]]  # (Bg, n_bad, k)
+			filled = cp.sum(vals_k * w_g[None, :, :], axis=2)          # (Bg, n_bad)
+			flat[f_list[:, None], b_idx_g[None, :]] = filled
 
 	return out, ~all_nan
 
@@ -1563,7 +1616,7 @@ def gpu_shift_images(flux, shifts, ref=None, median=False, chunk=512):
 					 (coeff_b, sh_g, active.astype(cp.int32), shifted_ref,
 					  np.int32(B), np.int32(NY), np.int32(NX), np.int32(npad)))
 			shifted_ref = cp.where(active[:, None, None], shifted_ref, f_clean)
-			out[s0:s1] = cp.asnumpy(f_clean - shifted_ref)
+			out[s0:s1] = cp.asnumpy(f_g - shifted_ref)
 	else:
 		for s0 in range(0, T, chunk):
 			s1 = min(T, s0 + chunk)
@@ -1901,24 +1954,16 @@ def gpu_match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None,
 		coef[g_idx] = cp.linalg.solve(R_qr, Q.T @ Yw_good).T
 
 	def _batched_masked_lstsq(frame_indices, valid_mask_2d):
-		# Solve Aw[ok] x = (Y[ok, i] * sw[ok]) for each frame i in frame_indices via batched normal equations
-		for s0 in range(0, len(frame_indices), 256):
-			f_sub = frame_indices[s0:s0 + 256]
-			m_sub = valid_mask_2d[:, s0:s0 + 256]  # (nrows, B)
-			ok_cnt = cp.sum(m_sub, axis=0) - pad
-			can = ok_cnt > (3 * p_cols)
-			if not bool(cp.any(can)):
+		# Solve Aw[ok] x = (Y[ok, i] * sw[ok]) via Householder QR (avoids squaring kappa(Aw) when conserve=True)
+		for j in range(int(len(frame_indices))):
+			fi = int(frame_indices[j])
+			ok_j = valid_mask_2d[:, j]
+			if int(ok_j.sum()) - pad <= 3 * p_cols:
 				continue
-			f_can = f_sub[can]
-			m_can = m_sub[:, can].astype(cp.float64)  # (nrows, Bc)
-			Yw = cp.where(m_can > 0, Y_g[:, f_can] * sw_g[:, None], 0.0)
-			# G_b = Aw.T @ diag(m_b) @ Aw -> (Bc, p, p)
-			G = cp.einsum('rp,rb,rq->bpq', Aw_g, m_can, Aw_g)
-			rhs = cp.einsum('rp,rb->bp', Aw_g, Yw)
-			# Tiny Tikhonov floor on zero-diagonal singular frames only
-			eye_p = cp.eye(p_cols, dtype=cp.float64)[None, :, :]
-			sol = cp.linalg.solve(G + 1e-24 * eye_p, rhs[..., None])[..., 0]
-			coef[f_can] = sol
+			Aw_sub = Aw_g[ok_j]
+			yw_sub = Y_g[ok_j, fi] * sw_g[ok_j]
+			Qj, Rj = cp.linalg.qr(Aw_sub, mode='reduced')
+			coef[fi] = cp.linalg.solve(Rj, Qj.T @ yw_sub)
 
 	not_good = cp.flatnonzero(~good)
 	if len(not_good) > 0:
