@@ -301,15 +301,20 @@ def eval_one_empty(tess, xy, dt):
 
 
 def eval_q1_q2(tess, stars, empty_pos, threads=8):
-	t0 = time.perf_counter()
-	s_rows = Parallel(n_jobs=threads, backend='threading')(delayed(eval_one_star)(tess, s) for s in stars)
-	t_q1 = time.perf_counter() - t0
-	df = pd.DataFrame(s_rows)
+	saved_gpu = getattr(tess, 'gpu', False)
+	tess.gpu = False
+	try:
+		t0 = time.perf_counter()
+		s_rows = Parallel(n_jobs=threads, backend='threading')(delayed(eval_one_star)(tess, s) for s in stars)
+		t_q1 = time.perf_counter() - t0
+		df = pd.DataFrame(s_rows)
 
-	dt = float(np.nanmedian(np.diff(tess.mjd)))
-	t0 = time.perf_counter()
-	e_res = np.array(Parallel(n_jobs=threads, backend='threading')(delayed(eval_one_empty)(tess, xy, dt) for xy in empty_pos))
-	t_q2 = time.perf_counter() - t0
+		dt = float(np.nanmedian(np.diff(tess.mjd)))
+		t0 = time.perf_counter()
+		e_res = np.array(Parallel(n_jobs=threads, backend='threading')(delayed(eval_one_empty)(tess, xy, dt) for xy in empty_pos))
+		t_q2 = time.perf_counter() - t0
+	finally:
+		tess.gpu = saved_gpu
 
 	zp_val = float(getattr(tess, 'zp', np.nan)) if getattr(tess, 'zp', None) is not None else float('nan')
 	scale = 3631e3 * (10.0 ** (-0.4 * zp_val)) if np.isfinite(zp_val) else float('nan')

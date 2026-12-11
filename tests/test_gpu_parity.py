@@ -9,6 +9,7 @@ import tessreduce as tr
 from tessreduce.adaptive_background import savgol_smooth_3d
 from tessreduce.delta_function_fitting import match_kernels
 from tessreduce.gpu_backend import (
+	_block_sigma_gather_indices,
 	_build_biharmonic_sparse_split,
 	_savgol_edge_matrices,
 	_shepard_idw_weights_cpu,
@@ -197,6 +198,62 @@ class TestCpuMathematicalIdentities(unittest.TestCase):
 		w_rep = np.where(w_den > 1e-12, w_num / np.where(w_den > 1e-12, w_den, 1.0), 0.0)
 		w_out = np.where(diff_mask, w_rep, w1)
 		assert_allclose(w_out, w_ref, rtol=1e-12, atol=1e-12)
+
+	def test_vectorized_block_sigma_matches_nested_loop_bit_identically(self):
+		rng = np.random.default_rng(1234)
+		for NY, NX, box in [(48, 52, 9), (90, 90, 4), (90, 90, 30), (67, 71, 8)]:
+			B = 4
+			r = rng.normal(0.0, 2.0, (B, NY, NX))
+			vm = rng.uniform(0.0, 1.0, (B, NY, NX)) > 0.25
+			vm[1, -box:, -box:] = False  # force cnt < 4 on bottom-right overlap block!
+
+			# Reference loop
+			eff_box = min(box, NY, NX)
+			ref_sig = np.full((B, NY, NX), np.inf, dtype=np.float64)
+			row_starts = [min(r0, NY - eff_box) for r0 in range(0, NY, eff_box)]
+			col_starts = [min(c0, NX - eff_box) for c0 in range(0, NX, eff_box)]
+			for b in range(B):
+				for r0 in row_starts:
+					for c0 in col_starts:
+						vals = r[b, r0:r0 + eff_box, c0:c0 + eff_box][vm[b, r0:r0 + eff_box, c0:c0 + eff_box]]
+						if vals.size >= 4:
+							m = np.nanmedian(vals)
+							ref_sig[b, r0:r0 + eff_box, c0:c0 + eff_box] = 1.4826 * np.nanmedian(np.abs(vals - m))
+
+			# Vectorized 4-slice gather/scatter
+			blk_pix, nr, nc = _block_sigma_gather_indices(NY, NX, eff_box)
+			masked_r = np.where(vm, r, np.nan)
+			blks = masked_r.reshape(B, NY * NX)[:, blk_pix]
+			cnt = np.sum(~np.isnan(blks), axis=2)
+			med = np.nanmedian(blks, axis=2, keepdims=True)
+			mad = 1.4826 * np.nanmedian(np.abs(blks - med), axis=2)
+			ok = (cnt >= 4).reshape(B, nr, nc)
+			val_3d = np.where(ok, mad.reshape(B, nr, nc), np.inf)
+
+			has_rem_r = (NY % eff_box != 0) and (nr > 1)
+			has_rem_c = (NX % eff_box != 0) and (nc > 1)
+			nr_core = (nr - 1) if has_rem_r else nr
+			nc_core = (nc - 1) if has_rem_c else nc
+			sigma = np.full((B, NY, NX), np.inf, dtype=np.float64)
+			r_core_end = nr_core * eff_box
+			c_core_end = nc_core * eff_box
+			if nr_core > 0 and nc_core > 0:
+				sigma[:, :r_core_end, :c_core_end] = np.repeat(np.repeat(val_3d[:, :nr_core, :nc_core], eff_box, axis=1), eff_box, axis=2)
+			if has_rem_c and nr_core > 0:
+				c0 = NX - eff_box
+				rc_val = np.repeat(np.repeat(val_3d[:, :nr_core, nc - 1:nc], eff_box, axis=1), eff_box, axis=2)
+				rc_ok = np.repeat(np.repeat(ok[:, :nr_core, nc - 1:nc], eff_box, axis=1), eff_box, axis=2)
+				sigma[:, :r_core_end, c0:NX] = np.where(rc_ok, rc_val, sigma[:, :r_core_end, c0:NX])
+			if has_rem_r and nc_core > 0:
+				r0 = NY - eff_box
+				rr_val = np.repeat(np.repeat(val_3d[:, nr - 1:nr, :nc_core], eff_box, axis=1), eff_box, axis=2)
+				rr_ok = np.repeat(np.repeat(ok[:, nr - 1:nr, :nc_core], eff_box, axis=1), eff_box, axis=2)
+				sigma[:, r0:NY, :c_core_end] = np.where(rr_ok, rr_val, sigma[:, r0:NY, :c_core_end])
+			if has_rem_r and has_rem_c:
+				r0, c0 = NY - eff_box, NX - eff_box
+				sigma[:, r0:NY, c0:NX] = np.where(ok[:, nr - 1:nr, nc - 1:nc], val_3d[:, nr - 1:nr, nc - 1:nc], sigma[:, r0:NY, c0:NX])
+
+			assert_allclose(sigma, ref_sig, rtol=0, atol=0)
 
 
 @unittest.skipUnless(gpu_available(), 'CUDA GPU / CuPy not available on this host')

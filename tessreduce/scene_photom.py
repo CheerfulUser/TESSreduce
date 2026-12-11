@@ -485,7 +485,8 @@ def fit_scene_lightcurve(stamp_cube, A, prior_flux=None, prior_strength=None, cl
         coeffs = np.full((Ag.shape[-1], nfr), np.nan)
         e_flux = np.full(nfr, np.nan)
         if live_t.any():
-            if use_gpu:
+            import threading
+            if use_gpu and Ag.shape[-1] >= 24 and threading.current_thread() is threading.main_thread():
                 from .gpu_backend import gpu_available, _CP
                 if gpu_available():
                     cp = _CP
