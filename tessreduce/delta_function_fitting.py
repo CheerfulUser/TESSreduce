@@ -15,7 +15,7 @@ def _shifted(reference, size):
 	return out
 
 
-def match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None, smooth=1, segments=None, ridge=0.0, conserve=False):
+def match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None, smooth=1, segments=None, ridge=0.0, conserve=False, use_gpu=False):
 	"""
 	Delta-function basis kernel matching (Bramich 2008). For each frame the kernel K and a constant b minimise
 	sum w (image - reference*K - b)^2 over the fit pixels, which is linear in the size*size kernel values.
@@ -57,6 +57,11 @@ def match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None, smoo
 	kernels : array (n, size, size)
 	bkg : array (n,)
 	"""
+	if use_gpu:
+		from .gpu_backend import gpu_available, gpu_match_kernels
+		if gpu_available():
+			return gpu_match_kernels(images, reference, fit_pix, size=size, clip=clip, weights=weights,
+									 smooth=smooth, segments=segments, ridge=ridge, conserve=conserve)
 	images = np.asarray(images, dtype=float)
 	B = _shifted(reference, size)
 	pix = fit_pix & np.all(np.isfinite(B), axis=0) & np.isfinite(reference)

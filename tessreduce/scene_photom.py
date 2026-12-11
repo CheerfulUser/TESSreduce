@@ -394,7 +394,7 @@ def select_scene_model(prf, cent, target_dxdy, candidates, stamp_size, stamp_cub
 
 
 def fit_scene_lightcurve(stamp_cube, A, prior_flux=None, prior_strength=None, clip_sigma=None, protect=None, pixel_err=None,
-                         weighted=True):
+                         weighted=True, use_gpu=False):
     """Vectorized one-shot scene solve across an entire time series.
 
     Because `A` is frame-independent (position fixed), the whole time series
@@ -485,6 +485,22 @@ def fit_scene_lightcurve(stamp_cube, A, prior_flux=None, prior_strength=None, cl
         coeffs = np.full((Ag.shape[-1], nfr), np.nan)
         e_flux = np.full(nfr, np.nan)
         if live_t.any():
+            if use_gpu:
+                from .gpu_backend import gpu_available, _CP
+                if gpu_available():
+                    cp = _CP
+                    N_g = cp.asarray(N[live_t], dtype=cp.float64)
+                    b_g = cp.asarray(b[live_t], dtype=cp.float64)
+                    try:
+                        Ninv_g = cp.linalg.inv(N_g)
+                    except Exception:
+                        Ninv_g = cp.linalg.pinv(N_g)
+                    c_g = cp.einsum('tij,tj->ti', Ninv_g, b_g).T
+                    e_g = cp.sqrt(cp.maximum(Ninv_g[:, 0, 0], 0.0))
+                    coeffs[:, live_t] = cp.asnumpy(c_g)
+                    e_flux[live_t] = cp.asnumpy(e_g)
+                    flux = coeffs[0]
+                    return flux, e_flux, coeffs
             try:
                 Ninv = np.linalg.inv(N[live_t])
             except np.linalg.LinAlgError:

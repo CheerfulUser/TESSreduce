@@ -194,7 +194,11 @@ def _background2d_frame(frame, box_size, filter_size, sigma, maxiters, mask=None
 	except Exception:
 		return np.full_like(frame, np.nanmedian(frame))
 
-def parallel_background2d(cube, box_size=5, filter_size=3, sigma=3, maxiters=5, n_jobs=-1, mask=None, backend='loky', verbose=0):
+def parallel_background2d(cube, box_size=5, filter_size=3, sigma=3, maxiters=5, n_jobs=-1, mask=None, backend='loky', verbose=0, use_gpu=False):
+	if use_gpu:
+		from .gpu_backend import gpu_available, gpu_background2d_cube
+		if gpu_available():
+			return gpu_background2d_cube(cube, box_size=box_size, filter_size=filter_size, sigma=sigma, maxiters=maxiters, mask=mask)
 	masks = mask if np.ndim(mask) == 3 else [mask] * len(cube)   # 3D mask: one per frame
 	return np.array(Parallel(n_jobs=n_jobs, backend=backend, verbose=verbose)(
 		delayed(_background2d_frame)(frame, box_size, filter_size, sigma, maxiters, mk)
@@ -252,7 +256,7 @@ class LinearBackgroundInterpolator:
 		return out[0] if single else out
 
 
-def smooth_bkg_cube(flux, mask, gauss_smooth=0, interpolate=False, n_jobs=1, backend='loky', verbose=0):
+def smooth_bkg_cube(flux, mask, gauss_smooth=0, interpolate=False, n_jobs=1, backend='loky', verbose=0, use_gpu=False):
 	"""
 	Smooth_bkg of every frame of `flux` under `mask` (1 = usable, NaN = masked; 2D or one per frame).
 	Frames that share the static 2D mask and have no further non-finite pixels are interpolated together
@@ -261,6 +265,13 @@ def smooth_bkg_cube(flux, mask, gauss_smooth=0, interpolate=False, n_jobs=1, bac
 	"""
 	flux = np.asarray(flux)
 	mask = np.asarray(mask)
+	if use_gpu:
+		from .gpu_backend import gpu_available, gpu_smooth_bkg_linear, gpu_smooth_bkg_biharmonic
+		if gpu_available():
+			if interpolate and mask.ndim == 2:
+				return gpu_smooth_bkg_linear(flux, mask, gauss_smooth=gauss_smooth, n_jobs=n_jobs, backend=backend, verbose=verbose)
+			if not interpolate:
+				return gpu_smooth_bkg_biharmonic(flux, mask, gauss_smooth=gauss_smooth)
 	if not interpolate or mask.ndim == 3:
 		return np.array(Parallel(n_jobs=n_jobs, backend=backend, verbose=verbose)(
 			delayed(Smooth_bkg)(frame, gauss_smooth, interpolate) for frame in flux * mask))
@@ -1765,7 +1776,7 @@ def fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=None, 
 							  box_size=16, anom_box=30, anom_box_fine=4, dilate_r=2, gauss_smooth=2,
 							  sep_thresh=3.0, sep_snr_thresh=2.0, sep_validate=True,
 							  high_bkg_frames=None, high_bkg_thresh=200.0, high_bkg_smooth=2.0,
-							  bad_bkg_sigma=10.0, bad_bkg_min_area=100, n_jobs=-1, backend='loky', verbose=0):
+							  bad_bkg_sigma=10.0, bad_bkg_min_area=100, n_jobs=-1, backend='loky', verbose=0, use_gpu=False):
 	"""
 	Fix anomalies (asteroids, cosmic rays) in a background cube.
 
@@ -1798,6 +1809,16 @@ def fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=None, 
 	bkg_fixed : ndarray (T, NY, NX)
 	"""
 	from photutils.background import Background2D, MedianBackground
+	if use_gpu:
+		from .gpu_backend import gpu_available, gpu_fix_background_anomalies
+		if gpu_available():
+			return gpu_fix_background_anomalies(
+				bkg, mask, flux=flux, bkg_prev=bkg_prev, bkgmask=bkgmask, n_sigma=n_sigma,
+				box_size=box_size, anom_box=anom_box, anom_box_fine=anom_box_fine, dilate_r=dilate_r,
+				gauss_smooth=gauss_smooth, sep_thresh=sep_thresh, sep_snr_thresh=sep_snr_thresh,
+				sep_validate=sep_validate, high_bkg_frames=high_bkg_frames, high_bkg_thresh=high_bkg_thresh,
+				high_bkg_smooth=high_bkg_smooth, bad_bkg_sigma=bad_bkg_sigma, bad_bkg_min_area=bad_bkg_min_area,
+			)
 
 	T, NY, NX = bkg.shape
 	mask2d = mask[0] if mask.ndim == 3 else mask
@@ -1924,7 +1945,7 @@ def get_orbit_segments(times_mjd, sector=None, camera=None, vector_path=None,
 
 
 def orbit_ref_subtract(flux, times_mjd, sector=None, camera=None,
-					   vector_path=None, gap_threshold=0.5):
+					   vector_path=None, gap_threshold=0.5, use_gpu=False):
 	"""
 	Subtract a per-orbit reference from each orbit's frames.
 
@@ -1945,6 +1966,11 @@ def orbit_ref_subtract(flux, times_mjd, sector=None, camera=None,
 	segments : ndarray (T,)
 	orbit_refs : dict
 	"""
+	if use_gpu:
+		from .gpu_backend import gpu_available, gpu_orbit_ref_subtract
+		if gpu_available():
+			return gpu_orbit_ref_subtract(flux, times_mjd, sector=sector, camera=camera,
+										  vector_path=vector_path, gap_threshold=gap_threshold)
 	segments = get_orbit_segments(times_mjd, sector=sector, camera=camera,
 								  vector_path=vector_path,
 								  gap_threshold=gap_threshold)
@@ -1978,7 +2004,7 @@ def _blend_frame(bkg_new_i, bkg_prev_i, delta_i, resid_prev_i, sigma, sharp_mask
 	result = np.where(np.isfinite(result), result, bkg_prev_i)
 	return result
 
-def blend_dynamic_background(bkg_new, bkg_prev, flux, sigma=2.0, sharp_masks=None, n_jobs=1, backend='loky', verbose=0):
+def blend_dynamic_background(bkg_new, bkg_prev, flux, sigma=2.0, sharp_masks=None, n_jobs=1, backend='loky', verbose=0, use_gpu=False):
 	"""Per-pixel blend bkg_new toward bkg_prev based on residual quality.
 
 	For each pixel, compares |flux - bkg_new| vs |flux - bkg_prev|. Where
@@ -2001,6 +2027,10 @@ def blend_dynamic_background(bkg_new, bkg_prev, flux, sigma=2.0, sharp_masks=Non
 	-------
 	np.ndarray (T, NY, NX)
 	"""
+	if use_gpu:
+		from .gpu_backend import gpu_available, gpu_blend_dynamic_background
+		if gpu_available():
+			return gpu_blend_dynamic_background(bkg_new, bkg_prev, flux, sigma=sigma, sharp_masks=sharp_masks)
 	bkg_new = np.array(bkg_new)
 	flux = np.array(flux)
 	resid_new = np.abs(flux - bkg_new)

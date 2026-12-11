@@ -395,7 +395,7 @@ def adaptive_medfilt_3d(
 
 # ── Savitzky-Golay smoother ────────────────────────────────────────────────────
 
-def savgol_smooth_3d(data, time=None, gap_thresh=3.0, window_length=None, polyorder=2, sigma_clip=5.0):
+def savgol_smooth_3d(data, time=None, gap_thresh=3.0, window_length=None, polyorder=2, sigma_clip=5.0, use_gpu=False):
     """Apply a Savitzky-Golay filter along the time axis of a (T, X, Y) cube.
 
     Smoothing is applied independently per segment (gaps are not crossed).
@@ -420,6 +420,13 @@ def savgol_smooth_3d(data, time=None, gap_thresh=3.0, window_length=None, polyor
     -------
     smoothed : array (T, X, Y)
     """
+    if use_gpu:
+        from .gpu_backend import gpu_available, gpu_savgol_smooth_3d
+        if gpu_available():
+            return gpu_savgol_smooth_3d(
+                data, time=time, gap_thresh=gap_thresh,
+                window_length=window_length, polyorder=polyorder, sigma_clip=sigma_clip,
+            )
     data = np.asarray(data, dtype=np.float32)
     T, X, Y = data.shape
 
@@ -546,7 +553,7 @@ class AdaptiveBackground:
     >>> smoothed = ab.smoothed
     """
 
-    def __init__(self, data, time, sector, camera, data_path=None, n_jobs=-1, block_size=5, backend='loky', verbose=0):
+    def __init__(self, data, time, sector, camera, data_path=None, n_jobs=-1, block_size=5, backend='loky', verbose=0, use_gpu=False):
         self.data = np.asarray(data, dtype=np.float32)
         self.time = np.asarray(time, dtype=float)
         self.sector = int(sector)
@@ -556,6 +563,7 @@ class AdaptiveBackground:
         self.backend = backend
         self.verbose = verbose
         self.block_size = int(block_size)
+        self.use_gpu = bool(use_gpu)
 
         self.smoothed = None
         self.windows = None
@@ -618,6 +626,7 @@ class AdaptiveBackground:
                 window_length=savgol_window,
                 polyorder=savgol_polyorder,
                 sigma_clip=sigma_clip,
+                use_gpu=getattr(self, 'use_gpu', False),
             )
             self.windows = None
             self.variability = None
