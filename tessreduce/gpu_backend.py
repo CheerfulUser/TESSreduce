@@ -1372,7 +1372,8 @@ def gpu_fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=No
 			w = cp.clip(delta / (scale[:, None, None] + 1e-10), 0.0, 1.0)
 			w_zero = w == 0
 			if bool(cp.any(w_zero)):
-				w_med = cpx_ndi.median_filter(w_zero.astype(cp.float32), size=(1, 7, 7), mode='reflect') > 0.5
+				box7 = cp.ones((1, 7, 7), dtype=cp.int32)
+				w_med = cpx_ndi.convolve(w_zero.astype(cp.int32), box7, mode='reflect') >= 25
 				diff_mask = w_zero & (~w_med)
 				w = cp.where(w_med, 0.0, w)
 				if bool(cp.any(diff_mask)):
