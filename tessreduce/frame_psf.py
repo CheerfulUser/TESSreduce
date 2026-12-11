@@ -106,8 +106,7 @@ class FramePSFModel:
 		if cat is None or len(cat) == 0:
 			raise RuntimeError('frame_psf: no catalogue available')
 		self.cat_x, self.cat_y, self.cat_mag = cat['x'].values.astype(float), cat['y'].values.astype(float), cat['mag'].values.astype(float)
-		col = int(np.clip(tess.column - int(tess.size // 2) + self.nx // 2 + 45, 45, 2090))
-		row = int(np.clip(tess.row - int(tess.size // 2) + self.ny // 2 + 1, 10, 2040))
+		col, row = tess._ccd_col_row(self.nx // 2, self.ny // 2)
 		self.grid = EPSFGrid(sp._prf_cache(tess.camera, tess.ccd, tess.sector, col, row, tess._prf_path))
 		# unresampled star frames: raw / qe minus the pass-2 background shifted back to the raw frame
 		raw = np.asarray(tess.flux_raw, float) / np.asarray(tess.qe, float)
@@ -147,7 +146,8 @@ class FramePSFModel:
 		inside = ((self.cat_x > -3) & (self.cat_x < self.nx + 2) & (self.cat_y > -3) & (self.cat_y < self.ny + 2)
 				  & np.isfinite(self.cat_mag))
 		self.idx = np.flatnonzero(inside)
-		zp = float(tess.zp) if np.isfinite(getattr(tess, 'zp', np.nan)) else 20.44
+		from .field_calibration import _zp_fallback
+		zp = float(tess.zp) if np.isfinite(getattr(tess, 'zp', np.nan)) else float(_zp_fallback(tess, 'no zeropoint set')[0])
 		flux0 = 10 ** (-0.4 * (self.cat_mag[self.idx] - zp))
 		ref = np.nan_to_num(np.asarray(tess.ref, float))
 		cx, cy = (self.nx - 1) / 2, (self.ny - 1) / 2
@@ -179,7 +179,8 @@ class FramePSFModel:
 		inside = ((self.cat_x > -3) & (self.cat_x < self.nx + 2) & (self.cat_y > -3) & (self.cat_y < self.ny + 2)
 				  & np.isfinite(self.cat_mag))
 		self.idx = np.flatnonzero(inside)
-		zp = float(tess.zp) if np.isfinite(getattr(tess, 'zp', np.nan)) else 20.44
+		from .field_calibration import _zp_fallback
+		zp = float(tess.zp) if np.isfinite(getattr(tess, 'zp', np.nan)) else float(_zp_fallback(tess, 'no zeropoint set')[0])
 		flux0 = 10 ** (-0.4 * (self.cat_mag[self.idx] - zp))
 		ref = np.nan_to_num(np.asarray(tess.ref, float))
 		cx, cy = (self.nx - 1) / 2, (self.ny - 1) / 2
@@ -204,8 +205,9 @@ class FramePSFModel:
 			# catalogued star subtracted first (otherwise the nodes absorb the unmodelled faint stars)
 			use = self.cat_mag[self.idx] < self.mag_fit
 			Ag = sum(F[k] * self.W_ref[k] for k in np.flatnonzero(use)).toarray()
-			faint = sum(F[k] * self.W_ref[k] for k in np.flatnonzero(~use))
-			d_g = d - (faint @ g if faint is not 0 else 0) - B @ c_bkg
+			faint_idx = np.flatnonzero(~use)
+			faint = sum(F[k] * self.W_ref[k] for k in faint_idx) if len(faint_idx) else None
+			d_g = d - (faint @ g if faint is not None else 0) - B @ c_bkg
 			# pixels carrying bright-star signal above half the typical pixel error (a relative threshold on the
 			# maximum keeps only a few hundred core pixels and the node fit collapses)
 			signal = (Ag @ g) > 0.5 * self._err_level
@@ -357,8 +359,7 @@ class FramePSFModel:
 		"""
 		h = size // 2
 		cent = (size - 1) / 2
-		col = int(np.clip(self.tess.column - int(self.tess.size // 2) + int(round(x)) + 45, 45, 2090))
-		row = int(np.clip(self.tess.row - int(self.tess.size // 2) + int(round(y)) + 1, 10, 2040))
+		col, row = self.tess._ccd_col_row(x, y)
 		prf = sp._prf_cache(self.tess.camera, self.tess.ccd, self.tess.sector, col, row, self.tess._prf_path)
 		poly = np.column_stack(sp.polynomial_columns(size, poly_order))
 		near = []

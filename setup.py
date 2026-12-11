@@ -11,7 +11,7 @@ from shutil import rmtree
 
 from setuptools import find_packages, setup, Command
 
-version = exec(open('tessreduce/__version__.py').read())
+here = os.path.abspath(os.path.dirname(__file__))
 
 # Package meta-data.
 NAME = 'tessreduce'
@@ -20,7 +20,7 @@ URL = 'https://github.com/CheerfulUser/TESSreduce'
 EMAIL = 'ryanridden@gmail.com'
 AUTHOR ='Ryan Ridden-Harper'
 REQUIRES_PYTHON = '>=3.9.0'
-VERSION = version
+VERSION = None
 
 # What packages are required for this module to be executed?
 REQUIRED = ['lightkurve>=2.0.0',
@@ -30,6 +30,7 @@ REQUIRED = ['lightkurve>=2.0.0',
             'scipy!=1.4.0,!=1.4.1,>=0.19.0',
             'astropy',
             'astroquery',
+            'beautifulsoup4',
             'joblib',
             'scikit-image',
             'scikit-learn',
@@ -51,8 +52,6 @@ EXTRAS = {
 # ------------------------------------------------
 # Except, perhaps the License and Trove Classifiers!
 # If you do change the License, remember to change the Trove Classifier for that!
-
-here = os.path.abspath(os.path.dirname(__file__))
 
 # Import the README and use it as the long-description.
 # Note: this will only work if 'README.md' is present in your MANIFEST.in file!

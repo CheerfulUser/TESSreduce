@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessreduce"
+version = "2.1.0"
+description = "Reduce TESS target pixel files."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9.0"
+authors = [
+	{name = "Ryan Ridden-Harper", email = "ryanridden@gmail.com"}
+]
+dependencies = [
+	"lightkurve>=2.0.0",
+	"numpy>=1.20.0",
+	"photutils>=1.4",
+	"pandas",
+	"scipy!=1.4.0,!=1.4.1,>=0.19.0",
+	"astropy",
+	"astroquery",
+	"beautifulsoup4",
+	"joblib",
+	"scikit-image",
+	"scikit-learn",
+	"Pillow",
+	"requests",
+	"sep",
+	"tqdm",
+	"alerce",
+	"tesswcs>=1.8",
+	"tabulate",
+	"TESS_PRF",
+]
+
+[project.urls]
+Homepage = "https://github.com/CheerfulUser/TESSreduce"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+exclude = ["tests", "*.tests", "*.tests.*", "tests.*"]

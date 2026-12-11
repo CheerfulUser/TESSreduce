@@ -218,6 +218,19 @@ def Get_Catalogue_External(ra,dec,size,Catalog = 'gaia'):
 	
 	return result 
 
+def _gaia_to_tess_ab(df):
+	"""TESS AB magnitude from Gaia DR3 RPmag (and BPmag colour spline when present), matching field_calibration."""
+	from .field_calibration import gaia_tess_mag, GAIA_RP_AB_OFFSET
+	n = len(df)
+	rp = df['RPmag'].values.astype(float) if 'RPmag' in df.columns else np.full(n, np.nan)
+	bp = df['BPmag'].values.astype(float) if 'BPmag' in df.columns else np.full(n, np.nan)
+	g = df['Gmag'].values.astype(float) if 'Gmag' in df.columns else np.full(n, np.nan)
+	tmag = gaia_tess_mag(rp, bp)
+	rp_ok = np.isfinite(rp) & (rp > 0)
+	tmag = np.where(np.isfinite(tmag), tmag, np.where(rp_ok, rp + GAIA_RP_AB_OFFSET, g - 0.40))
+	return tmag
+
+
 def Get_Gaia_External(ra,dec,size,wcsObj,magnitude_limit = 18, Offset = 10):
 	"""
 	Get the coordinates and mag of all gaia sources in the field of view.
@@ -246,7 +259,7 @@ def Get_Gaia_External(ra,dec,size,wcsObj,magnitude_limit = 18, Offset = 10):
 
 	result = result[result.Gmag < magnitude_limit]
 	if len(result) == 0:
-		raise no_targets_found_message
+		raise ValueError('Either no sources were found in the query region or Vizier is unavailable')
 	radecs = np.vstack([result['RA_ICRS'], result['DE_ICRS']]).T
 	try:
 		coords = wcsObj.all_world2pix(radecs, 0) ## TODO, is origin supposed to be zero or one?
@@ -263,18 +276,13 @@ def Get_Gaia_External(ra,dec,size,wcsObj,magnitude_limit = 18, Offset = 10):
 		coords = wcsObj.all_world2pix(radecs, 0) ## TODO, is origin supposed to be zero or one?
 
 	source = result['Source'].values
-	Gmag = result['Gmag'].values
-	RPmag = result['RPmag'].values
-	#Jmag = result['Jmag']
+	tmag_all = _gaia_to_tess_ab(result)
 	ind = (((coords[:,0] >= -10) & (coords[:,1] >= -10)) &
 		   ((coords[:,0] < (size + 10)) & (coords[:,1] < (size + 10))))
 	coords = coords[ind]
 	radecs = radecs[ind]
-	Gmag = Gmag[ind]
-	RPmag = RPmag[ind]
 	source = source[ind]
-	Tmag = np.where(np.isfinite(RPmag) & (RPmag > 0), RPmag + 0.37, Gmag + 0.10 - 0.5)
-	#Jmag = Jmag[ind]
+	Tmag = tmag_all[ind]
 	return radecs, Tmag, source
 
 def Get_Gaia(ra,dec,wcs,shape, magnitude_limit = 18, Offset = 10):
@@ -303,19 +311,14 @@ def Get_Gaia(ra,dec,wcs,shape, magnitude_limit = 18, Offset = 10):
 
 	result = result[result.Gmag < magnitude_limit]
 	if len(result) == 0:
-		raise no_targets_found_message
+		raise ValueError('Either no sources were found in the query region or Vizier is unavailable')
 	radecs = np.vstack([result['RA_ICRS'], result['DE_ICRS']]).T
 	coords = wcs.all_world2pix(radecs, 0) ## TODO, is origin supposed to be zero or one?
-	Gmag = result['Gmag'].values
-	RPmag = result['RPmag'].values
-	#Jmag = result['Jmag']
+	tmag_all = _gaia_to_tess_ab(result)
 	ind = (((coords[:,0] >= -10) & (coords[:,1] >= -10)) &
 		   ((coords[:,0] < (shape[2] + 10)) & (coords[:,1] < (shape[1] + 10))))
 	coords = coords[ind]
-	Gmag = Gmag[ind]
-	RPmag = RPmag[ind]
-	Tmag = np.where(np.isfinite(RPmag) & (RPmag > 0), RPmag + 0.37, Gmag + 0.10 - 0.5)
-	#Jmag = Jmag[ind]
+	Tmag = tmag_all[ind]
 	return coords, Tmag
 
 
@@ -400,7 +403,7 @@ def Get_PS1(ra,dec,wcs,shape, magnitude_limit = 20, Offset = 10):
 	
 	result = result[result.tmag < magnitude_limit]
 	if len(result) == 0:
-		raise no_targets_found_message
+		raise ValueError('Either no sources were found in the query region or Vizier is unavailable')
 	radecs = np.vstack([result['RAJ2000'], result['DEJ2000']]).T
 	coords = wcs.all_world2pix(radecs, 0) ## TODO, is origin supposed to be zero or one?
 	Tessmag = result['tmag'].values
@@ -484,9 +487,10 @@ def Unified_catalog(ra,dec,wcs,shape,magnitude_limit=18,offset=10):
 		result = ps1[keep]
 	else:
 		sm = Get_Catalogue(ra,dec,shape, Catalog = 'skymapper')
-		sm = Skymapper_df(sm)
-		sm = sm[np.isfinite(sm.rmag) & np.isfinite(sm.imag)]# & np.isfinite(result.zmag)& np.isfinite(result.ymag)]
-		sm = PS1_to_TESS_mag(sm)
+		if 'RAJ2000' not in sm.columns:
+			sm = Skymapper_df(sm)
+		sm = sm[np.isfinite(sm.rmag) & np.isfinite(sm.imag)]
+		sm = SM_to_TESS_mag(sm)
 		result = sm
 	# Define the columns for Gaia information
 	result['gaiaid'] = 0
@@ -524,8 +528,7 @@ def Unified_catalog(ra,dec,wcs,shape,magnitude_limit=18,offset=10):
 			row = np.zeros(len(keys)) * np.nan
 			df.RAJ2000 = [gaia.RA_ICRS[i]]; df.DEJ2000 = [gaia.DE_ICRS[i]] 
 			df.gaiaid = [gaia.Source[i]]; df.gaiamag = [gaia.Gmag[i]]
-			#df.tmag = [gaia.Gmag[i] - 0.5] 
-			result = result.append(df,ignore_index=True)
+			result = pd.concat([result, df], ignore_index=True)
 
 		# Find matches from the distance catalog and add them in
 		if False:
@@ -589,13 +592,11 @@ def external_save_cat(tpf,save_path,maglim):
 def external_load_cat(path,maglim):
 
 	gaia = pd.read_csv(path)
-	if 'RPmag' in gaia.columns and 'Gmag' in gaia.columns:
-		RPmag = gaia['RPmag'].values
-		Gmag = gaia['Gmag'].values
-		gaia['mag'] = np.where(np.isfinite(RPmag) & (RPmag > 0), RPmag + 0.37, Gmag + 0.10 - 0.5)
-	elif 'Gmag' in gaia.columns:
-		gaia['mag'] = gaia['Gmag'].values + 0.10 - 0.5
-	gaia = gaia[gaia['mag']<maglim]
+	if 'RA_ICRS' in gaia.columns and 'ra' not in gaia.columns:
+		gaia = gaia.rename(columns={'RA_ICRS': 'ra', 'DE_ICRS': 'dec'})
+	if 'RPmag' in gaia.columns or 'Gmag' in gaia.columns:
+		gaia['mag'] = _gaia_to_tess_ab(gaia)
+	gaia = gaia[np.isfinite(gaia['mag']) & (gaia['mag'] < maglim)]
 	gaia = gaia[['ra','dec','mag']]
 	return gaia
 

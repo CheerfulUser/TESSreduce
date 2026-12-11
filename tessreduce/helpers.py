@@ -173,7 +173,7 @@ def _shift_one(frame, s):
 
 def _shift_ref_one(ref, frame_for_check, s):
 	if np.nansum(abs(frame_for_check)) > 0:
-		return shift(ref, [-s[1], -s[0]], mode='nearest', order=5)
+		return shift(ref, [-s[0], -s[1]], mode='nearest', order=5)
 	return frame_for_check
 
 def parallel_bkg3(data,mask):
@@ -915,15 +915,13 @@ def par_psf_initialise(flux,camera,ccd,sector,column,row,cutoutSize,loc,time_ind
 	if time_ind is None:
 		time_ind = np.arange(0,len(flux))
 
-	if (type(loc[0]) == float) | (type(loc[0]) == np.float64) |  (type(loc[0]) == np.float32):
-		loc[0] = int(loc[0]+0.5)
-	if (type(loc[1]) == float) | (type(loc[1]) == np.float64) |  (type(loc[1]) == np.float32):
-		loc[1] = int(loc[1]+0.5)
+	loc = [int(np.round(loc[0])), int(np.round(loc[1]))]
 	if ffi:
-		col = column
+		col = int(np.clip(column, 46, 2091))
+		row = int(np.clip(row, 2, 2047))
 	else:
-		col = column - int(flux.shape[2]/2-1) + loc[0] # find column and row, when specifying location on a *say* 90x90 px cutout
-		row = row - int(flux.shape[1]/2-1) + loc[1] 
+		col = int(np.clip((column or 45) + loc[0], 46, 2091))
+		row = int(np.clip((row or 1) + loc[1], 2, 2047)) 
 	try:
 		prf = TESS_PRF(camera,ccd,sector,col,row) # initialise psf kernel
 	except:

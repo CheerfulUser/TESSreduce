@@ -44,11 +44,11 @@ def R_val(band,g=None,r=None,gr=None,ext=0,system='ps1'):
 	if (g is not None) & (r is not None):
 		gr = g-r
 
-	if (gr is None) | np.isnan(gr).all():
-		Rb = R[band]['coeff'][1]
+	if (gr is None) or np.isnan(gr).all():
+		Rb = R[band]['coeff'][0]
 	else:
-		Rr0 = R[band]['coeff'][1]
-		Rg0 = R[band]['coeff'][1]
+		Rr0 = R['r']['coeff'][0]
+		Rg0 = R['g']['coeff'][0]
 
 		gr_int = gr - ext*(Rg0 - Rr0)
 

@@ -337,7 +337,7 @@ def Cat_mask(ra,dec,shape,wcs,flux,column,catalogue_path=None,maglim=19,scale=1,
 		gp,gm = Get_Gaia(ra,dec,wcs,shape,magnitude_limit=maglim)
 		gaia = pd.DataFrame(np.array([gp[:,0],gp[:,1],gm]).T,columns=['x','y','mag'])
 
-	image = flux[10]
+	image = flux[min(10, len(flux) - 1)]
 	image = strip_units(image)
 
 	NY, NX = image.shape

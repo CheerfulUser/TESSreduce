@@ -710,7 +710,8 @@ class SepAligner:
         if self.max_sources is not None and len(cores) > self.max_sources:
             cores, positions, weights = cores[:self.max_sources], positions[:self.max_sources], weights[:self.max_sources]
 
-        print(f'[SepAligner] {len(cores)} sources selected for alignment')
+        if verbose > 0 or getattr(getattr(self, '_tr', None), 'verbose', 1) > 0:
+            print(f'{len(cores)} sources selected for alignment')
 
         _, ref_comp, w_cols = _build_composite(
             self._sub_ref, cores, positions, np.asarray(weights), p['core_half'])

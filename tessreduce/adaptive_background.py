@@ -492,17 +492,17 @@ def savgol_smooth_3d(data, time=None, gap_thresh=3.0, window_length=None, polyor
                 seg_flat[:, j] = np.interp(t_seg, t_seg[m], ts[m])
         data_filled2 = data_filled2.reshape(T, X, Y)
         result = _apply_savgol(data_filled2)
+
+        # Per-frame fallback: if the whole frame deviates significantly from the
+        # smooth (i.e. the smooth has smeared a sharp scattered-light transition),
+        # restore the original unsmoothed value for that frame.
+        frame_resid = np.nanmedian(np.abs(result - data_filled), axis=(1, 2))
+        typical = np.nanmedian(frame_resid)
+        mad_frame = np.nanmedian(np.abs(frame_resid - typical))
+        frame_outlier = frame_resid > typical + sigma_clip * 1.4826 * mad_frame
+        result[frame_outlier] = data_filled[frame_outlier]
     else:
         result = first_pass
-
-    # Per-frame fallback: if the whole frame deviates significantly from the
-    # smooth (i.e. the smooth has smeared a sharp scattered-light transition),
-    # restore the original unsmoothed value for that frame.
-    frame_resid = np.nanmedian(np.abs(result - data_filled), axis=(1, 2))
-    typical = np.nanmedian(frame_resid)
-    mad_frame = np.nanmedian(np.abs(frame_resid - typical))
-    frame_outlier = frame_resid > typical + sigma_clip * 1.4826 * mad_frame
-    result[frame_outlier] = data_filled[frame_outlier]
 
     result[nan_mask] = np.nan
     return result
@@ -617,6 +617,7 @@ class AdaptiveBackground:
                 gap_thresh=gap_thresh,
                 window_length=savgol_window,
                 polyorder=savgol_polyorder,
+                sigma_clip=sigma_clip,
             )
             self.windows = None
             self.variability = None

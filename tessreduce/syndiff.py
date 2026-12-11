@@ -1,7 +1,6 @@
 from astropy.table import Table
 import numpy as np
 import matplotlib.pyplot as plt
-from schwimmbad import MultiPool
 from astropy.io import fits
 from astropy.wcs import WCS
 import matplotlib.path as pat
@@ -256,6 +255,7 @@ def Pix_sum(Square):
 
 
 def Regrid_PS(PS1, Corners):
+	from schwimmbad import MultiPool
 	dim1, dim2 = Corners.shape[1:]
 	dim1 -= 1; dim2 -= 1
 	global px, py

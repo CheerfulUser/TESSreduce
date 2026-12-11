@@ -383,11 +383,11 @@ class tessreduce():
 				self.ra = obs_list[0]
 				self.dec = obs_list[1]
 				self.sector = obs_list[2]
-				if event_time is None and len(obs_list) > 4 and np.isfinite(float(obs_list[4])):
-					event_time = float(obs_list[4])
+				if self._event_time is None and len(obs_list) > 4 and obs_list[4] is not None and np.isfinite(float(obs_list[4])):
+					self._event_time = float(obs_list[4])
 			elif isinstance(obs_list, pd.DataFrame):
-				if event_time is None and 'EventMJD' in obs_list.columns:
-					event_time = float(obs_list['EventMJD'].to_numpy()[0])
+				if self._event_time is None and 'EventMJD' in obs_list.columns and np.isfinite(float(obs_list['EventMJD'].to_numpy()[0])):
+					self._event_time = float(obs_list['EventMJD'].to_numpy()[0])
 				self.ra = obs_list['RA'].to_numpy()[0]
 				self.dec = obs_list['DEC'].to_numpy()[0]
 				self.sector = obs_list['Sector'].to_numpy()
@@ -471,6 +471,7 @@ class tessreduce():
 			self.eflux = None
 			self.column = 0
 			self.row = 0
+			self._fix_cutout_position()
 			self.quality = np.zeros(len(self.flux),dtype=int)
 			self.flux_raw = deepcopy(self.flux)
 
@@ -499,7 +500,7 @@ class tessreduce():
 		cutout's first pixel is column = x + 1, row = y + 1, with (x, y) the 0-based FFI array position from
 		tesswcs (checked against a SPOC TPF with known column/row, to 0.02 px).
 		"""
-		if self.column or self.row:
+		if self.column or self.row or self._col_offset:
 			return
 		try:
 			import logging
@@ -517,6 +518,14 @@ class tessreduce():
 				print(f'cutout CCD position from tesswcs: column {self.column}, row {self.row}')
 		except Exception as err:
 			warnings.warn(f'could not recover the cutout CCD position ({err}); straps and PRF positions may be wrong')
+
+	def _ccd_col_row(self,x,y):
+		"""1-based FFI (column, row) of cutout pixel (x, y), clipped inside the TESS_PRF interpolation grid."""
+		base_col = self.column if getattr(self,'column',0) else getattr(self,'_col_offset',0)
+		base_row = getattr(self,'row',0) or 0
+		col = int(np.clip(np.round((base_col or 45) + float(x)),46,2091))
+		row = int(np.clip(np.round((base_row or 1) + float(y)),2,2047))
+		return col, row
 
 	def check_coord(self):
 		"""
@@ -553,8 +562,14 @@ class tessreduce():
 		if self._catalogue_path is not None:
 			result = pd.read_csv(self._catalogue_path)
 		else:
-			result = Get_Catalogue(self.ra,self.dec,self.flux.shape, Catalog = 'gaia')
-		result = result[result.Gmag < maglim]
+			try:
+				result = Get_Catalogue(self.ra,self.dec,self.flux.shape, Catalog = 'gaia')
+			except ValueError as err:
+				warnings.warn(f'_get_gaia: {err}; setting empty Gaia table')
+				self.gaia = pd.DataFrame(columns=['Source','ra','dec','Gmag','BPmag','RPmag','x','y'])
+				return
+		if 'Gmag' in result.columns:
+			result = result[result.Gmag < maglim]
 		result = result.rename(columns={'RA_ICRS': 'ra',
 								'DE_ICRS': 'dec',
 								'e_RA_ICRS': 'e_ra',
@@ -823,61 +838,42 @@ class tessreduce():
 			
 		"""
 
-		from PRF import TESS_PRF
+		from . import scene_photom as sp
 
-		col = self.column + int(self.size//2) # find column and row, when specifying location on a *say* 90x90 px cutout
-		row = self.row + int(self.size//2)
+		col, row = self._ccd_col_row(self.flux.shape[2] // 2, self.flux.shape[1] // 2)
 
-		col += 45 # add on the non-science columns
-		row += 1 # add on the non-science row
-		if col > 2090:
-			col = 2090
-		if row > 2040:
-			row = 2040
+		# Find PRF for cutout (cached locally so sourcehunt does not re-query MAST or fail on transient drops)
+		try:
+			prf = sp._prf_cache(self.camera,self.ccd,self.sector,col,row,self._prf_path)
+		except Exception as e:
+			print(f'Warning: could not load PRF (network error?): {e}')
+			return np.ones((self.flux.shape[0], self.flux.shape[1], self.flux.shape[2]))
 
-		# Find PRF for cutout (depends on Sector, Camera, CCD, Pixel Row, Pixel Column)
-		if self._prf_path is not None:
+		self.prf = prf.locate(5,5,(11,11))
 
-			if self.sector < 4:
-				prf = TESS_PRF(self.camera,self.ccd,self.sector,
-								col,row,
-								localdatadir=f'{self._prf_path}/Sectors1_2_3')
-			else:
-				prf = TESS_PRF(self.camera,self.ccd,self.sector,
-								col,row,
-								localdatadir=f'{self._prf_path}/Sectors4+')
-		else:
-			try:
-				prf = TESS_PRF(self.camera,self.ccd,self.sector,
-										col,row)
-			except Exception as e:
-				print(f'Warning: could not load PRF (network error?): {e}')
-				return np.ones((self.flux.shape[0], self.flux.shape[1], self.flux.shape[2]))
-
-		self.prf =  prf.locate(5,5,(11,11))
-
-		# Iterate through frames to find PRF like sources
-		if getattr(self,'_sourcehunt_method','matched') == 'legacy':
-			hunt = par_psf_source_mask_legacy
-		else:
+		# Iterate through frames to find PRF like sources (top-level callables so multiprocessing can pickle them)
+		legacy = getattr(self,'_sourcehunt_method','matched') == 'legacy'
+		if not legacy:
 			# catalogued sources are masked already (bits 1 and 2); the hunt is for what the catalogue lacks
 			static = np.asarray(self.mask)
 			static = static[0] if static.ndim == 3 else static
 			exclude = (static & 3) > 0
-			hunt = lambda frame, prf, sig: par_psf_source_mask(frame, prf, sig, exclude=exclude)
 		data = (self._flux_aligned - self.ref) #* mask
 		if self.parallel:
-			try:
-				m = Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(hunt)(frame,self.prf,sigma) for frame in data)
-				m = np.array(m)
-			except:
-				m = np.ones_like(data)
-				for i in range(data.shape[0]):
-					m[i] = hunt(data[i],self.prf,sigma)
+			if legacy:
+				m = Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(
+					delayed(par_psf_source_mask_legacy)(frame,self.prf,sigma) for frame in data)
+			else:
+				m = Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(
+					delayed(par_psf_source_mask)(frame,self.prf,sigma,exclude=exclude) for frame in data)
+			m = np.array(m)
 		else:
 			m = np.ones_like(data)
 			for i in range(data.shape[0]):
-				m[i] = hunt(data[i],self.prf,sigma)
+				if legacy:
+					m[i] = par_psf_source_mask_legacy(data[i],self.prf,sigma)
+				else:
+					m[i] = par_psf_source_mask(data[i],self.prf,sigma,exclude=exclude)
 		return m * 1.0
 
 	def _calc_qe(self):#,flux_e):
@@ -2142,19 +2138,18 @@ class tessreduce():
 		m = sigma_clip((self.ref)*ap_sky,sigma=1).mask
 		ap_sky[m] = np.nan
 		
-		if not diff:
+		if not diff and self.diff:
 			data = data + self.ref
+		elif diff and not self.diff and self.ref is not None:
+			data = data - self.ref
 		if mask is not None:
-			ap_sky = mask
+			ap_sky = mask.copy().astype(float)
 			ap_sky[ap_sky==0] = np.nan
 		mean_sky, sky_med, sky_std = sigma_clipped_stats(ap_sky*data,axis=(1,2))
 		#sky_med = np.nanmedian(ap_sky*data,axis=(1,2))
 		#sky_std = np.nanstd(ap_sky*data,axis=(1,2))
 		if phot_method == 'aperture':
-			if self.diff:
-				tar = np.nansum(data*ap_tar,axis=(1,2))
-			else:
-				tar = np.nansum((data+self.ref)*ap_tar,axis=(1,2))
+			tar = np.nansum(data*ap_tar,axis=(1,2))
 			tar -= sky_med * tar_ap**2
 			if self._use_error_image:
 				tar_err = np.nansum((self.eflux)*ap_tar,axis=(1,2))#sky_std * tar_ap**2
@@ -2284,7 +2279,7 @@ class tessreduce():
 		plt.legend(loc=4)
 
 		plt.subplot(122)
-		ap = ap_tar
+		ap = ap_tar.copy().astype(float)
 		ap[ap==0] = np.nan
 		maxind = np.where((np.nanmax(lc[1]) == lc[1]))[0]
 		try:
@@ -2576,29 +2571,16 @@ class tessreduce():
 			DESCRIPTION.
 
 		"""
+		from . import scene_photom as sp
+
 		if time_ind is None:
 			time_ind = np.arange(0,len(self.flux))
 
-		
-		col = self.column - int(self.size//2) + loc[0] # find column and row, when specifying location on a *say* 90x90 px cutout
-		row = self.row - int(self.size//2) + loc[1] 
-
-		if isinstance(loc[0], (float, np.floating, np.float32, np.float64)):
-			loc[0] = int(np.round(loc[0],0))
-		if isinstance(loc[1], (float, np.floating, np.float32, np.float64)):
-			loc[1] = int(np.round(loc[1]))
-
-		col += 45 # add on the non-science columns
-		row += 1 # add on the non-science row
-		if col > 2090:
-			col = 2090
-		if row > 2040:
-			row = 2040
-		row = np.max([row,10])
-		col = np.max([col,45])	
-		try:	
-			prf = TESS_PRF(self.camera,self.ccd,self.sector,col,row) # initialise psf kernel
-		except:
+		loc = [int(np.round(loc[0])), int(np.round(loc[1]))]
+		col, row = self._ccd_col_row(loc[0], loc[1])
+		try:
+			prf = sp._prf_cache(self.camera,self.ccd,self.sector,col,row,self._prf_path)
+		except Exception:
 			print(self.camera,self.ccd,self.sector,col,row)
 			raise ValueError
 		if ref:
@@ -2606,11 +2588,10 @@ class tessreduce():
 			cutout = self.flux[time_ind,ys,xs] + self.ref[ys,xs] # gather cutouts
 		else:
 			cutout = self.flux[time_ind,loc[1]-cutoutSize//2:loc[1]+1+cutoutSize//2,loc[0]-cutoutSize//2:loc[0]+1+cutoutSize//2] # gather cutouts
-		if self._use_error_image:
+		if self._use_error_image and self.eflux is not None:
 			ecutout = self.eflux[time_ind,loc[1]-cutoutSize//2:loc[1]+1+cutoutSize//2,loc[0]-cutoutSize//2:loc[0]+1+cutoutSize//2] # gather cutouts
 		else:
 			ecutout = np.ones_like(cutout) * 0.1
-		#else:
 		return prf, cutout, ecutout
 
 	def moving_psf_photometry(self,xpos,ypos,size=5,time_ind=None,xlim=2,ylim=2):
@@ -2637,41 +2618,42 @@ class tessreduce():
 		flux : array_like
 			Flux light curve across entire sector.
 		"""
+		from .psf_photom import create_psf
+
 		if time_ind is None:
 			if len(xpos) != len(self.flux):
 				m = 'If "times" is not specified then xpos must have the same length as flux.'
 				raise ValueError(m)
-			else:
-				time_ind = np.arange(0,len(flux))
-			if (len(xpos) != len(time_ind)) | (len(ypos) != len(time_ind)):
-				m = 'xpos/ypos and time_ind must be the same length'
-				raise ValueError(m)
+			time_ind = np.arange(0,len(self.flux))
+		if (len(xpos) != len(time_ind)) | (len(ypos) != len(time_ind)):
+			m = 'xpos/ypos and time_ind must be the same length'
+			raise ValueError(m)
 		inds = np.arange(0,len(xpos))
-		if self.parallel:
-			prfs, cutouts, ecutouts = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_initialise)(self.flux,self.camera,self.ccd,
-																						 self.sector,self.column,self.row,
-																					 size,[xpos[i],ypos[i]],time_ind) for i in inds))
-		else:
-			prfs = []
-			cutouts = []
-			for i in range(len(time_ind)):
-				prf, cutout, ecutouts = self._psf_initialise(size,[xpos[i],ypos[i]],time_ind=time_ind[i])
-				prfs += [prf]
-				cutouts += [cutout]
+		prfs = []
+		cutouts = []
+		ecutouts = []
+		for i in inds:
+			prf, cutout, ecutout = self._psf_initialise(size,[xpos[i],ypos[i]],time_ind=time_ind[i])
+			prfs.append(create_psf(prf,size))
+			cutouts.append(cutout)
+			ecutouts.append(ecutout)
 		cutouts = np.array(cutouts)
-		print('made cutouts')
+		ecutouts = np.array(ecutouts)
+		shifts = self.shift if self.shift is not None else np.zeros((len(self.flux),2))
 		if self.parallel:
-			flux, pos = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_full)(cutouts[i],prfs[i],self.shift[i],xlim,ylim) for i in inds))
+			flux, _, pos = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(
+				delayed(par_psf_full)(cutouts[i],ecutouts[i],prfs[i],shifts[time_ind[i]],xlim,ylim) for i in inds))
 		else:
 			flux = []
 			pos = []
-			for i in range(len(xpos)):
-				f, p = par_psf_full(cutouts[i],prfs[i],self.shift[i])
-				flux += [f]
-				pos += [p]
+			for i in inds:
+				f, _, p = par_psf_full(cutouts[i],ecutouts[i],prfs[i],shifts[time_ind[i]],xlim,ylim)
+				flux.append(f)
+				pos.append(p)
 		flux = np.array(flux)
-		pos = np.array(pos)
-		pos[0,:] += xpos; pos[1,:] += ypos
+		pos = np.array(pos).T
+		pos[0,:] += np.asarray(xpos)
+		pos[1,:] += np.asarray(ypos)
 		return flux, pos
 
 	def psf_photutils(self,xPix=None,yPix=None,size=5,local_bkg=False,epsf=None,
@@ -2698,20 +2680,13 @@ class tessreduce():
 
 		if epsf is None:
 			if self.epsf is None:
-				col = self.column - int(self.size//2) + yPix # find column and row, when specifying location on a *say* 90x90 px cutout
-				row = self.row - int(self.size//2) + xPix
-				col += 45 # add on the non-science columns
-				row += 1 # add on the non-science row
-				if col > 2090:
-					col = 2090
-				if row > 2040:
-					row = 2040
-
+				col, row = self._ccd_col_row(xPix, yPix)
 				self.epsf = simulate_epsf(self.camera,self.ccd,self.sector,col,row)
 			epsf = self.epsf
 
 		if local_bkg:
-			localbkg_estimator = LocalBackground(1.5, 7, bkgstat)
+			from photutils.background import LocalBackground, MMMBackground
+			localbkg_estimator = LocalBackground(1.5, 7, MMMBackground())
 		else:
 			localbkg_estimator = None
 		
@@ -2722,7 +2697,7 @@ class tessreduce():
 		ecutouts = eflux[:,yPix-rad:yPix+rad+1,xPix-rad:xPix+rad+1]
 		fit_shape = (size, size)
 		psfphot = PSFPhotometry(epsf, fit_shape, finder=None,aperture_radius=1.5,
-								localbkg_estimator=localbkg_estimator,xy_bounds=(0.05))
+								localbkg_estimator=localbkg_estimator,xy_bounds=(0.05, 0.05))
 		init = Table()
 		init['x_init'] = [size//2]
 		init['y_init'] = [size//2]
@@ -2734,19 +2709,14 @@ class tessreduce():
 				rcut = cutouts[ind] 
 				ecut = ecutouts[ind]
 			elif snap.lower() == 'ref':
-				rcut = self.ref[:,yPix-rad:yPix+rad+1,xPix-rad:xPix+rad+1]
+				rcut = self.ref[yPix-rad:yPix+rad+1,xPix-rad:xPix+rad+1]
 				ecut = ecutouts[self.ref_ind]
 
-			
 			phot = psfphot(rcut, error=ecut,init_params=init)
-			# fit with the best position
-			init2 = Table()
 			init['x_init'] = phot['x_fit']
 			init['y_init'] = phot['y_fit']	
-			flux = np.zeros(len(self.flux)) * np.nan
-			eflux = np.zeros(len(self.flux)) * np.nan
 			psfphot2 = PSFPhotometry(epsf, fit_shape, finder=None,aperture_radius=1.5,
-									 xy_bounds=(0.05),localbkg_estimator=localbkg_estimator)
+									 xy_bounds=(0.05, 0.05),localbkg_estimator=localbkg_estimator)
 			f,ef = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(parallel_photutils)(cutouts[i],ecutouts[i],psfphot2,init) for i in np.arange(len(cutouts))))
 			f = np.array(f).flatten()
 			ef = np.array(ef).flatten()
@@ -2755,8 +2725,10 @@ class tessreduce():
 			epos = phot[['x_err','y_err']].values
 		else:
 			f,ef,pos,epos = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(parallel_photutils)(cutouts[i],ecutouts[i],psfphot,init,True) for i in np.arange(len(cutouts))))
-			pos['x_fit'] += xPix - size//2
-			pos['y_fit'] += xPix - size//2
+			f = np.array(f).flatten()
+			ef = np.array(ef).flatten()
+			pos = np.asarray(pos, dtype=float).reshape(-1, 2) + np.array([xPix - size//2, yPix - size//2])
+			epos = np.asarray(epos, dtype=float).reshape(-1, 2)
 		
 		if return_pos:
 			return f, ef, pos, epos
@@ -2809,86 +2781,77 @@ class tessreduce():
 		if diff is None:
 			diff = self.diff
 		flux = []
+		eflux = []
+		shifts = self.shift if self.shift is not None else np.zeros((len(self.flux),2))
 
-		# if isinstance(xPix,(list,np.ndarray)):
-		# 	self.moving_psf_phot()
-
-		if type(snap) == str:
+		if isinstance(snap, str):
 			if snap == 'all': 
-				prf, cutouts, ecutouts = self._psf_initialise(size,(xPix,yPix),ref=(not diff))	# gather base PRF and the array of cutouts data
+				prf, cutouts, ecutouts = self._psf_initialise(size,(xPix,yPix),ref=(not diff))
 				inds = np.arange(len(cutouts))
 				base = create_psf(prf,size)
-				flux, eflux, pos = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_full)(cutouts[i],base,self.shift[i]) for i in inds))
-
-				#prf, cutouts = self._psf_initialise(size,(xPix,yPix))	# gather base PRF and the array of cutouts data
-				#xShifts = []
-				#yShifts = []
-				#for cutout in tqdm(cutouts):
-				#	PSF = create_psf(prf,size)
-				#	PSF.psf_position(cutout)
-				#	PSF.psf_flux(cutout)
-				#	flux.append(PSF.flux)
-				#	yShifts.append(PSF.source_y)
-				#	xShifts.append(PSF.source_x)
-				#if plot:
-				#	fig,ax = plt.subplots(ncols=3,figsize=(12,4))
-				#	ax[0].plot(flux)
-				#	ax[0].set_ylabel('Flux')
-				#	ax[1].plot(xShifts,marker='.',linestyle=' ')
-				#	ax[1].set_ylabel('xShift')
-				#	ax[2].plot(yShifts,marker='.',linestyle=' ')
-				#	ax[2].set_ylabel('yShift')
+				if self.parallel:
+					flux, eflux, pos = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_full)(cutouts[i],ecutouts[i],base,shifts[i]) for i in inds))
+				else:
+					for i in inds:
+						f_i, ef_i, _ = par_psf_full(cutouts[i],ecutouts[i],base,shifts[i])
+						flux.append(f_i)
+						eflux.append(ef_i)
 			else:
-				if snap == 'brightest': # each cutout has position snapped to brightest frame fit position
-					prf, cutouts, ecutouts = self._psf_initialise(size,(xPix,yPix),ref=(not diff))	# gather base PRF and the array of cutouts data
-					bkg = self.bkg[:,int(yPix),int(xPix)]
-					#lowbkg = bkg < np.nanpercentile(bkg,8)
-					#weight = np.abs(np.nansum(cutouts[:,int(yPix)-1:int(yPix)+2,int(xPix)-1:int(xPix)+2],axis=(1,2))) / bkg
-					weight = np.abs(np.nansum((cutouts / ecutouts)[:,int(yPix)-1:int(yPix)+2,int(xPix)-1:int(xPix)+2],axis=(1,2)))
+				if snap == 'brightest':
+					prf, cutouts, ecutouts = self._psf_initialise(size,(xPix,yPix),ref=(not diff))
+					c = size // 2
+					weight = np.abs(np.nansum((cutouts / ecutouts)[:,c-1:c+2,c-1:c+2],axis=(1,2)))
 					weight[np.isnan(weight)] = 0
-					ind = np.argmax(weight)
-					#ind = np.where(cutouts==np.nanmax(cutouts))[0][0]
+					ind = int(np.argmax(weight))
 					ref = cutouts[ind]
 					base = create_psf(prf,size)
-					base.psf_position(ref,ecutouts[ind],ext_shift=self.shift[ind])
+					base.psf_position(ref,ecutouts[ind],ext_shift=shifts[ind])
 				elif snap == 'ref':
-					prf, cutouts,ecutouts = self._psf_initialise(size,(xPix,yPix),ref=True)	# gather base PRF and the array of cutouts data
+					prf, cutouts, ecutouts = self._psf_initialise(size,(xPix,yPix),ref=True)
 					ref = cutouts[self.ref_ind]
 					base = create_psf(prf,size)
-					base.psf_position(ref,ecutouts[self.ref_ind])
+					base.psf_position(ref,ecutouts[self.ref_ind],ext_shift=shifts[self.ref_ind])
 					if diff:
-						_, cutouts,ecutouts = self._psf_initialise(size,(xPix,yPix),ref=False)
+						_, cutouts, ecutouts = self._psf_initialise(size,(xPix,yPix),ref=False)
 				elif snap == 'fixed':
-					prf, cutouts, ecutouts = self._psf_initialise(size,(xPix,yPix),ref=(not diff))	# gather base PRF and the array of cutouts data
+					prf, cutouts, ecutouts = self._psf_initialise(size,(xPix,yPix),ref=(not diff))
 					base = create_psf(prf,size)
+				inds = np.arange(len(cutouts))
 				if self.parallel:
-					inds = np.arange(len(cutouts))
 					if self.delta_kernel is not None:
-						flux, eflux = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_flux)(cutouts[i],ecutouts[i],base,self.shift[i],bkg_poly_order,self.delta_kernel[i]) for i in inds))
+						flux, eflux = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_flux)(cutouts[i],ecutouts[i],base,shifts[i],bkg_poly_order,self.delta_kernel[i]) for i in inds))
 					else:
-						flux, eflux = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_flux)(cutouts[i],ecutouts[i],base,self.shift[i],bkg_poly_order) for i in inds))
+						flux, eflux = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_flux)(cutouts[i],ecutouts[i],base,shifts[i],bkg_poly_order) for i in inds))
 				else:
-					for i in range(len(cutouts)):
-						flux += [par_psf_flux(cutouts[i],ecutouts[i],base,self.shift[i])]
+					for i in inds:
+						kern = self.delta_kernel[i] if self.delta_kernel is not None else None
+						f_i, ef_i = par_psf_flux(cutouts[i],ecutouts[i],base,shifts[i],bkg_poly_order,kern)
+						flux.append(f_i)
+						eflux.append(ef_i)
 			if plot:
+				import matplotlib.pyplot as plt
 				plt.figure()
 				plt.plot(flux)
 				plt.ylabel('Flux')
 
-			
-		elif type(snap) == int:		# each cutout has position snapped to 'snap' frame fit position (snap is integer)
+		elif isinstance(snap, (int, np.integer)):
+			prf, cutouts, ecutouts = self._psf_initialise(size,(xPix,yPix),ref=(not diff))
 			base = create_psf(prf,size)
-			base.psf_position(cutouts[snap])
+			base.psf_position(cutouts[snap],ecutouts[snap],ext_shift=shifts[snap])
+			inds = np.arange(len(cutouts))
 			if self.parallel:
-				inds = np.arange(len(cutouts))
 				if self.delta_kernel is not None:
-					flux, eflux = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_flux)(cutouts[i],ecutouts[i],base,self.shift[i],bkg_poly_order,self.delta_kernel[i]) for i in inds))
+					flux, eflux = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_flux)(cutouts[i],ecutouts[i],base,shifts[i],bkg_poly_order,self.delta_kernel[i]) for i in inds))
 				else:
-					flux, eflux = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_flux)(cutouts[i],ecutouts[i],base,self.shift[i],bkg_poly_order) for i in inds))
+					flux, eflux = zip(*Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(delayed(par_psf_flux)(cutouts[i],ecutouts[i],base,shifts[i],bkg_poly_order) for i in inds))
 			else:
-				for i in range(len(cutouts)):
-					flux += [par_psf_flux(cutouts[i],ecutouts[i],base,self.shift[i])]
+				for i in inds:
+					kern = self.delta_kernel[i] if self.delta_kernel is not None else None
+					f_i, ef_i = par_psf_flux(cutouts[i],ecutouts[i],base,shifts[i],bkg_poly_order,kern)
+					flux.append(f_i)
+					eflux.append(ef_i)
 			if plot:
+				import matplotlib.pyplot as plt
 				fig,ax = plt.subplots(ncols=1,figsize=(12,4))
 				ax.plot(flux)
 				ax.set_ylabel('Flux')
@@ -2968,10 +2931,7 @@ class tessreduce():
 		xPix = int(np.round(xPix))
 		yPix = int(np.round(yPix))
 
-		col = self.column - int(self.size//2) + xPix + 45
-		row = self.row - int(self.size//2) + yPix + 1
-		col = int(np.clip(col,45,2090))
-		row = int(np.clip(row,10,2040))
+		col, row = self._ccd_col_row(xPix, yPix)
 		prf = sp._prf_cache(self.camera,self.ccd,self.sector,col,row,self._prf_path)
 
 		half = size // 2
@@ -3089,11 +3049,13 @@ class tessreduce():
 				pad = 3
 				dcol = ncat['x'].values - xPix
 				drow = ncat['y'].values - yPix
-				near = (np.abs(dcol) <= half + pad) & (np.abs(drow) <= half + pad)
+				cmag = ncat['mag'].values
+				near = ((np.abs(dcol) <= half + pad) & (np.abs(drow) <= half + pad)
+						& np.isfinite(dcol) & np.isfinite(drow) & np.isfinite(cmag))
 				dsep = np.hypot(dcol - target_dxdy[0],drow - target_dxdy[1])
 				if near.any() and dsep[near].min() < 1.0:
 					k = np.where(near)[0][np.argmin(dsep[near])]
-					w = 10**(-0.4*(ncat['mag'].values - ncat['mag'].values[k]))
+					w = 10**(-0.4*(cmag - cmag[k]))
 					others = near & (np.arange(len(dcol)) != k)
 					tgt_xy = [(dcol[k],drow[k])]
 					oth_xy = list(zip(dcol[others],drow[others]))
@@ -3106,8 +3068,8 @@ class tessreduce():
 													   include_psf_derivatives=include_psf_derivatives)
 						npoly = A0.shape[1] - (3 if include_psf_derivatives else 1)
 						ok = np.isfinite(refc)
-						scale = np.linalg.lstsq(np.column_stack([S_all,A0[:,-npoly:]])[ok],refc[ok],rcond=None)[0][0]
-						sub = cutout - (scale*S_nb).reshape(size,size)[None]
+						scale = max(float(np.linalg.lstsq(np.column_stack([S_all,A0[:,-npoly:]])[ok],refc[ok],rcond=None)[0][0]),0.0)
+						sub = cutout - (scale*S_nb).reshape(size,size)[None] if (len(oth_xy) > 0 and scale > 0) else cutout
 						_, sc = sp.select_neighbours_by_controls(prf,cent,target_dxdy,[],size,sub,poly_order=order,
 																 include_psf_derivatives=include_psf_derivatives,
 																 return_score=True,smooth=ctrl_smooth)
@@ -3403,8 +3365,7 @@ class tessreduce():
 		"""
 		from . import scene_photom as sp
 		xi, yi = int(np.round(xf)), int(np.round(yf))
-		col = int(np.clip(self.column - int(self.size//2) + xi + 45,45,2090))
-		row = int(np.clip(self.row - int(self.size//2) + yi + 1,1,2040))
+		col, row = self._ccd_col_row(xi, yi)
 		prf = sp._prf_cache(self.camera,self.ccd,self.sector,col,row,self._prf_path)
 		cent = (stamp_size - 1) / 2.0
 		p = sp.prf_column(prf,cent,xf - xi,yf - yi,stamp_size).reshape(stamp_size,stamp_size)
@@ -3789,6 +3750,8 @@ class tessreduce():
 						print(f'kernels matched ({_times["kernel matching"]:.2f}s)')
 
 				if self.orbit_ref:
+					if self._ref_image is not None:
+						warnings.warn('orbit_ref=True replaces the difference baseline with per-orbit medians, overriding ref_image')
 					if self.verbose > 0:
 						print('orbit ref subtraction')
 					self.orbit_ref_subtract()
@@ -3822,17 +3785,15 @@ class tessreduce():
 					print(f'  {_name:<35s} {_elapsed:6.2f}s  ({100*_elapsed/_total:5.1f}%)')
 				print(f'  {"total":<35s} {_total:6.2f}s')
 
-		except Exception:
-			print(traceback.format_exc())
-
-		if self._cache_path is not None:
-			try:
-				os.remove(self._cache_path)
-				if self.verbose > 0:
-					print('Cache removed')
-			except OSError:
-				print(f'Failed to remove cache: {self._cache_path}')
-			self._cache_path = None
+		finally:
+			if self._cache_path is not None:
+				try:
+					os.remove(self._cache_path)
+					if self.verbose > 0:
+						print('Cache removed')
+				except OSError:
+					print(f'Failed to remove cache: {self._cache_path}')
+				self._cache_path = None
 
 		
 	def external_photometry(self,size=50,phot=None):
@@ -4377,12 +4338,12 @@ class tessreduce():
 			ind = dist < 1.5
 			close = tab.iloc[ind]
 			
-			d.loc[i,'gmag'] = -2.5*np.log10(np.nansum(maselfflux(close.gmag.values,25))) + 25
-			d.loc[i,'rmag'] = -2.5*np.log10(np.nansum(maselfflux(close.rmag.values,25))) + 25
-			d.loc[i,'imag'] = -2.5*np.log10(np.nansum(maselfflux(close.imag.values,25))) + 25
-			d.loc[i,'zmag'] = -2.5*np.log10(np.nansum(maselfflux(close.zmag.values,25))) + 25
+			d.loc[i,'gmag'] = -2.5*np.log10(np.nansum(mag2flux(close.gmag.values,25))) + 25
+			d.loc[i,'rmag'] = -2.5*np.log10(np.nansum(mag2flux(close.rmag.values,25))) + 25
+			d.loc[i,'imag'] = -2.5*np.log10(np.nansum(mag2flux(close.imag.values,25))) + 25
+			d.loc[i,'zmag'] = -2.5*np.log10(np.nansum(mag2flux(close.zmag.values,25))) + 25
 			if system == 'ps1':
-				d.loc[i,'ymag'] = -2.5*np.log10(np.nansum(maselfflux(close.ymag.values,25))) + 25
+				d.loc[i,'ymag'] = -2.5*np.log10(np.nansum(mag2flux(close.ymag.values,25))) + 25
 		# convert to tess mags
 		if len(d) < 10:
 			print('!!!WARNING!!! field calibration is unreliable, using the default zp = 20.44')
@@ -4506,7 +4467,7 @@ class tessreduce():
 		self.ebv = e[0]
 
 		gr = (dat.gmag - dat['rmag']).values
-		ind = (gr < 1) & (dat['imag'].values < 8)
+		ind = (gr < 1) & (dat['imag'].values < 18)
 		d = dat.iloc[ind]
 		
 		x,y = self.wcs.all_world2pix(d.RAJ2000.values,d.DEJ2000.values,0)
@@ -4549,7 +4510,7 @@ class tessreduce():
 			d = SM_to_TESS_mag(d,ebv=self.ebv)
 
 		
-		maglim = 8.5
+		maglim = 17
 		maglim_bright = 10 
 		dist = np.sqrt((x[:,np.newaxis] - x[np.newaxis,:])**2 + (y[:,np.newaxis] - y[np.newaxis,:])**2)
 		mag_diff = d['tmag'].values[:,np.newaxis] - d['tmag'].values[np.newaxis,:]
@@ -4725,13 +4686,12 @@ class tessreduce():
 
 		Parameters
 		----------
-		catalog : {'ps1','gaia'}, optional
-			'ps1' (default) uses PS1 (dec>-30) or SkyMapper (dec<=-30), with the
-			existing Tonry-locus extinction correction and multi-band synthetic-
-			TESS-mag reconstruction -- both already AB. 'gaia' uses Gaia DR3
-			(queried via astroquery, matching tessreduce's existing catalogue
-			convention), calibrated directly against Rp with the standard
-			Vega->AB offset applied; no extinction step for this pathway.
+		catalog : {'gaia','ps1'}, optional
+			'gaia' (default) uses Gaia DR3 (queried via astroquery, matching
+			tessreduce's existing catalogue convention), calibrated directly against
+			Rp with the Riello et al. (2021) Vega->AB offset and BP-RP colour term.
+			'ps1' uses PS1 (dec>-30) or SkyMapper (dec<=-30), with the Tonry-locus
+			extinction correction and multi-band synthetic-TESS-mag reconstruction.
 		mag_lo, mag_hi : float, optional
 			Magnitude range for the calibration sample. Defaults are pathway-
 			specific (8.5-16.0 for PS1/SkyMapper tmag, 11.0-15.5 for Gaia rp_ab).
@@ -4876,9 +4836,9 @@ class tessreduce():
 			m = '"'+flux_type + '" is not a valid option, please choose from:\njy\nmjy\ncgs/erg\ntess/counts'
 			raise ValueError(m)
 
-		flux = self.lc[1] * 10**((zp - flux_zp)/-2.5)
-		flux_e2 = ((10**((zp-flux_zp)/-2.5))**2 * self.lc[2]**2 + 
-					(self.lc[1]/-2.5 * 10**((zp-flux_zp)/-2.5))**2 * zp_e**2)
+		scale = 10**((zp - flux_zp)/-2.5)
+		flux = self.lc[1] * scale
+		flux_e2 = (scale * self.lc[2])**2 + (flux * (np.log(10) / 2.5) * zp_e)**2
 		flux_e = np.sqrt(flux_e2)
 		self.lc[1] = flux
 		self.lc[2] = flux_e

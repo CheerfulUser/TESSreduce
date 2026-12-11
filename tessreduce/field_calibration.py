@@ -304,8 +304,13 @@ def _calibrate_common(tess, ra, dec, mag, mag_col_label,
     prf_cam, prf_ccd, prf_sector = tess.camera, tess.ccd, tess.sector
 
     def _prf_at(xpix, ypix):
-        col = int(np.clip(tess.column - int(tess.size//2) + xpix + 45, 45, 2090))
-        row = int(np.clip(tess.row - int(tess.size//2) + ypix + 1, 1, 2040))
+        if hasattr(tess, '_ccd_col_row'):
+            col, row = tess._ccd_col_row(xpix, ypix)
+        else:
+            base_col = getattr(tess, 'column', 0) or getattr(tess, '_col_offset', 0) or 45
+            base_row = getattr(tess, 'row', 0) or 1
+            col = int(np.clip(np.round(base_col + float(xpix)), 46, 2091))
+            row = int(np.clip(np.round(base_row + float(ypix)), 2, 2047))
         return sp._prf_cache(prf_cam, prf_ccd, prf_sector, col, row, tess._prf_path)
 
     def _deblended_zeropoint(zp_prior=None, tol=None):

@@ -423,6 +423,21 @@ regime changes (yzo day 21: kernel handles the field mean), faint-star backgroun
   reduction; continuity across the orbit join, static-star residuals (inter-orbit pointing offset -> per-star
   resampling term, up to 2.4 % on ftl), false flux. Also open: orbit_ref=True silently overrides ref_image.
 
+- Package review & bug fixes (2026-12-11, variant `review_fixes` vs `v210_baseline` at 46ba37e):
+  Fixed `_ccd_col_row` PRF indexing (removed `-size//2 + 45` / `-size//2 + 1` offset that shifted row by -44 px on
+  90x90 and (-88, -132) px on 266x266 cuts; added `_fix_cutout_position` on direct cubes honoring `col_offset`),
+  switched `psf_source_mask` to `_prf_cache` + top-level picklable callables for `backend='multiprocessing'`
+  (`bench_multiprocessing_hunt.py`: 400 frames / 4 cores 10.02 s serial fallback -> 5.83 s multiprocessing, 5.81 s
+  loky, bit-identical), fixed `obs_list` `_event_time`, re-raised exceptions in `reduce()` with `finally:` cache
+  cleanup, warned when `orbit_ref=True` overrides `ref_image`, added `ln(10)/2.5` zero-point error propagation in
+  `to_flux()`, fixed `R_val` color dereddening, `savgol_smooth_3d(sigma_clip=None)`, `_get_gaia` empty-VizieR
+  fallback, `frame_psf` `_zp_fallback`, `psf_flux(ext_shift=None)` `&`->`and` and `error**2`, `_shift_ref_one` axis
+  swap, `diff_lc` aperture double-ref, `Cat_mask` short-cube index, `gaia_tess_mag` scale in `catalog_tools`,
+  `beautifulsoup4` in `setup.py` + `pyproject.toml`, and `tests/test_review_fixes.py` (149 passed).
+  Eval: yzo reduce 38.95 -> 37.38 s, Q2 1.720/0.396 -> 1.716/0.396 counts, ZP 20.846 -> 20.828; cdj reduce 19.13 s
+  (no MAST drop), target lc_robust_std 2.915 -> 2.689 counts (-7.8 %), Q2 slow 1.072 -> 1.004 counts, ZP 20.752 ->
+  20.715.
+
 ## Pending
 Decisions for Ryan: commit/push the branch (nothing committed since 1ee426d); paper text for the week's changes;
 ozstar S34 rerun with the weighted fit (needs the push); TGLC / timescale curves when MAST cooperates.

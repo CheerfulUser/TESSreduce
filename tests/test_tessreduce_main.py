@@ -51,7 +51,7 @@ class TestTESSreducePipeline(unittest.TestCase):
 
     def test_time_array_length_matches_flux(self):
         T = self.tess.flux.shape[0]
-        self.assertEqual(len(self.tess.tpf.time), T)
+        self.assertEqual(len(self.tess.mjd), T)
 
     # ── make_mask ──────────────────────────────────────────────────────────────
 
@@ -103,18 +103,19 @@ class TestTESSreducePipeline(unittest.TestCase):
 
     # ── difference light curve ─────────────────────────────────────────────────
 
-    def test_diff_lc_returns_three_arrays(self):
-        result = self.tess.diff_lc()
-        self.assertEqual(len(result), 3,
-                         "diff_lc should return (time, flux, sky)")
+    def test_diff_lc_returns_lc_and_sky(self):
+        result = self.tess.diff_lc(plot=False)
+        self.assertEqual(len(result), 2,
+                         "diff_lc should return (lc, sky)")
 
     def test_diff_lc_time_flux_same_length(self):
-        time, flux, sky = self.tess.diff_lc()
-        self.assertEqual(len(time), len(flux))
-        self.assertEqual(len(time), len(sky))
+        lc, sky = self.tess.diff_lc(plot=False)
+        self.assertEqual(lc.shape[0], 3)
+        self.assertEqual(lc.shape[1], sky.shape[1])
 
     def test_diff_lc_time_monotonic(self):
-        time, _, _ = self.tess.diff_lc()
+        lc, _ = self.tess.diff_lc(plot=False)
+        time = lc[0]
         self.assertTrue(np.all(np.diff(time[np.isfinite(time)]) > 0),
                         "time array should be monotonically increasing")
 
@@ -134,11 +135,11 @@ class TestTESSreducePipeline(unittest.TestCase):
         self.assertEqual(lc.shape[1], T)
 
     def test_reduce_lc_time_reasonable(self):
-        tess = tr.tessreduce(ra=_RA, dec=_DEC, sector=_SECTOR)
+        tess = tr.tessreduce(ra=_RA, dec=_DEC, sector=_SECTOR, plot=False)
         time = tess.lc[0]
-        # TESS BTJD for sector 2 is in the range 1356–1382
-        self.assertGreater(np.nanmedian(time), 1000,
-                           "light curve time axis does not look like BTJD")
+        # TESS MJD for sector 2 is around 58354-58381
+        self.assertGreater(np.nanmedian(time), 58000,
+                           "light curve time axis does not look like MJD")
 
 
 if __name__ == '__main__':

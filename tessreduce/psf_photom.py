@@ -131,10 +131,10 @@ class create_psf():
 
         # -- calculate residuals -- #
         diff = abs(image - self.psf)**2
-        residual = np.nansum(diff/error)
+        residual = np.nansum(diff/(error**2))
         return residual#np.exp(residual)
     
-    def psf_position(self,image,error,limx=0.8,limy=0.8,ext_shift=[0,0]):#,surface=False,order=2):
+    def psf_position(self,image,error,limx=0.8,limy=0.8,ext_shift=[0,0],verbose=False):#,surface=False,order=2):
         """
         Finds the optimal psf fit
         
@@ -179,7 +179,8 @@ class create_psf():
             
             # -- Optimize -- #
             res = minimize(self.minimize_position, coeff, args=(normimage,error,ext_shift), method='Powell',bounds=lims)
-            print('Optimal PSF shift: ', res.x)
+            if verbose:
+                print('Optimal PSF shift: ', res.x)
             self.psf_fit = res
         else:
             self.psf_fit = None
@@ -217,7 +218,7 @@ class create_psf():
             s = 0
         psf = fftconvolve(self.psf, kernel, mode='same') if kernel is not None else self.psf
 
-        res = np.nansum((image - psf*coeff[0] - s)**2/error)
+        res = 0.5 * np.nansum((image - psf*coeff[0] - s)**2/(error**2))
         return res
 
     def psf_flux(self,image,error=None,ext_shift=None,surface=True,poly_order=3,kernel=None):
@@ -249,8 +250,8 @@ class create_psf():
             error = np.ones_like(image)
         if self.psf is None:
             self.source(shiftx=self.source_x,shifty=self.source_y)
-        if (ext_shift is not None) & np.isfinite(ext_shift).all():
-            self.source(ext_shift=ext_shift)
+        if (ext_shift is not None) and np.isfinite(ext_shift).all():
+            self.source(shiftx=self.source_x,shifty=self.source_y,ext_shift=ext_shift)
         mask = np.zeros_like(self.psf)
         mask[self.psf > np.nanpercentile(self.psf,90)] = 1
         f0 = np.nansum(image*mask)
