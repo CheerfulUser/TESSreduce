@@ -1637,14 +1637,17 @@ def _sep_lap_slice(lap_slice, xx_cpu, yy_cpu, sep_thresh, sep_snr_thresh):
 		sm_k = out[k]
 		for obj in objects:
 			cx, cy = float(obj['x']), float(obj['y'])
+			oa, ob, oth = float(obj['a']), float(obj['b']), float(obj['theta'])
+			if not (np.isfinite(cx) and np.isfinite(cy) and np.isfinite(oa) and np.isfinite(ob) and np.isfinite(oth)):
+				continue
 			ix, iy = int(round(cx)), int(round(cy))
-			rad_ap = int(np.ceil(3.0 * max(float(obj['a']), float(obj['b'])))) + 2
+			rad_ap = int(np.ceil(3.0 * max(oa, ob))) + 2
 			y0_a, y1_a = max(0, iy - rad_ap), min(NY, iy + rad_ap + 1)
 			x0_a, x1_a = max(0, ix - rad_ap), min(NX, ix + rad_ap + 1)
 			if y1_a <= y0_a or x1_a <= x0_a:
 				continue
 			ap_sub = np.zeros((y1_a - y0_a, x1_a - x0_a), dtype=bool)
-			_sep.mask_ellipse(ap_sub, cx - x0_a, cy - y0_a, obj['a'], obj['b'], obj['theta'], r=3.0)
+			_sep.mask_ellipse(ap_sub, cx - x0_a, cy - y0_a, oa, ob, oth, r=3.0)
 			if ap_sub.sum() == 0 or snr_map[y0_a:y1_a, x0_a:x1_a][ap_sub].mean() <= sep_snr_thresh:
 				continue
 			y0_r, y1_r = max(0, iy - 7), min(NY, iy + 8)
