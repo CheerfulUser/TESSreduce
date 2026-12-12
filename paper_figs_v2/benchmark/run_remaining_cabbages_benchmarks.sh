@@ -18,13 +18,13 @@ wait_for_idle_gpu() {
 		mem_used=$("${SMI}" --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')
 		local util
 		util=$("${SMI}" --query-gpu=utilization.gpu --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')
-		if [ "${mem_used:-9999}" -lt 800 ] && [ "${util:-100}" -lt 15 ]; then
+		if [ "${mem_used:-9999}" -lt 1800 ] && [ "${util:-100}" -lt 15 ]; then
 			# Double-check 3 seconds later so we don't jump between chained steps of another script
 			sleep 3
 			mem_used=$("${SMI}" --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')
 			local other_chain
 			other_chain=$(ps -eo args | grep -E 'compare_tess_ffi|tess_zeropoint_ab|compare_tess_stars|inspect_tess_psf_wings' | grep -v grep | wc -l || true)
-			if [ "${mem_used:-9999}" -lt 800 ] && [ "${other_chain:-0}" -eq 0 ]; then
+			if [ "${mem_used:-9999}" -lt 1800 ] && [ "${other_chain:-0}" -eq 0 ]; then
 				echo "[$(date -Iseconds)] GPU idle (${mem_used} MiB, ${util}% util); proceeding."
 				break
 			fi
