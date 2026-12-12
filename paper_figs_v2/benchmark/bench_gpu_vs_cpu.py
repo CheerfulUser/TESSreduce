@@ -361,23 +361,35 @@ def compare_cubes(tess_cpu, tess_gpu):
 	ref_max = float(np.nanmax(np.abs(dref)))
 	del dref
 
-	dbkg = np.asarray(tess_gpu.bkg, dtype=np.float64) - np.asarray(tess_cpu.bkg, dtype=np.float64)
+	ny, nx = tess_cpu.ref.shape
+	nfr = len(tess_gpu.flux)
+
+	# Use float32 difference cubes computed in 32-row strips so compare_cubes adds <1 GB RAM on 266x266
+	dbkg = np.empty((nfr, ny, nx), dtype=np.float32)
+	for r0 in range(0, ny, 32):
+		r1 = min(ny, r0 + 32)
+		dbkg[:, r0:r1, :] = (np.asarray(tess_gpu.bkg[:, r0:r1, :], dtype=np.float64)
+							 - np.asarray(tess_cpu.bkg[:, r0:r1, :], dtype=np.float64)).astype(np.float32)
 	bkg_mad = robust_std(dbkg)
 	bkg_p99 = float(np.nanpercentile(np.abs(dbkg), 99))
 	bkg_max = float(np.nanmax(np.abs(dbkg)))
 	del dbkg
 
-	# Chunked per-pixel temporal MAD to keep peak RAM low on 266x266 cubes
-	ny, nx = tess_cpu.ref.shape
 	sig_pix = np.empty((ny, nx), dtype=np.float64)
+	nan_cnt_cpu = 0
 	for r0 in range(0, ny, 32):
 		r1 = min(ny, r0 + 32)
 		strip = np.asarray(tess_cpu.flux[:, r0:r1, :], dtype=np.float64)
+		nan_cnt_cpu += int(np.isnan(strip).sum())
 		m_s = np.nanmedian(strip, axis=0)
 		sig_pix[r0:r1, :] = 1.4826 * np.nanmedian(np.abs(strip - m_s[None, :, :]), axis=0)
-	sig_safe = np.where(np.isfinite(sig_pix) & (sig_pix > 1e-6), sig_pix, np.nan)
+	sig_safe = np.where(np.isfinite(sig_pix) & (sig_pix > 1e-6), sig_pix, np.nan).astype(np.float32)
 
-	dflx = np.asarray(tess_gpu.flux, dtype=np.float64) - np.asarray(tess_cpu.flux, dtype=np.float64)
+	dflx = np.empty((nfr, ny, nx), dtype=np.float32)
+	for r0 in range(0, ny, 32):
+		r1 = min(ny, r0 + 32)
+		dflx[:, r0:r1, :] = (np.asarray(tess_gpu.flux[:, r0:r1, :], dtype=np.float64)
+							 - np.asarray(tess_cpu.flux[:, r0:r1, :], dtype=np.float64)).astype(np.float32)
 	flux_mad = robust_std(dflx)
 	flux_p99 = float(np.nanpercentile(np.abs(dflx), 99))
 	flux_max = float(np.nanmax(np.abs(dflx)))
@@ -401,7 +413,7 @@ def compare_cubes(tess_cpu, tess_gpu):
 		flux_max_abs_counts=flux_max,
 		flux_mad_in_pixel_sigma=flux_mad_sig,
 		flux_p99_in_pixel_sigma=flux_p99_sig,
-		flux_nan_count_cpu=int(np.isnan(tess_cpu.flux).sum()),
+		flux_nan_count_cpu=nan_cnt_cpu,
 		flux_nan_count_gpu=int(np.isnan(tess_gpu.flux).sum()),
 	)
 
@@ -673,6 +685,7 @@ def main():
 	ap.add_argument('--cores', type=int, default=8, help='CPU worker cores for CPU baseline')
 	ap.add_argument('--eval-threads', type=int, default=8, help='Threads for Q1/Q2 evaluation')
 	ap.add_argument('--run-q5', action='store_true', help='Also run Q5 static+moving source injection test')
+	ap.add_argument('--gpu-smoke-only', action='store_true', help='Time and verify full GPU reduction + peak VRAM only')
 	ap.add_argument('--kw', nargs='*', default=(), help='Extra key=value kwargs for tessreduce()')
 	args = ap.parse_args()
 
@@ -685,6 +698,16 @@ def main():
 	t_warmup = warmup_gpu_kernels(args.tpf, gaia_csv, args.vec_dir, args.prf_dir, extra_kw)
 	print(f'[{args.label}] GPU kernel compile warmup: {t_warmup:.2f}s', flush=True)
 
+	if args.gpu_smoke_only:
+		t0 = time.perf_counter()
+		tess_gpu = make_tess(args.tpf, gaia_csv, args.vec_dir, args.prf_dir,
+							 use_gpu=True, cores=args.cores, extra_kw=extra_kw, timing=True)
+		load_gpu_s = time.perf_counter() - t0
+		reduce_gpu_s, stages_gpu, peak_pool_mb, log_gpu = run_timed_reduce(tess_gpu)
+		print(f'[{args.label}] GPU-only reduce: {reduce_gpu_s:.2f}s (load: {load_gpu_s:.2f}s, peak pool: {peak_pool_mb:.1f} MB)', flush=True)
+		print(log_gpu, flush=True)
+		return
+
 	# 2. CPU full-sector reduction
 	t0 = time.perf_counter()
 	tess_cpu = make_tess(args.tpf, gaia_csv, args.vec_dir, args.prf_dir,
@@ -694,6 +717,9 @@ def main():
 	print(f'[{args.label}] CPU ({args.cores} cores) reduce: {reduce_cpu_s:.2f}s', flush=True)
 	print(log_cpu, flush=True)
 
+	n_frames_tot = int(len(tess_cpu.flux))
+	shape_2d = list(tess_cpu.flux.shape[1:])
+
 	# Measure legacy vs vectorized correlation_corrector so pre-vectorization dev CPU time is also recorded
 	corr_bench = benchmark_legacy_vs_vectorized_corr(tess_cpu, args.cores)
 	if extra_kw.get('corr_correction', False):
@@ -701,7 +727,37 @@ def main():
 	else:
 		est_dev_cpu_s = reduce_cpu_s
 
-	# 3. GPU full-sector reduction
+	# Evaluate CPU Q1 & Q2 before running GPU so tess_cpu RAM can be released on large 266x266 cubes
+	gaia_df = pd.read_csv(gaia_csv)
+	stars = star_list(tess_cpu, stars_json=args.stars_json)
+	empty_pos = empty_positions(tess_cpu, gaia_df)
+	print(f'[{args.label}] Evaluating CPU Q1 ({len(stars)} stars) and Q2 ({len(empty_pos)} empty positions)...', flush=True)
+	q1_cpu, q2_cpu, df_cpu, empty_cpu = eval_q1_q2(tess_cpu, stars, empty_pos, threads=args.eval_threads)
+	df_cpu.to_csv(os.path.join(args.out, f'{args.label}_stars_cpu.csv'), index=False)
+
+	tmp_flux_path = None
+	tmp_bkg_path = None
+	if not args.run_q5:
+		from types import SimpleNamespace
+		tmp_flux_path = os.path.join(args.out, f'_{args.label}_tmp_cpu_flux.npy')
+		tmp_bkg_path = os.path.join(args.out, f'_{args.label}_tmp_cpu_bkg.npy')
+		np.save(tmp_flux_path, tess_cpu.flux)
+		np.save(tmp_bkg_path, tess_cpu.bkg)
+		cpu_ref_holder = SimpleNamespace(
+			shift=np.array(tess_cpu.shift, copy=True),
+			ref=np.array(tess_cpu.ref, copy=True),
+			bad_bkg=np.array(tess_cpu.bad_bkg, copy=True) if getattr(tess_cpu, 'bad_bkg', None) is not None else None,
+			zp=getattr(tess_cpu, 'zp', None),
+			lc=np.array(tess_cpu.lc, copy=True) if getattr(tess_cpu, 'lc', None) is not None else None,
+			flux=None,
+			bkg=None,
+		)
+		del tess_cpu
+		gc.collect()
+	else:
+		cpu_ref_holder = tess_cpu
+
+	# 3. GPU full-sector reduction (runs in clean host RAM without co-resident tess_cpu cubes)
 	t0 = time.perf_counter()
 	tess_gpu = make_tess(args.tpf, gaia_csv, args.vec_dir, args.prf_dir,
 						 use_gpu=True, cores=args.cores, extra_kw=extra_kw, timing=True)
@@ -712,19 +768,23 @@ def main():
 	print(log_gpu, flush=True)
 
 	# 4. Direct numerical parity
-	parity = compare_cubes(tess_cpu, tess_gpu)
+	try:
+		if tmp_flux_path is not None:
+			cpu_ref_holder.flux = np.load(tmp_flux_path, mmap_mode='r')
+			cpu_ref_holder.bkg = np.load(tmp_bkg_path, mmap_mode='r')
+		parity = compare_cubes(cpu_ref_holder, tess_gpu)
+	finally:
+		if tmp_flux_path is not None:
+			cpu_ref_holder.flux = None
+			cpu_ref_holder.bkg = None
+			for p_tmp in (tmp_flux_path, tmp_bkg_path):
+				if os.path.exists(p_tmp):
+					os.remove(p_tmp)
 	print(f'[{args.label}] Parity: {json.dumps(parity, indent=2)}', flush=True)
 
-	# 5. Q1 & Q2 quality metrics on identical star and empty-position lists
-	gaia_df = pd.read_csv(gaia_csv)
-	stars = star_list(tess_cpu, stars_json=args.stars_json)
-	empty_pos = empty_positions(tess_cpu, gaia_df)
-	print(f'[{args.label}] Evaluating Q1 ({len(stars)} stars) and Q2 ({len(empty_pos)} empty positions)...', flush=True)
-
-	q1_cpu, q2_cpu, df_cpu, empty_cpu = eval_q1_q2(tess_cpu, stars, empty_pos, threads=args.eval_threads)
+	# 5. GPU Q1 & Q2 quality metrics on identical star and empty-position lists
+	print(f'[{args.label}] Evaluating GPU Q1 ({len(stars)} stars) and Q2 ({len(empty_pos)} empty positions)...', flush=True)
 	q1_gpu, q2_gpu, df_gpu, empty_gpu = eval_q1_q2(tess_gpu, stars, empty_pos, threads=args.eval_threads)
-
-	df_cpu.to_csv(os.path.join(args.out, f'{args.label}_stars_cpu.csv'), index=False)
 	df_gpu.to_csv(os.path.join(args.out, f'{args.label}_stars_gpu.csv'), index=False)
 
 	q1_ratio = (float(np.nanmedian(df_gpu.precision_ppm / df_cpu.precision_ppm))
@@ -751,8 +811,8 @@ def main():
 	summary = dict(
 		label=args.label,
 		tpf=os.path.basename(args.tpf),
-		n_frames=int(len(tess_cpu.flux)),
-		shape=list(tess_cpu.flux.shape[1:]),
+		n_frames=n_frames_tot,
+		shape=shape_2d,
 		cpu_cores=int(args.cores),
 		gpu_device=device_name,
 		kwargs=extra_kw,

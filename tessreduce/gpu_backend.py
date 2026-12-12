@@ -812,6 +812,14 @@ def _get_raw_kernels():
 
 # ── General GPU statistical & filtering utilities ─────────────────────────────
 
+def _auto_chunk(chunk, ny, nx, min_chunk=32, ref_pixels=8100):
+	"""Scale batch chunk size inversely with frame area so 266x266 cutouts keep the same ~1.8 GB VRAM ceiling as 90x90."""
+	area = max(int(ny) * int(nx), 1)
+	if area <= ref_pixels:
+		return int(chunk)
+	return max(int(min_chunk), int(chunk) * ref_pixels // area)
+
+
 def _gpu_sigma_clipped_stats(arr, sigma=3.0, sigma_lower=None, sigma_upper=None, maxiters=5, axis=None):
 	"""Vectorized GPU equivalent of astropy.stats.sigma_clipped_stats (cenfunc='median', stdfunc='std')."""
 	cp, _, _ = _require_gpu()
@@ -926,8 +934,9 @@ def gpu_smooth_bkg_linear(flux, mask, gauss_smooth=0, n_jobs=1, backend='loky', 
 		W_gpu, vidx_gpu, shape2d = cached
 
 		shared_idx = np.flatnonzero(shared)
-		for s0 in range(0, len(shared_idx), chunk):
-			sl = shared_idx[s0:s0 + chunk]
+		eff_chunk = _auto_chunk(chunk, shape2d[0], shape2d[1], min_chunk=64)
+		for s0 in range(0, len(shared_idx), eff_chunk):
+			sl = shared_idx[s0:s0 + eff_chunk]
 			f_gpu = cp.asarray(flux[sl], dtype=cp.float64)
 			f_valid = f_gpu.reshape(len(sl), shape2d[0] * shape2d[1])[:, vidx_gpu]
 			res_gpu = (W_gpu @ f_valid.T).T.reshape(len(sl), shape2d[0], shape2d[1])
@@ -1077,17 +1086,9 @@ def gpu_smooth_bkg_biharmonic(flux, mask, gauss_smooth=0, chunk=256):
 	if len(good_frames) == 0:
 		return out
 
-	# Base 2D valid mask for fast linear warm-start
-	base_invalid = invalid[good_frames[0]] if mask.ndim == 2 else np.any(invalid[good_frames], axis=0)
-	base_valid = ~base_invalid
-	if base_valid.sum() > 10:
-		cpu_lin = LinearBackgroundInterpolator(base_valid)
-		W_gpu = _CPX_SPS.csr_matrix(cpu_lin.W.astype(np.float64))
-		vidx_gpu = cp.asarray(cpu_lin.vidx, dtype=cp.int32)
-	else:
-		W_gpu = None
+	eff_chunk = _auto_chunk(chunk, NY, NX, min_chunk=32)
 
-	# Check if frames share a common 2D mask (either the intersection static mask or frame 0's mask)
+	# Static intersection mask shared across all good frames (catalogued/saturated cores + resid_mask)
 	min_inv = np.all(invalid[good_frames], axis=0)
 	same_min = good_frames[np.all(invalid[good_frames] == min_inv[None, :, :], axis=(1, 2))]
 	first_inv = invalid[good_frames[0]]
@@ -1097,10 +1098,21 @@ def gpu_smooth_bkg_biharmonic(flux, mask, gauss_smooth=0, chunk=256):
 	else:
 		ref_inv, same_as_first = first_inv, same_first
 
-	# Build exact shared-mask SuperLU factorization once if >=8 frames share ref_inv and n_mask <= 40000
+	# Base 2D valid mask from static intersection (never union np.any, which over-masks across 3.4k frames)
+	base_valid = ~min_inv if int((~min_inv).sum()) > 10 else ~invalid[good_frames[0]]
+	if int(base_valid.sum()) > 10:
+		cpu_lin = LinearBackgroundInterpolator(base_valid)
+		W_gpu = _CPX_SPS.csr_matrix(cpu_lin.W.astype(np.float64))
+		vidx_gpu = cp.asarray(cpu_lin.vidx, dtype=cp.int32)
+	else:
+		W_gpu = None
+
+	# Build exact static-mask SuperLU factorization once (solves identical-mask frames directly AND gives
+	# exact L^2(u)=0 warm-starts across large static/resid_mask holes so PCG only relaxes compact transient boxes)
 	n_mask_ref = int(ref_inv.sum())
 	solved_set = np.zeros(T, dtype=bool)
-	if len(same_as_first) >= 8 and 0 < n_mask_ref <= 40000:
+	static_lu = None
+	if 0 < n_mask_ref <= 45000 and len(same_as_first) >= 8:
 		try:
 			A_unk, A_kn, mask_flat_idx, known_flat_idx = _build_biharmonic_sparse_split(ref_inv)
 			solve_lu = factorized(A_unk.tocsc())
@@ -1111,32 +1123,52 @@ def gpu_smooth_bkg_biharmonic(flux, mask, gauss_smooth=0, chunk=256):
 			filled[:, mask_flat_idx] = sol
 			out[same_as_first] = filled.reshape(len(same_as_first), NY, NX)
 			solved_set[same_as_first] = True
+			if ref_inv is min_inv:
+				static_lu = (solve_lu, A_kn, mask_flat_idx, known_flat_idx)
 		except Exception:
 			pass
 
 	rem = np.flatnonzero((n_valid > 10) & (~solved_set))
-	for s0 in range(0, len(rem), chunk):
-		sl = rem[s0:s0 + chunk]
+	if len(rem) > 0 and static_lu is None and 0 < int(min_inv.sum()) <= 45000:
+		try:
+			A_unk_m, A_kn_m, m_idx_m, k_idx_m = _build_biharmonic_sparse_split(min_inv)
+			static_lu = (factorized(A_unk_m.tocsc()), A_kn_m, m_idx_m, k_idx_m)
+		except Exception:
+			static_lu = None
+
+	for s0 in range(0, len(rem), eff_chunk):
+		sl = rem[s0:s0 + eff_chunk]
 		d_chunk = cp.asarray(np.nan_to_num(masked_cube[sl], nan=0.0), dtype=cp.float64)
 		m_chunk = cp.asarray(invalid[sl], dtype=cp.bool_)
 
-		# Warm-start: fill extra per-frame masked pixels with frame median, then apply base linear interpolator
+		# Warm-start: fill extra per-frame masked pixels linearly, then solve exact biharmonic PDE on static min_inv
 		med_f = cp.nanmedian(cp.asarray(masked_cube[sl], dtype=cp.float64), axis=(1, 2), keepdims=True)
 		med_f = cp.where(cp.isfinite(med_f), med_f, 0.0)
 		d_for_init = cp.where(m_chunk, med_f, d_chunk)
 		if W_gpu is not None:
 			fv = d_for_init.reshape(len(sl), NY * NX)[:, vidx_gpu]
-			init_gpu = (W_gpu @ fv.T).T.reshape(len(sl), NY, NX)
+			lin_full = (W_gpu @ fv.T).T.reshape(len(sl), NY, NX)
+			# Only replace extra per-frame transient masked pixels; preserve true unmasked pixels outside min_inv
+			d_base = cp.where(m_chunk, lin_full, d_chunk)
 		else:
-			init_gpu = med_f * cp.ones_like(d_chunk)
+			d_base = d_for_init
 
-		est_gpu = _gpu_biharmonic_pcg_batch(d_chunk, m_chunk, init_gpu, tol=1e-6, maxiter=600)
+		if static_lu is not None:
+			s_lu, A_kn_s, m_idx_s, k_idx_s = static_lu
+			flat_b = cp.asnumpy(d_base).reshape(len(sl), NY * NX)
+			rhs_b = -(A_kn_s @ flat_b[:, k_idx_s].T)
+			flat_b[:, m_idx_s] = s_lu(rhs_b).T
+			init_gpu = cp.asarray(flat_b.reshape(len(sl), NY, NX), dtype=cp.float64)
+		else:
+			init_gpu = d_base
+
+		est_gpu = _gpu_biharmonic_pcg_batch(d_chunk, m_chunk, init_gpu, tol=1e-6, maxiter=400)
 		out[sl] = cp.asnumpy(est_gpu)
 
 	# Apply Smooth_bkg's exact conditional Gaussian smoothing when gauss_smooth > 0
 	if gauss_smooth > 0:
-		for s0 in range(0, len(good_frames), chunk):
-			sl = good_frames[s0:s0 + chunk]
+		for s0 in range(0, len(good_frames), eff_chunk):
+			sl = good_frames[s0:s0 + eff_chunk]
 			g_chunk = cp.asarray(out[sl], dtype=cp.float64)
 			meds = cp.nanmedian(g_chunk, axis=(1, 2))
 			stds = cp.nanstd(g_chunk, axis=(1, 2))
@@ -1185,31 +1217,52 @@ def _build_biharmonic_sparse_split(mask_2d):
 # ── Stage 3: Strap QE & Savitzky-Golay 3-D Temporal Smoothing ─────────────────
 
 def gpu_calc_qe(flux, bkg, mask, mjd):
-	"""GPU execution of tessreduce._calc_qe()."""
+	"""GPU execution of tessreduce._calc_qe() operating strictly on active strap columns (<150 MB VRAM on 266x266)."""
 	cp, _, _ = _require_gpu()
-	flux_g = cp.asarray(flux, dtype=cp.float64)
-	bkg_g = cp.asarray(bkg, dtype=cp.float64)
-	mask_g = cp.asarray(mask)
-	strap_pix = ((mask_g & 4) > 0) & ((mask_g & 1) == 0)
-	if strap_pix.ndim == 2:
-		strap_pix = strap_pix[None, :, :]
+	T, NY, NX = flux.shape
+	mask_arr = np.asarray(mask)
 
-	qe = cp.where(strap_pix & (bkg_g != 0), flux_g / cp.where(bkg_g != 0, bkg_g, 1.0), cp.nan)
+	# Compute frame-mean background in chunks to avoid uploading a 2 GB cube solely for a 1-D sum
+	av_bkg = np.empty(T, dtype=np.float64)
+	c_step = _auto_chunk(512, NY, NX, min_chunk=64)
+	denom = float(NY * NX)
+	for s0 in range(0, T, c_step):
+		s1 = min(T, s0 + c_step)
+		bg_c = cp.asarray(bkg[s0:s1], dtype=cp.float64)
+		av_bkg[s0:s1] = cp.asnumpy(cp.sum(bg_c, axis=(1, 2)) / denom)
+
+	av_bkg_g = cp.asarray(av_bkg, dtype=cp.float64)
+	_, amed, astd = _gpu_sigma_clipped_stats(av_bkg_g, sigma=3.0, maxiters=5)
+	ind = cp.asnumpy(av_bkg_g < (amed + 5.0 * astd))
+
+	strap_any_2d = (((mask_arr & 4) > 0) & ((mask_arr & 1) == 0))
+	if strap_any_2d.ndim == 3:
+		strap_cols = np.where(strap_any_2d.any(axis=(0, 1)))[0]
+	else:
+		strap_cols = np.where(strap_any_2d.any(axis=0))[0]
+
+	out_qes = np.ones((T, NY, NX), dtype=np.float64)
+	if len(strap_cols) == 0:
+		return out_qes
+
+	flux_s = cp.asarray(flux[:, :, strap_cols], dtype=cp.float64)
+	bkg_s = cp.asarray(bkg[:, :, strap_cols], dtype=cp.float64)
+	if strap_any_2d.ndim == 3:
+		sp_g = cp.asarray(strap_any_2d[:, :, strap_cols])
+	else:
+		sp_g = cp.asarray(strap_any_2d[:, strap_cols])[None, :, :]
+
+	qe = cp.where(sp_g & (bkg_s != 0), flux_s / cp.where(bkg_s != 0, bkg_s, 1.0), cp.nan)
 	qe = cp.where(cp.isfinite(qe), qe, cp.nan)
-	_, med, _ = _gpu_sigma_clipped_stats(qe, sigma=3.0, sigma_upper=2.0, maxiters=5, axis=1)
-	qes = cp.broadcast_to(med[:, None, :], flux_g.shape).copy()
-	qes = cp.where(cp.isnan(qes), 1.0, qes)
-
-	av_bkg = cp.sum(bkg_g, axis=(1, 2)) / float(bkg_g.shape[1] * bkg_g.shape[2])
-	_, amed, astd = _gpu_sigma_clipped_stats(av_bkg, sigma=3.0, maxiters=5)
-	ind = cp.asnumpy(av_bkg < (amed + 5.0 * astd))
+	_, med_col, _ = _gpu_sigma_clipped_stats(qe, sigma=3.0, sigma_upper=2.0, maxiters=5, axis=1)
+	col_qes = cp.where(cp.isnan(med_col), 1.0, med_col)  # (T, n_straps)
 
 	time_arr = np.asarray(mjd, dtype=np.float64)
 	breaks = np.where(np.diff(time_arr[ind]) > 0.5)[0] + 1
 	breaks = np.insert(breaks, 0, 0)
 	breaks = np.append(breaks, int(ind.sum()))
 
-	new_qes = qes.copy()
+	new_cols = col_qes.copy()
 	ind_where = np.where(ind)[0]
 	for i in range(len(breaks) - 1):
 		seg_len = abs(int(breaks[i]) - int(breaks[i + 1]))
@@ -1218,14 +1271,14 @@ def gpu_calc_qe(flux, bkg, mask, mjd):
 			if window_size % 2 == 0:
 				window_size += 1
 			seg_idx = cp.asarray(ind_where[breaks[i]:breaks[i + 1]], dtype=cp.int32)
-			sav = _gpu_savgol_axis0(qes[seg_idx], window_size, 1)
-			new_qes[seg_idx] = sav
-	new_qes = cp.where(new_qes < 1.001, 1.0, new_qes)
-	return cp.asnumpy(new_qes)
+			new_cols[seg_idx] = _gpu_savgol_axis0(col_qes[seg_idx], window_size, 1)
+	new_cols = cp.where(new_cols < 1.001, 1.0, new_cols)
+	out_qes[:, :, strap_cols] = cp.asnumpy(new_cols)[:, None, :]
+	return out_qes
 
 
 def gpu_savgol_smooth_3d(data, time=None, gap_thresh=3.0, window_length=None, polyorder=2, sigma_clip=5.0):
-	"""GPU execution of adaptive_background.savgol_smooth_3d()."""
+	"""GPU execution of adaptive_background.savgol_smooth_3d() with spatial strip chunking on large cubes."""
 	cp, _, _ = _require_gpu()
 	from .adaptive_background import _get_segments
 
@@ -1236,19 +1289,12 @@ def gpu_savgol_smooth_3d(data, time=None, gap_thresh=3.0, window_length=None, po
 		time_arr = np.asarray(time, dtype=np.float64)
 	segments = _get_segments(time_arr, gap_thresh)
 
-	data_g = cp.asarray(data, dtype=cp.float32)
-	time_g = cp.asarray(time_arr, dtype=cp.float32)
-	nan_mask = ~cp.isfinite(data_g)
-	data_filled = data_g.copy()
-	if bool(cp.any(nan_mask)):
-		for s, e in segments:
-			_gpu_interp_nans_axis0(data_filled[s:e], time_g[s:e])
-
 	if window_length is None:
 		cadence = float(np.median(np.diff(time_arr))) if len(time_arr) > 1 else 1.0
 		n_frames = max(3, int(round(0.25 / cadence)))
 		window_length = n_frames if n_frames % 2 == 1 else n_frames + 1
 	wl = window_length if window_length % 2 == 1 else window_length + 1
+	time_g = cp.asarray(time_arr, dtype=cp.float32)
 
 	def apply_savgol(arr_in):
 		out = arr_in.copy()
@@ -1262,30 +1308,62 @@ def gpu_savgol_smooth_3d(data, time=None, gap_thresh=3.0, window_length=None, po
 			out[s:e] = _gpu_savgol_axis0(arr_in[s:e], w, polyorder)
 		return out
 
-	first_pass = apply_savgol(data_filled)
+	row_step = 64 if (T * X * Y > 40_000_000) else X
+	res_cpu = np.empty((T, X, Y), dtype=np.float32)
+	filled_cpu = np.empty((T, X, Y), dtype=np.float32) if (sigma_clip is not None and row_step < X) else None
+	nan_cpu = np.empty((T, X, Y), dtype=bool) if (sigma_clip is not None and row_step < X) else None
 
-	if sigma_clip is not None:
-		resid_flat = (data_filled - first_pass).reshape(T, -1)
-		med_r = cp.nanmedian(resid_flat, axis=0, keepdims=True)
-		mad = cp.nanmedian(cp.abs(resid_flat - med_r), axis=0)
-		robust_std = 1.4826 * mad
-		outlier = cp.abs(resid_flat) > (sigma_clip * robust_std[None, :])
-		data_filled2 = data_filled.copy().reshape(T, -1)
-		data_filled2 = cp.where(outlier, cp.nan, data_filled2).reshape(T, X, Y)
-		for s, e in segments:
-			_gpu_interp_nans_axis0(data_filled2[s:e], time_g[s:e])
-		result = apply_savgol(data_filled2)
+	for r0 in range(0, X, row_step):
+		r1 = min(X, r0 + row_step)
+		data_g = cp.asarray(data[:, r0:r1, :], dtype=cp.float32)
+		nan_mask = ~cp.isfinite(data_g)
+		data_filled = data_g.copy()
+		if bool(cp.any(nan_mask)):
+			for s, e in segments:
+				_gpu_interp_nans_axis0(data_filled[s:e], time_g[s:e])
 
-		frame_resid = cp.nanmedian(cp.abs(result - data_filled), axis=(1, 2))
+		first_pass = apply_savgol(data_filled)
+
+		if sigma_clip is not None:
+			resid_flat = (data_filled - first_pass).reshape(T, -1)
+			med_r = cp.nanmedian(resid_flat, axis=0, keepdims=True)
+			mad = cp.nanmedian(cp.abs(resid_flat - med_r), axis=0)
+			robust_std = 1.4826 * mad
+			outlier = cp.abs(resid_flat) > (sigma_clip * robust_std[None, :])
+			data_filled2 = data_filled.copy().reshape(T, -1)
+			data_filled2 = cp.where(outlier, cp.nan, data_filled2).reshape(T, r1 - r0, Y)
+			for s, e in segments:
+				_gpu_interp_nans_axis0(data_filled2[s:e], time_g[s:e])
+			result = apply_savgol(data_filled2)
+
+			if row_step == X:
+				frame_resid = cp.nanmedian(cp.abs(result - data_filled), axis=(1, 2))
+				typical = cp.nanmedian(frame_resid)
+				mad_frame = cp.nanmedian(cp.abs(frame_resid - typical))
+				frame_outlier = frame_resid > (typical + sigma_clip * 1.4826 * mad_frame)
+				result = cp.where(frame_outlier[:, None, None], data_filled, result)
+				result = cp.where(nan_mask, cp.nan, result)
+				res_cpu[:, r0:r1, :] = cp.asnumpy(result)
+			else:
+				res_cpu[:, r0:r1, :] = cp.asnumpy(result)
+				filled_cpu[:, r0:r1, :] = cp.asnumpy(data_filled)
+				nan_cpu[:, r0:r1, :] = cp.asnumpy(nan_mask)
+		else:
+			result = cp.where(nan_mask, cp.nan, first_pass)
+			res_cpu[:, r0:r1, :] = cp.asnumpy(result)
+
+	if sigma_clip is not None and row_step < X:
+		abs_d_g = cp.abs(cp.asarray(res_cpu) - cp.asarray(filled_cpu))
+		frame_resid = cp.nanmedian(abs_d_g, axis=(1, 2))
+		del abs_d_g
 		typical = cp.nanmedian(frame_resid)
 		mad_frame = cp.nanmedian(cp.abs(frame_resid - typical))
-		frame_outlier = frame_resid > (typical + sigma_clip * 1.4826 * mad_frame)
-		result = cp.where(frame_outlier[:, None, None], data_filled, result)
-	else:
-		result = first_pass
+		frame_outlier = cp.asnumpy(frame_resid > (typical + sigma_clip * 1.4826 * mad_frame))
+		if np.any(frame_outlier):
+			res_cpu[frame_outlier] = filled_cpu[frame_outlier]
+		res_cpu[nan_cpu] = np.nan
 
-	result = cp.where(nan_mask, cp.nan, result)
-	return cp.asnumpy(result)
+	return res_cpu
 
 
 # ── Stage 4: Batched GPU photutils Background2D & Anomaly Fixing ──────────────
@@ -1514,8 +1592,9 @@ def gpu_background2d_cube(cube, box_size=5, filter_size=3, sigma=3.0, maxiters=5
 	mask_arr = np.asarray(mask, dtype=bool) if mask is not None else None
 	mask_2d_g = cp.asarray(mask_arr) if (mask_arr is not None and mask_arr.ndim == 2) else None
 
-	for s0 in range(0, T, chunk):
-		s1 = min(T, s0 + chunk)
+	eff_chunk = _auto_chunk(chunk, NY, NX, min_chunk=64)
+	for s0 in range(0, T, eff_chunk):
+		s1 = min(T, s0 + eff_chunk)
 		f_g = cp.asarray(cube[s0:s1], dtype=cp.float64)
 		if mask_arr is None:
 			m_g = None
@@ -1740,7 +1819,7 @@ def gpu_fix_background_anomalies(bkg, mask, flux=None, bkg_prev=None, bkgmask=No
 	eff_workers = min(max(1, eff_workers), 8)
 	# SEP C extensions hold the GIL; always use a multi-process pool rather than Python threads
 	sep_backend = 'loky' if backend == 'threading' else backend
-	eff_chunk = max(int(chunk), 512) if (NY * NX <= 16384) else int(chunk)
+	eff_chunk = max(int(chunk), 512) if (NY * NX <= 16384) else _auto_chunk(chunk, NY, NX, min_chunk=48)
 	use_sep_pool = (eff_workers > 1) and (int(np.sum(~high_bkg_frames)) >= 32)
 	from contextlib import nullcontext
 	from joblib import Parallel, delayed
@@ -2014,8 +2093,9 @@ def gpu_sep_align_composites(flux, positions, ref_comp, w_cols, core_half, sourc
 	gy_g = cp.asarray(gather_y)
 	gx_g = cp.asarray(gather_x)
 
-	for s0 in range(0, T, chunk):
-		s1 = min(T, s0 + chunk)
+	eff_chunk = _auto_chunk(chunk, NY, NX, min_chunk=64)
+	for s0 in range(0, T, eff_chunk):
+		s1 = min(T, s0 + eff_chunk)
 		B = s1 - s0
 		f_chunk = np.asarray(flux[s0:s1], dtype=np.float64)
 
@@ -2084,6 +2164,7 @@ def gpu_shift_images(flux, shifts, ref=None, median=False, chunk=512):
 	npad = 12
 	rk_shift = _get_raw_kernels()['quintic_shift']
 
+	eff_chunk = _auto_chunk(chunk, NY, NX, min_chunk=64)
 	out = np.empty((T, NY, NX), dtype=np.float64)
 
 	if median:
@@ -2092,8 +2173,8 @@ def gpu_shift_images(flux, shifts, ref=None, median=False, chunk=512):
 		ref_coeff = cpx_ndi.spline_filter1d(ref_pad, order=5, axis=1, output=cp.float64, mode='nearest')
 		ref_coeff = cpx_ndi.spline_filter1d(ref_coeff, order=5, axis=2, output=cp.float64, mode='nearest')
 
-		for s0 in range(0, T, chunk):
-			s1 = min(T, s0 + chunk)
+		for s0 in range(0, T, eff_chunk):
+			s1 = min(T, s0 + eff_chunk)
 			B = s1 - s0
 			f_g = cp.asarray(flux_arr[s0:s1], dtype=cp.float64)
 			f_clean = cp.where(cp.isfinite(f_g), f_g, 0.0)
@@ -2108,8 +2189,8 @@ def gpu_shift_images(flux, shifts, ref=None, median=False, chunk=512):
 			shifted_ref = cp.where(active[:, None, None], shifted_ref, f_clean)
 			out[s0:s1] = cp.asnumpy(f_g - shifted_ref)
 	else:
-		for s0 in range(0, T, chunk):
-			s1 = min(T, s0 + chunk)
+		for s0 in range(0, T, eff_chunk):
+			s1 = min(T, s0 + eff_chunk)
 			B = s1 - s0
 			f_g = cp.asarray(flux_arr[s0:s1], dtype=cp.float64)
 			f_clean = cp.where(cp.isfinite(f_g), f_g, 0.0)
@@ -2147,8 +2228,9 @@ def gpu_psf_source_mask(data, prf, sigma=5.0, max_half=7, exclude=None, chunk=51
 	grid_x = (NX + 15) // 16
 	grid_y = (NY + 15) // 16
 
-	for s0 in range(0, T, chunk):
-		s1 = min(T, s0 + chunk)
+	eff_chunk = _auto_chunk(chunk, NY, NX, min_chunk=64)
+	for s0 in range(0, T, eff_chunk):
+		s1 = min(T, s0 + eff_chunk)
 		B = s1 - s0
 		d_g = cp.asarray(data[s0:s1], dtype=cp.float64)
 		bad = ~cp.isfinite(d_g)
@@ -2209,8 +2291,9 @@ def gpu_blend_dynamic_background(bkg_new, bkg_prev, flux, sigma=2.0, sharp_masks
 	gkern_g = cp.asarray(gkern)[None, :, :]
 
 	out = np.empty((T, NY, NX), dtype=np.float64)
-	for s0 in range(0, T, chunk):
-		s1 = min(T, s0 + chunk)
+	eff_chunk = _auto_chunk(chunk, NY, NX, min_chunk=64)
+	for s0 in range(0, T, eff_chunk):
+		s1 = min(T, s0 + eff_chunk)
 		bn = cp.asarray(bkg_new[s0:s1], dtype=cp.float64)
 		bp = cp.asarray(bkg_prev[s0:s1], dtype=cp.float64)
 		fl = cp.asarray(flux[s0:s1], dtype=cp.float64)
@@ -2250,19 +2333,28 @@ def gpu_rerun_diff_resid_mask(flux, bkg_smth):
 	from astropy.stats import SigmaClip, sigma_clipped_stats
 	from scipy.ndimage import convolve as cpu_convolve, label as cpu_label
 
-	bkg_g = cp.asarray(bkg_smth, dtype=cp.float64)
-	mean_bkg = cp.nanmean(bkg_g, axis=(1, 2))
-	low_idx = cp.flatnonzero(mean_bkg < 300.0)
-	if int(low_idx.size) == 0:
-		return np.zeros(bkg_smth.shape[1:], dtype=np.float64)
-	low = bkg_g[low_idx]
-	fixed_bkg = cpx_ndi.gaussian_filter1d(low, sigma=6.0, axis=0)
-	flux_low = cp.asarray(flux, dtype=cp.float64)[low_idx]
-	fixed = flux_low - fixed_bkg
-	del low, fixed_bkg, flux_low
+	T, NY, NX = bkg_smth.shape
+	mean_bkg = np.empty(T, dtype=np.float64)
+	c_step = _auto_chunk(512, NY, NX, min_chunk=64)
+	for s0 in range(0, T, c_step):
+		s1 = min(T, s0 + c_step)
+		mean_bkg[s0:s1] = cp.asnumpy(cp.nanmean(cp.asarray(bkg_smth[s0:s1], dtype=cp.float64), axis=(1, 2)))
+	low_idx = np.flatnonzero(mean_bkg < 300.0)
+	if len(low_idx) == 0:
+		return np.zeros((NY, NX), dtype=np.float64)
 
-	_, _, std_g = _gpu_sigma_clipped_stats(fixed, sigma=3.0, maxiters=5, axis=0)
-	std = cp.asnumpy(std_g)
+	std = np.empty((NY, NX), dtype=np.float64)
+	row_step = 64 if (NY * NX > 16384) else NY
+	for r0 in range(0, NY, row_step):
+		r1 = min(NY, r0 + row_step)
+		low_s = cp.asarray(bkg_smth[low_idx, r0:r1, :], dtype=cp.float64)
+		fixed_bkg = cpx_ndi.gaussian_filter1d(low_s, sigma=6.0, axis=0)
+		flux_s = cp.asarray(flux[low_idx, r0:r1, :], dtype=cp.float64)
+		fixed_s = flux_s - fixed_bkg
+		del low_s, fixed_bkg, flux_s
+		_, _, std_g = _gpu_sigma_clipped_stats(fixed_s, sigma=3.0, maxiters=5, axis=0)
+		std[r0:r1, :] = cp.asnumpy(std_g)
+		del fixed_s, std_g
 
 	estimator = MedianBackground()
 	sc = SigmaClip(sigma=5, maxiters=5)
@@ -2511,8 +2603,9 @@ def gpu_match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None,
 	valid_coef = cp.asnumpy(cp.all(cp.isfinite(coef), axis=1))
 
 	diff_out = np.empty((n, ny, nx), dtype=np.float64)
-	for s0 in range(0, n, chunk):
-		s1 = min(n, s0 + chunk)
+	eff_chunk = _auto_chunk(chunk, ny, nx, min_chunk=64)
+	for s0 in range(0, n, eff_chunk):
+		s1 = min(n, s0 + eff_chunk)
 		im_g = cp.asarray(images_np[s0:s1], dtype=cp.float64)
 		tmpl = (coef_k_safe[s0:s1] @ Bf_g).reshape(s1 - s0, ny, nx) + bkg_safe[s0:s1, None, None]
 		d_g = im_g - tmpl
@@ -2530,8 +2623,9 @@ def gpu_stack_ref(flux, mjd, ref_ind, time_restriction, min_ref_frames=100, verb
 	T, NY, NX = flux.shape
 	med = np.empty(T, dtype=np.float64)
 	std = np.empty(T, dtype=np.float64)
-	for s0 in range(0, T, 1024):
-		s1 = min(T, s0 + 1024)
+	c_step = _auto_chunk(1024, NY, NX, min_chunk=128)
+	for s0 in range(0, T, c_step):
+		s1 = min(T, s0 + c_step)
 		p = cp.asarray(flux[s0:s1], dtype=cp.float64).reshape(s1 - s0, -1)
 		m = cp.nanmedian(p, axis=1)
 		s = cp.nanmedian(cp.abs(p - m[:, None]), axis=1) * 1.4826
@@ -2551,8 +2645,12 @@ def gpu_stack_ref(flux, mjd, ref_ind, time_restriction, min_ref_frames=100, verb
 	ind = ind[good]
 	if len(ind) == 0:
 		ind = np.array([ref_ind])
-	stack_g = cp.nanmedian(cp.asarray(flux[ind]), axis=0)
-	return cp.asnumpy(stack_g)
+	ref_out = np.empty((NY, NX), dtype=np.float64)
+	row_step = 64 if (NY * NX > 16384) else NY
+	for r0 in range(0, NY, row_step):
+		r1 = min(NY, r0 + row_step)
+		ref_out[r0:r1, :] = cp.asnumpy(cp.nanmedian(cp.asarray(flux[ind, r0:r1, :], dtype=cp.float64), axis=0))
+	return ref_out
 
 
 def gpu_orbit_ref_subtract(flux, times_mjd, sector=None, camera=None, vector_path=None, gap_threshold=0.5):
@@ -2560,15 +2658,22 @@ def gpu_orbit_ref_subtract(flux, times_mjd, sector=None, camera=None, vector_pat
 	cp, _, _ = _require_gpu()
 	from .helpers import get_orbit_segments
 
+	T, NY, NX = flux.shape
 	segments = get_orbit_segments(times_mjd, sector=sector, camera=camera,
 								  vector_path=vector_path, gap_threshold=gap_threshold)
 	orbs = np.unique(segments)
 	orbit_refs = {}
 	result = np.empty_like(flux)
+	row_step = 64 if (NY * NX > 16384) else NY
 	for s in orbs:
 		m = segments == s
-		sub_g = cp.asarray(flux[m])
-		ref_s = cp.nanmedian(sub_g, axis=0)
-		orbit_refs[s] = cp.asnumpy(ref_s)
-		result[m] = cp.asnumpy(sub_g - ref_s[None, :, :])
+		ref_s = np.empty((NY, NX), dtype=flux.dtype)
+		for r0 in range(0, NY, row_step):
+			r1 = min(NY, r0 + row_step)
+			sub_g = cp.asarray(flux[m, r0:r1, :])
+			med_g = cp.nanmedian(sub_g, axis=0)
+			ref_s[r0:r1, :] = cp.asnumpy(med_g)
+			result[m, r0:r1, :] = cp.asnumpy(sub_g - med_g[None, :, :])
+			del sub_g, med_g
+		orbit_refs[s] = ref_s
 	return result, segments, orbit_refs
