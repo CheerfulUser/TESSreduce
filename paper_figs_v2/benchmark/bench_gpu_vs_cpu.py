@@ -305,18 +305,49 @@ def eval_one_empty(tess, xy, dt):
 	return robust_std(f[ok]), robust_std(slow), float(np.nanmedian(e))
 
 
+def trim_post_reduce_ram(inst):
+	"""Release large intermediate cubes no longer needed after reduce() and return heap pages to OS."""
+	inst.flux_raw = None
+	inst._bkgmask = None
+	inst._sharp_masks = None
+	if getattr(inst, 'mask', None) is not None and np.ndim(inst.mask) == 3:
+		inst.mask = np.array(inst.mask[0], copy=True)
+	if getattr(inst, 'qe', None) is not None and np.ndim(inst.qe) == 3 and inst.qe.shape[1] > 1:
+		row0 = np.array(inst.qe[:, :1, :], copy=True)
+		inst.qe = np.broadcast_to(row0, inst.qe.shape)
+	try:
+		from joblib.externals.loky import get_reusable_executor
+		get_reusable_executor().shutdown(wait=True)
+	except Exception:
+		pass
+	if gpu_available():
+		try:
+			import cupy as cp
+			cp.get_default_memory_pool().free_all_blocks()
+			cp.get_default_pinned_memory_pool().free_all_blocks()
+		except Exception:
+			pass
+	gc.collect()
+	try:
+		import ctypes
+		ctypes.CDLL('libc.so.6').malloc_trim(0)
+	except Exception:
+		pass
+
+
 def eval_q1_q2(tess, stars, empty_pos, threads=8):
 	saved_gpu = getattr(tess, 'gpu', False)
 	tess.gpu = False
+	eff_threads = min(int(threads), 4) if (tess.ref.size > 20000) else int(threads)
 	try:
 		t0 = time.perf_counter()
-		s_rows = Parallel(n_jobs=threads, backend='threading')(delayed(eval_one_star)(tess, s) for s in stars)
+		s_rows = Parallel(n_jobs=eff_threads, backend='threading')(delayed(eval_one_star)(tess, s) for s in stars)
 		t_q1 = time.perf_counter() - t0
 		df = pd.DataFrame(s_rows)
 
 		dt = float(np.nanmedian(np.diff(tess.mjd)))
 		t0 = time.perf_counter()
-		e_res = np.array(Parallel(n_jobs=threads, backend='threading')(delayed(eval_one_empty)(tess, xy, dt) for xy in empty_pos))
+		e_res = np.array(Parallel(n_jobs=eff_threads, backend='threading')(delayed(eval_one_empty)(tess, xy, dt) for xy in empty_pos))
 		t_q2 = time.perf_counter() - t0
 	finally:
 		tess.gpu = saved_gpu
@@ -706,6 +737,12 @@ def main():
 		reduce_gpu_s, stages_gpu, peak_pool_mb, log_gpu = run_timed_reduce(tess_gpu)
 		print(f'[{args.label}] GPU-only reduce: {reduce_gpu_s:.2f}s (load: {load_gpu_s:.2f}s, peak pool: {peak_pool_mb:.1f} MB)', flush=True)
 		print(log_gpu, flush=True)
+		trim_post_reduce_ram(tess_gpu)
+		gaia_df = pd.read_csv(gaia_csv)
+		stars = star_list(tess_gpu, stars_json=args.stars_json)
+		empty_pos = empty_positions(tess_gpu, gaia_df)
+		q1_gpu, q2_gpu, _, _ = eval_q1_q2(tess_gpu, stars, empty_pos, threads=args.eval_threads)
+		print(f'[{args.label}] GPU-only Q1={q1_gpu}, Q2={q2_gpu}', flush=True)
 		return
 
 	# 2. CPU full-sector reduction
@@ -719,9 +756,11 @@ def main():
 
 	n_frames_tot = int(len(tess_cpu.flux))
 	shape_2d = list(tess_cpu.flux.shape[1:])
+	trim_post_reduce_ram(tess_cpu)
 
 	# Measure legacy vs vectorized correlation_corrector so pre-vectorization dev CPU time is also recorded
 	corr_bench = benchmark_legacy_vs_vectorized_corr(tess_cpu, args.cores)
+	trim_post_reduce_ram(tess_cpu)
 	if extra_kw.get('corr_correction', False):
 		est_dev_cpu_s = reduce_cpu_s - corr_bench['vectorized_cpu_s'] + corr_bench['legacy_joblib_cpu_s']
 	else:
@@ -753,7 +792,7 @@ def main():
 			bkg=None,
 		)
 		del tess_cpu
-		gc.collect()
+		trim_post_reduce_ram(cpu_ref_holder)
 	else:
 		cpu_ref_holder = tess_cpu
 
@@ -766,6 +805,7 @@ def main():
 	print(f'[{args.label}] GPU reduce: {reduce_gpu_s:.2f}s (speedup vs vectorized CPU: {reduce_cpu_s / reduce_gpu_s:.2f}x, '
 		  f'vs dev CPU: {est_dev_cpu_s / reduce_gpu_s:.2f}x, peak pool: {peak_pool_mb:.1f} MB)', flush=True)
 	print(log_gpu, flush=True)
+	trim_post_reduce_ram(tess_gpu)
 
 	# 4. Direct numerical parity
 	try:
