@@ -172,8 +172,8 @@ def make_speedup_figure(yzo, toi, s27, out_dir):
 
 
 def make_quality_figure(yzo_q5, toi, s27, results_dir, out_dir):
-	fig = plt.figure(figsize=(3.0 * fig_width, 1.85 * fig_width))
-	gs = GridSpec(2, 2, figure=fig, height_ratios=[1.8, 1.15], hspace=0.34, wspace=0.28)
+	fig = plt.figure(figsize=(3.0 * fig_width, 1.98 * fig_width))
+	gs = GridSpec(2, 2, figure=fig, height_ratios=[1.75, 1.15], hspace=0.46, wspace=0.28)
 
 	# Left column (top + bottom): TOI-519 200-s Q1 stellar precision vs Magnitude and fractional GPU/CPU delta
 	ax_q1 = fig.add_subplot(gs[0, 0])
@@ -196,7 +196,7 @@ def make_quality_figure(yzo_q5, toi, s27, results_dir, out_dir):
 	ax_q1.errorbar(xcg[np.isfinite(ymg)], ymg[np.isfinite(ymg)], yerr=yeg[np.isfinite(ymg)],
 				   fmt='o--', color='royalblue', ms=2.8, lw=1.0, capsize=0)
 	ax_q1.set_yscale('log')
-	ax_q1.set_xlabel('Magnitude (AB)')
+	ax_q1.set_xlabel('TESS Magnitude')
 	ax_q1.set_ylabel('1-h Precision (ppm)')
 	ax_q1.set_title(f'TOI-519 Stellar Precision ({int(okc.sum())} stars; black: CPU, blue: GPU)')
 
@@ -204,7 +204,7 @@ def make_quality_figure(yzo_q5, toi, s27, results_dir, out_dir):
 	frac_ppt = 1e3 * (df_g.loc[ok_both, 'precision_ppm'].values / df_c.loc[ok_both, 'precision_ppm'].values - 1.0)
 	ax_dq1.axhline(0.0, color='k', lw=0.7, ls='--')
 	ax_dq1.plot(df_c.loc[ok_both, 'mag'], frac_ppt, 'o', color='royalblue', ms=2.2, mew=0, alpha=0.65)
-	ax_dq1.set_xlabel('Magnitude (AB)')
+	ax_dq1.set_xlabel('TESS Magnitude')
 	ax_dq1.set_ylabel(r'$\Delta\sigma_{1\mathrm{h}} / \sigma_{1\mathrm{h}}$ ($10^{-3}$)')
 	lim = max(1.5, float(np.nanpercentile(np.abs(frac_ppt), 98.0)) * 1.35) if len(frac_ppt) else 2.0
 	ax_dq1.set_ylim(-lim, lim)
@@ -232,13 +232,13 @@ def make_quality_figure(yzo_q5, toi, s27, results_dir, out_dir):
 	ax_q5.set_xticks(x_idx)
 	ax_q5.set_xticklabels(['20', '80', '300', '1200', 'Move\n0.05', 'Move\n0.30'])
 	ax_q5.set_ylim(0.85, 1.03)
-	ax_q5.set_xlabel(r'Injected Peak Flux ($\mathrm{counts\,s^{-1}}$) or Motion ($\mathrm{px\,frame^{-1}}$)')
+	ax_q5.set_xlabel(r'Peak ($\mathrm{counts\,s^{-1}}$) or Rate ($\mathrm{px\,frame^{-1}}$)')
 	ax_q5.set_ylabel('Recovered Flux Fraction')
 	ax_q5.set_title('Uncatalogued Source Recovery (black: CPU, blue: GPU)')
 
 	# Bottom-right: Q2 empty-sky fast & slow false flux across all 3 fields
 	ax_q2 = fig.add_subplot(gs[1, 1])
-	q2_runs = [('yzo', yzo_q5), ('TOI-519', toi), ('S27 Cut 50', s27)]
+	q2_runs = [('S31', yzo_q5), ('TOI-519', toi), ('S27 Cut', s27)]
 	xq = np.arange(len(q2_runs) * 2)
 	c_q2, g_q2, q_ticks = [], [], []
 	for name, r in q2_runs:
