@@ -119,7 +119,7 @@ def _correct_pixel_correlation(flux, bkg, bright_pct=70, max_coeff=0.1):
     return corrected
 
 
-def multi_correlation_cor(tess, limit=0.8, cores=7):
+def multi_correlation_cor(tess, limit=0.8, cores=7, use_gpu=None):
     """Remove residual flux-background correlation for highly correlated pixels.
 
     For each pixel where |Pearson r| > limit (computed on the upper 30% of
@@ -140,34 +140,10 @@ def multi_correlation_cor(tess, limit=0.8, cores=7):
     flux : array (T, NY, NX)
     bkg  : array (T, NY, NX)
     """
-    cors = _find_bkg_cor(tess, cores=cores)
-
-    # Restrict to source / saturated pixels (mask bits 1 and 2).
-    # Pure background pixels have high |r| because of scattered light and
-    # do not need — or benefit from — this correction.
-    mask2d = tess.mask[0] if tess.mask.ndim == 3 else tess.mask
-    src_pix = (mask2d & 3) > 0
-
-    y, x = np.where((cors > limit) & src_pix)
-
-    flux = deepcopy(tess.flux)
-    bkg = deepcopy(tess.bkg)
-
-    if len(y) == 0:
-        return flux, bkg
-
-    results = Parallel(n_jobs=cores, backend=getattr(tess, 'backend', 'loky'), verbose=(1 if getattr(tess, 'verbose', 1) >= 2 else 0))(
-        delayed(_correct_pixel_correlation)(
-            tess.flux[:, y[i], x[i]],
-            tess.bkg[:,  y[i], x[i]],
-        )
-        for i in range(len(y))
-    )
-
-    for i, corrected in enumerate(results):
-        flux[:, y[i], x[i]] = corrected
-
-    return flux, bkg
+    from .gpu_backend import vectorized_correlation_cor
+    if use_gpu is None:
+        use_gpu = bool(getattr(tess, 'gpu', False))
+    return vectorized_correlation_cor(tess, limit=limit, use_gpu=use_gpu)
     
 
     

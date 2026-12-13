@@ -572,7 +572,8 @@ class SepAligner:
                  max_sources:  Optional[int] = 200,
                  pixel_mask:     Optional[np.ndarray] = None,
                  use_pixel_mask: bool = True,
-                 source_mask:    Optional[np.ndarray] = None):
+                 source_mask:    Optional[np.ndarray] = None,
+                 use_gpu:        bool = False):
 
         if flux.ndim != 3:
             raise ValueError(
@@ -596,6 +597,7 @@ class SepAligner:
         # at most this many sources constrain the shifts, the brightest in the reference (SEP flux); the shift
         # precision is set by the bright stars, and in dense fields thousands of faint cores only add cost
         self.max_sources = max_sources
+        self.use_gpu = bool(use_gpu)
 
         # Build a 2-D boolean mask excluding strap (bit 4) and blended source
         # (bit 2) pixels from star selection
@@ -656,6 +658,7 @@ class SepAligner:
                    backend=kwargs.pop('backend', getattr(tr, 'backend', 'loky')),
                    pixel_mask=kwargs.pop('pixel_mask', tr_mask),
                    source_mask=kwargs.pop('source_mask', tr_source_mask),
+                   use_gpu=kwargs.pop('use_gpu', bool(getattr(tr, 'gpu', False))),
                    **kwargs)
         inst._tr = tr   # keep reference so run() can write back
         return inst
@@ -716,16 +719,35 @@ class SepAligner:
         _, ref_comp, w_cols = _build_composite(
             self._sub_ref, cores, positions, np.asarray(weights), p['core_half'])
 
-        results = Parallel(n_jobs=self.n_jobs, verbose=verbose,
-                           backend=self.backend)(
-            delayed(_align_one_frame)(
-                t, self.flux[t],
-                ref_comp, w_cols,
-                positions, len(cores), p['core_half'],
-                self._source_mask, self.ref)
-            for t in range(T))
+        used_gpu = False
+        if getattr(self, 'use_gpu', False):
+            from .gpu_backend import gpu_available, gpu_sep_align_composites
+            if gpu_available():
+                dx_arr, dy_arr, conv_arr = gpu_sep_align_composites(
+                    self.flux, positions, ref_comp, w_cols, p['core_half'],
+                    source_mask=self._source_mask, ref=self.ref,
+                )
+                n_s = len(cores)
+                results = [
+                    dict(t=t, dx=float(dx_arr[t]), dy=float(dy_arr[t]),
+                         err_dx=np.nan, err_dy=np.nan,
+                         n_stars=n_s if conv_arr[t] else 0,
+                         converged=bool(conv_arr[t]))
+                    for t in range(T)
+                ]
+                used_gpu = True
 
-        results.sort(key=lambda r: r['t'])
+        if not used_gpu:
+            results = Parallel(n_jobs=self.n_jobs, verbose=verbose,
+                               backend=self.backend)(
+                delayed(_align_one_frame)(
+                    t, self.flux[t],
+                    ref_comp, w_cols,
+                    positions, len(cores), p['core_half'],
+                    self._source_mask, self.ref)
+                for t in range(T))
+
+            results.sort(key=lambda r: r['t'])
 
         n_fallback = sum(1 for r in results if r['converged'] and r['n_stars'] == 0)
         if n_fallback > 0:

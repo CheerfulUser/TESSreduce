@@ -149,7 +149,8 @@ class tessreduce():
 				 savename=None,quality_bitmask='default',cache_dir=None,cache=True,catalogue_path=False,
 				 shift_method='sep_core',use_error_image=False,prf_path=None,verbose=1,col_offset=0,
 				 bkg_temporal_window=501,ref_ind=None,ref_type='stack',ref_time_window=2,ref_image=None,vector_path=None,refine_shifts=True,
-				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=True,align_max_sources=200,create_lc=True,center_mask=True,timing=False,event_time=None):
+				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=True,align_max_sources=200,create_lc=True,center_mask=True,timing=False,event_time=None,gpu=False,
+				 bkg_method='default',bkg_knot_step=10.0,bkg_lam=25.0,bkg_min_sky_frac=0.50):
 
 		"""
 		Class for extracting reduced TESS photometry around a target coordinate or event. 
@@ -263,6 +264,13 @@ class tessreduce():
 		self.diff = diff
 		self.kernel_match = kernel_match
 		self.orbit_ref = orbit_ref
+		_bm = str(bkg_method).lower()
+		if _bm not in ('default', 'spline'):
+			raise ValueError(f"bkg_method must be 'default' or 'spline', got {bkg_method!r}")
+		self._bkg_method = _bm
+		self._bkg_knot_step = float(bkg_knot_step)
+		self._bkg_lam = float(bkg_lam)
+		self._bkg_min_sky_frac = float(bkg_min_sky_frac)
 		self._bkg_gauss_sigma = bkg_gauss_sigma
 		# Gaussian smoothing (px) of the pass-2 background in high scattered-light frames (Earth/Moon angle < 30 deg or
 		# background > 300 counts); None (default) = bkg_gauss_sigma. The former 2 px made the background under masked
@@ -283,6 +291,16 @@ class tessreduce():
 		self.imaging = imaging
 		self.parallel = parallel
 		self.backend = backend
+		if gpu == 'auto' or (gpu is False and os.environ.get('TESSREDUCE_GPU') == '1'):
+			from .gpu_backend import gpu_available
+			self.gpu = gpu_available()
+		elif gpu:
+			from .gpu_backend import gpu_available
+			self.gpu = gpu_available()
+			if not self.gpu:
+				warnings.warn('gpu=True requested, but no working CUDA device/CuPy was found; falling back to CPU.')
+		else:
+			self.gpu = False
 		self._col_offset = col_offset
 		if num_cores == -1 or isinstance(num_cores, str):
 			self.num_cores = _available_cores(verbose=verbose)
@@ -859,6 +877,10 @@ class tessreduce():
 			static = static[0] if static.ndim == 3 else static
 			exclude = (static & 3) > 0
 		data = (self._flux_aligned - self.ref) #* mask
+		use_gpu = bool(getattr(self, 'gpu', False))
+		if use_gpu and not legacy:
+			from .gpu_backend import gpu_psf_source_mask
+			return gpu_psf_source_mask(data, self.prf, sigma=sigma, exclude=exclude)
 		if self.parallel:
 			if legacy:
 				m = Parallel(n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)(
@@ -880,6 +902,10 @@ class tessreduce():
 		'''
 		Calculate the effective quantum efficiency enhancement of the detector from scattered light.
 		'''
+		if getattr(self, 'gpu', False):
+			from .gpu_backend import gpu_calc_qe
+			self.qe = gpu_calc_qe(self.flux, self.bkg, self.mask, self.mjd)
+			return
 		time = deepcopy(self.mjd)
 		# only unmasked strap pixels measure the QE; everything else is NaN, not 0, so the per-column median
 		# is not pulled to 0 (and then floored to QE = 1) when most of a strap column is covered by sources
@@ -983,6 +1009,7 @@ class tessreduce():
 		self._bkgmask = m
 		_times['mask creation'] = time.perf_counter() - _t
 
+		use_gpu = bool(getattr(self, 'gpu', False))
 		# Calculate the smooth background 
 		if (self.flux.shape[1] > 30) & (self.flux.shape[2] > 30):
 			flux = deepcopy(strip_units(self.flux))
@@ -990,11 +1017,11 @@ class tessreduce():
 			# 	flux -= self.ref
 
 			bkg_smth = np.zeros_like(flux) * np.nan
-			if self.parallel:
+			if self.parallel or use_gpu:
 				_t = time.perf_counter()
 				if self.verbose >= 2:
 					print('smooth background...')
-				bkg_smth = smooth_bkg_cube(flux,m,0,interpolate,n_jobs=self.num_cores,backend=self.backend,verbose=self._joblib_verbose)
+				bkg_smth = smooth_bkg_cube(flux,m,0,interpolate,n_jobs=self.num_cores,backend=self.backend,verbose=self._joblib_verbose,use_gpu=use_gpu)
 				_times['initial smooth background'] = time.perf_counter() - _t
 				if self.verbose >= 2:
 					print(f'smooth background done ({_times["initial smooth background"]:.2f}s)')
@@ -1021,58 +1048,62 @@ class tessreduce():
 					self._bkgmask = m
 					if self.verbose >= 2:
 						print('smooth background rerun (negative correction)...')
-					bkg_smth = smooth_bkg_cube(flux,m,gauss_smooth,interpolate,n_jobs=self.num_cores,backend=self.backend,verbose=self._joblib_verbose)
+					bkg_smth = smooth_bkg_cube(flux,m,gauss_smooth,interpolate,n_jobs=self.num_cores,backend=self.backend,verbose=self._joblib_verbose,use_gpu=use_gpu)
 					_times['negative over-subtraction rerun'] = time.perf_counter() - _t
 					if self.verbose >= 2:
 						print(f'smooth background rerun done ({_times["negative over-subtraction rerun"]:.2f}s)')
 
 				if rerun_diff:
 					_t = time.perf_counter()
-					from photutils.background import Background2D, MedianBackground
-					from astropy.stats import SigmaClip
-					from scipy.ndimage import label
+					if use_gpu:
+						from .gpu_backend import gpu_rerun_diff_resid_mask
+						resid_mask = gpu_rerun_diff_resid_mask(flux, bkg_smth)
+					else:
+						from photutils.background import Background2D, MedianBackground
+						from astropy.stats import SigmaClip
+						from scipy.ndimage import label
 
-					bkg_smth = np.array(bkg_smth)
-					mean_bkg = np.nanmean(bkg_smth,axis=(1,2))
-					low = bkg_smth[mean_bkg < 300]
-					fixed_bkg = gaussian_filter(low, sigma=6,axes = 0)
-					fixed = flux[mean_bkg < 300] - fixed_bkg
-					# np.save('intermediate_flux.npy',fixed)
-					# np.save('intermediate_bkg.npy',fixed_bkg)
-					m,med,std = sigma_clipped_stats(fixed,axis=0)
+						bkg_smth = np.array(bkg_smth)
+						mean_bkg = np.nanmean(bkg_smth,axis=(1,2))
+						low = bkg_smth[mean_bkg < 300]
+						fixed_bkg = gaussian_filter(low, sigma=6,axes = 0)
+						fixed = flux[mean_bkg < 300] - fixed_bkg
+						# np.save('intermediate_flux.npy',fixed)
+						# np.save('intermediate_bkg.npy',fixed_bkg)
+						m,med,std = sigma_clipped_stats(fixed,axis=0)
 
-					estimator = MedianBackground()
-					sc = SigmaClip(sigma=5, maxiters=5)
-					try:
-						b = Background2D(std,
-										box_size=5,
-										filter_size=3,
-										sigma_clip=sc,
-										bkg_estimator=estimator,
-										exclude_percentile=50,
-										fill_value=0.0)
-						std_sub = std - b.background
-					except ValueError:
-						std_sub = std
-					_,smed,sstd = sigma_clipped_stats(std_sub)
-					resid_mask = (std_sub > smed + 3*sstd) * 1.0
-					ny, nx = resid_mask.shape
-					resid_mask = convolve(resid_mask, np.ones((3, 3))) > 1
-					labeled, n_comp = label(resid_mask)
-					filtered = np.zeros_like(resid_mask)
-					for comp in range(1, n_comp + 1):
-						pix = labeled == comp
-						if pix.sum() > 2000:
-							continue
-						filtered[pix] = 1
-					filtered[:2, :] = 0
-					filtered[-2:, :] = 0
-					filtered[:, :2] = 0
-					filtered[:, -2:] = 0
-					resid_mask = filtered
+						estimator = MedianBackground()
+						sc = SigmaClip(sigma=5, maxiters=5)
+						try:
+							b = Background2D(std,
+											box_size=5,
+											filter_size=3,
+											sigma_clip=sc,
+											bkg_estimator=estimator,
+											exclude_percentile=50,
+											fill_value=0.0)
+							std_sub = std - b.background
+						except ValueError:
+							std_sub = std
+						_,smed,sstd = sigma_clipped_stats(std_sub)
+						resid_mask = (std_sub > smed + 3*sstd) * 1.0
+						ny, nx = resid_mask.shape
+						resid_mask = convolve(resid_mask, np.ones((3, 3))) > 1
+						labeled, n_comp = label(resid_mask)
+						filtered = np.zeros_like(resid_mask)
+						for comp in range(1, n_comp + 1):
+							pix = labeled == comp
+							if pix.sum() > 2000:
+								continue
+							filtered[pix] = 1
+						filtered[:2, :] = 0
+						filtered[-2:, :] = 0
+						filtered[:, :2] = 0
+						filtered[:, -2:] = 0
+						resid_mask = filtered
 					if source_hunt:
 						new_mask = deepcopy(sm)
-						new_mask[:,resid_mask[:,:]] = np.nan
+						new_mask[:,resid_mask.astype(bool)] = np.nan
 					else:
 						new_mask = deepcopy(resid_mask) * 1.0
 						new_mask[new_mask == 1] = np.nan
@@ -1082,9 +1113,9 @@ class tessreduce():
 					bkg_s1 = np.array(bkg_smth)
 					if self.verbose >= 2:
 						print('smooth background rerun (residual surface)...')
-					bkg_smth = smooth_bkg_cube(flux,new_mask,0,interpolate,n_jobs=self.num_cores,backend=self.backend,verbose=self._joblib_verbose)
+					bkg_smth = smooth_bkg_cube(flux,new_mask,0,interpolate,n_jobs=self.num_cores,backend=self.backend,verbose=self._joblib_verbose,use_gpu=use_gpu)
 					if blend_dynamic:
-						bkg_smth = blend_dynamic_background(bkg_smth, bkg_s1, flux, n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)
+						bkg_smth = blend_dynamic_background(bkg_smth, bkg_s1, flux, n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose, use_gpu=use_gpu)
 					_times['residual surface rerun'] = time.perf_counter() - _t
 					if self.verbose >= 2:
 						print(f'smooth background rerun (residual surface) done ({_times["residual surface rerun"]:.2f}s)')
@@ -1124,7 +1155,8 @@ class tessreduce():
 											gauss_smooth=gauss_smooth,
 											high_bkg_frames=_high_bkg_frames,
 											high_bkg_smooth=self._high_bkg_smooth,
-											n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose)
+											n_jobs=self.num_cores, backend=self.backend, verbose=self._joblib_verbose,
+											use_gpu=use_gpu)
 		_times['anomaly fixing'] = time.perf_counter() - _t
 		if self.verbose >= 2:
 			print(f'fixing background anomalies done ({_times["anomaly fixing"]:.2f}s)')
@@ -1134,7 +1166,7 @@ class tessreduce():
 			print('adaptive temporal smoothing...')
 		from .adaptive_background import AdaptiveBackground
 		smoother = AdaptiveBackground(self.bkg, self.mjd, sector=self.sector, camera=self.camera,
-									  data_path=self._vector_path,n_jobs=self.num_cores,backend=self.backend,verbose=self._joblib_verbose)
+									  data_path=self._vector_path,n_jobs=self.num_cores,backend=self.backend,verbose=self._joblib_verbose,use_gpu=use_gpu)
 		if smoother._df is not None:
 			smoothed = smoother.smooth(method='savgol').smoothed
 			self.bkg = smoothed
@@ -1160,7 +1192,7 @@ class tessreduce():
 				bkg2d_mask = bkg2d_mask | self._moving_mask
 			bkg_corr = parallel_background2d(f, box_size=9, filter_size=3,
 											sigma=3, maxiters=5, n_jobs=self.num_cores,
-											mask=bkg2d_mask, backend=self.backend, verbose=self._joblib_verbose)
+											mask=bkg2d_mask, backend=self.backend, verbose=self._joblib_verbose, use_gpu=use_gpu)
 			self.bkg += bkg_corr
 
 			if len(self.mask.shape) == 3:
@@ -1603,6 +1635,12 @@ class tessreduce():
 	def stack_ref(self,time_restriction=None):
 		if time_restriction is None:
 			time_restriction = self._ref_time_window
+		if getattr(self, 'gpu', False):
+			from .gpu_backend import gpu_stack_ref
+			self.ref = gpu_stack_ref(self.flux, self.mjd, self.ref_ind, time_restriction,
+									 min_ref_frames=getattr(self, '_min_ref_frames', 100),
+									 verbose=getattr(self, 'verbose', 0))
+			return
 		# m,med,std = sigma_clipped_stats(self.flux,axis=(1,2))
 		# NaN-aware: blanked (bad) frames would otherwise make every statistic NaN
 		# and leave no frames in the stack
@@ -1822,6 +1860,10 @@ class tessreduce():
 
 		"""
 
+		if getattr(self, 'gpu', False):
+			from .gpu_backend import gpu_shift_images
+			self.flux = gpu_shift_images(self.flux, self.shift, ref=self.ref, median=median)
+			return
 		from .helpers import _shift_one, _shift_ref_one
 		shifted = self.flux.copy()
 		nans = ~np.isfinite(shifted)
@@ -2138,21 +2180,35 @@ class tessreduce():
 		m = sigma_clip((self.ref)*ap_sky,sigma=1).mask
 		ap_sky[m] = np.nan
 		
-		if not diff and self.diff:
-			data = data + self.ref
-		elif diff and not self.diff and self.ref is not None:
-			data = data - self.ref
 		if mask is not None:
 			ap_sky = mask.copy().astype(float)
 			ap_sky[ap_sky==0] = np.nan
-		mean_sky, sky_med, sky_std = sigma_clipped_stats(ap_sky*data,axis=(1,2))
-		#sky_med = np.nanmedian(ap_sky*data,axis=(1,2))
-		#sky_std = np.nanstd(ap_sky*data,axis=(1,2))
+			sy, sx = np.where(np.isfinite(ap_sky) | (ap_tar > 0))
+		else:
+			sh = max(sky_out // 2, tar_ap // 2) + 1
+			sy = np.array([max(0, y - sh), min(data.shape[1] - 1, y + sh)])
+			sx = np.array([max(0, x - sh), min(data.shape[2] - 1, x + sh)])
+
+		if len(sy) > 0:
+			y0_b, y1_b = int(sy.min()), int(sy.max()) + 1
+			x0_b, x1_b = int(sx.min()), int(sx.max()) + 1
+			sub_data = data[:, y0_b:y1_b, x0_b:x1_b]
+			if not diff and self.diff:
+				sub_data = sub_data + self.ref[y0_b:y1_b, x0_b:x1_b]
+			elif diff and not self.diff and self.ref is not None:
+				sub_data = sub_data - self.ref[y0_b:y1_b, x0_b:x1_b]
+			mean_sky, sky_med, sky_std = sigma_clipped_stats(ap_sky[y0_b:y1_b, x0_b:x1_b] * sub_data, axis=(1, 2))
+		else:
+			y0_b = y1_b = x0_b = x1_b = 0
+			sub_data = None
+			sky_med = np.full(len(data), np.nan)
+			sky_std = np.full(len(data), np.nan)
+
 		if phot_method == 'aperture':
-			tar = np.nansum(data*ap_tar,axis=(1,2))
+			tar = np.nansum(sub_data * ap_tar[y0_b:y1_b, x0_b:x1_b], axis=(1, 2)) if sub_data is not None else np.zeros(len(data))
 			tar -= sky_med * tar_ap**2
 			if self._use_error_image:
-				tar_err = np.nansum((self.eflux)*ap_tar,axis=(1,2))#sky_std * tar_ap**2
+				tar_err = np.nansum((self.eflux[:, y0_b:y1_b, x0_b:x1_b]) * ap_tar[y0_b:y1_b, x0_b:x1_b], axis=(1, 2))
 			else:
 				tar_err = sky_std * tar_ap**2
 			# aperture correction onto the PRF flux scale used by the field calibration
@@ -2184,7 +2240,13 @@ class tessreduce():
 				if not m.fitted:
 					m.fit()
 				tar, tar_err = m.photometry(xf,yf)
-		nan_ind = np.where(np.nansum(self.flux,axis=(1,2))==0,True,False)
+		_fp = (id(self.flux), self.flux.shape, float(np.nansum(self.flux[:, ::16, ::16])))
+		_zc = getattr(self, '_zero_frame_cache', None)
+		if _zc is not None and _zc[0] == _fp:
+			nan_ind = _zc[1].copy()
+		else:
+			nan_ind = np.where(np.nansum(self.flux,axis=(1,2))==0,True,False)
+			self._zero_frame_cache = (_fp, nan_ind.copy())
 		nan_ind[self.ref_ind] = False
 		tar[nan_ind] = np.nan
 		tar_err[nan_ind] = np.nan
@@ -2227,7 +2289,12 @@ class tessreduce():
 		sky = np.array([time, sky_med, sky_std])
 		
 		if plot:
-			self.dif_diag_plot(ap_tar,ap_sky,lc = lc,sky=sky,data=data)
+			plot_data = data
+			if not diff and self.diff:
+				plot_data = data + self.ref
+			elif diff and not self.diff and self.ref is not None:
+				plot_data = data - self.ref
+			self.dif_diag_plot(ap_tar,ap_sky,lc = lc,sky=sky,data=plot_data)
 			plt.show()
 			if savename is not None:
 				plt.savefig(savename + '_diff_diag.pdf', bbox_inches = "tight")
@@ -3118,7 +3185,7 @@ class tessreduce():
 			P = sp.resampled_target_columns(prf,cent,target_dxdy,size,self.shift)
 			A = np.repeat(A[None],len(cutout),axis=0)
 			A[:,:,0] = P
-		flux, eflux, coeffs = sp.fit_scene_lightcurve(cutout,A,prior_flux=prior_flux,prior_strength=prior_strength,protect=core,pixel_err=err_cut)
+		flux, eflux, coeffs = sp.fit_scene_lightcurve(cutout,A,prior_flux=prior_flux,prior_strength=prior_strength,protect=core,pixel_err=err_cut,use_gpu=bool(getattr(self,'gpu',False)))
 		if err_cut is None:
 			# no pixel errors: the temporal scatter of the pixel residuals includes model misfit that never reaches
 			# the flux and overstates the error by up to 100x on blended stars; use the light curve's own
@@ -3388,7 +3455,8 @@ class tessreduce():
 		camera = self.camera
 		flux, segments, orbit_refs = orbit_ref_subtract(deepcopy(self.flux), self.mjd,
 														sector=sector, camera=camera,
-														vector_path=self._vector_path)
+														vector_path=self._vector_path,
+														use_gpu=bool(getattr(self,'gpu',False)))
 		self.flux = flux
 		self.orbit_segments = segments
 		self.orbit_refs = orbit_refs
@@ -3441,7 +3509,7 @@ class tessreduce():
 			fit_pix &= np.hypot(xx - float(x), yy - float(y)) <= radius
 		if fit_pix.sum() < 3 * size * size:
 			raise RuntimeError(f'kernel_matching: only {fit_pix.sum()} fit pixels (min_ref={min_ref}, radius={radius})')
-		d, kernel, bkg = match_kernels(images, self.ref, fit_pix, size=size, smooth=smooth, segments=segments, ridge=ridge, conserve=conserve)
+		d, kernel, bkg = match_kernels(images, self.ref, fit_pix, size=size, smooth=smooth, segments=segments, ridge=ridge, conserve=conserve, use_gpu=bool(getattr(self,'gpu',False)))
 		self.delta_kernel = kernel
 		self.kernel_bkg = bkg
 		self.flux = d if diff else d + self.ref
@@ -3540,221 +3608,251 @@ class tessreduce():
 			_times['reference frame'] = time.perf_counter() - _t
 			if self.verbose > 0:
 				print(f'made reference ({_times["reference frame"]:.2f}s)')
-			# make source mask
-			_t = time.perf_counter()
-			if mask is None:
-				self.make_mask(catalogue_path=self._catalogue_path,maglim=18,strapsize=7,scale=mask_scale)
-				frac = np.nansum((self.mask == 0) * 1.) / (self.mask.shape[0] * self.mask.shape[1])
-				#print('mask frac ',frac)
-				if frac < 0.05:
-					print('!!!WARNING!!! mask is too dense, lowering mask_scale to 0.5, and raising maglim to 15. Background quality will be reduced.')
-					self.make_mask(catalogue_path=self._catalogue_path,maglim=15,strapsize=7,scale=0.2)
-				_mask_msg = 'made source mask'
-			else:
-				self.mask = mask
-				_mask_msg = 'assigned source mask'
-			if moving_mask is not None:
-					self._moving_mask = moving_mask > 0		# held apart from self.mask, which stays 2D
-			_times['source mask'] = time.perf_counter() - _t
-			if self.verbose > 0:
-				print(f'{_mask_msg} ({_times["source mask"]:.2f}s)')
-			# calculate background for each frame
-			if self.verbose > 0:
-				print('calculating background')
-			
-			# calculate the background
-			#self.flux -= self.ref
-			if self.verbose > 0:
-				print('background pass 1...')
-			_t = time.perf_counter()
-			self.background(rerun_negative=True)
-			self.flux -= self.bkg
-			_times['background (pass 1)'] = time.perf_counter() - _t
-			if self.verbose > 0:
-				print(f'background pass 1 done ({_times["background (pass 1)"]:.2f}s)')
 
-			if np.isnan(self.bkg).all():
-				raise ValueError('bkg all nans')
-			
-			# flux = strip_units(self.flux)
-			# subtract background from unitless flux
-			# self.flux = flux - self.bkg
-			# get a ref with low background
-			# self.ref = deepcopy(self.flux[self.ref_ind])
-			if self.verbose > 0:
-				print('background subtracted')
-			
-			
-			if np.isnan(self.flux).all():
-				raise ValueError('flux all nans')
-
-			_t = time.perf_counter()
-			if self.align and self.shift is None:
-				if self.verbose > 0:
-					print('aligning images')
-
-				# try:
-				if self._shift_method  == 'centroid':
-					self.centroids_shifts_starfind()
-				elif self._shift_method == 'difference':
-					self.fit_shift(smooth=self._smooth_motion)
-				elif self._shift_method == 'sep_core':
-					from .sep_aligner import SepAligner
-					try:
-						aligner = SepAligner.from_tessreduce(self, max_sources=self._align_max_sources)
-						aligner.run(verbose=self._joblib_verbose)
-						if self._smooth_motion:
-							aligner.smooth_shift(time=self.mjd,
-												 gap_thresh=0.5, # days
-												 update_shift=True)
-						self.shift = aligner.shift
-					except RuntimeError as err:
-						# too few usable stars to measure shifts (e.g. a sparse or saturated field): carry on
-						# unaligned rather than abandoning the reduction
-						warnings.warn(f'{err}; continuing without image alignment')
-						self.align = False
-						self.shift = np.zeros((len(self.flux),2))
-				else:
-					m = f'Shift method {self._shift_method} is not supported, choose from:\ncentroid\ndifference\nsep_core'
-					raise ValueError(m)
-					#if double_shift:
-					#self.shift_images()
-					#self.ref = deepcopy(self.flux[self.ref_ind])
-
-					#self.shift_images()
-
-				# except:
-				# 	print('Something went wrong, switching to serial')
-				# 	self.parallel = False
-				# 	if self._shift_method  == 'centroid':
-				# 		self.centroids_shifts_starfind()
-				# 	elif self._shift_method == 'minimize':
-				# 		self.fit_shift()
-			elif self.shift is None:
-				self.shift = np.zeros((len(self.flux),2))
-
-			_times['alignment'] = time.perf_counter() - _t
-			if self.verbose > 0:
-				print(f'alignment done ({_times["alignment"]:.2f}s)')
-
-			_bad_frames = np.nansum(self.flux_raw,axis=(1,2))==0
-
-			if not self.diff:
-				if self.align:
-					_t = time.perf_counter()
-					self.shift_images()
-					self.flux[_bad_frames] = np.nan
-					_times['image shifting'] = time.perf_counter() - _t
-					if self.verbose > 0:
-						print(f'images shifted ({_times["image shifting"]:.2f}s)')
-					#if self.kernel_match:
-					#	self.kernel_matching(diff=False)
-
-			if self.diff:
-				if self.verbose > 0:
-					print('!!Re-running for difference image!!')
-				# reseting to do diffim
-				_t = time.perf_counter()
-
-				self.flux = self.flux_raw / self.qe
-
-				if self.align:
-					self.shift_images()
-
-					if self.verbose > 0:
-						print('shifting images')
-				self._flux_aligned = deepcopy(self.flux)
-				if test_seed is not None:
-					self.flux += test_seed
-				self.flux[_bad_frames] = np.nan
-				# subtract reference
-				self._diff_reference()
-				self.flux -= self.ref
-
-				if self.align and self._refine_shifts:
-					# remove the slow residual translation the aligner leaves, then redo the
-					# shift, reference and subtraction with the corrected shifts. The
-					# finite-difference gradient underestimates the slope of the undersampled
-					# PRF, so one linear step overshoots; iterate to convergence.
-					# the per-frame jitter left above ~0.0005 px still raises the
-					# photometric scatter, so converge well below the slow drift
-					for _ in range(6):
-						e = self.residual_shifts()
-						good = np.isfinite(e).all(axis=1)
-						if (good.sum() == 0) or (np.nanmedian(np.abs(e[good])) < 0.0005):
-							break
-						self.shift[good,0] -= e[good,1]
-						self.shift[good,1] -= e[good,0]
-						self.flux = self.flux_raw / self.qe
-						self.shift_images()
-						self._flux_aligned = deepcopy(self.flux)
-						if test_seed is not None:
-							self.flux += test_seed
-						self.flux[_bad_frames] = np.nan
-						self._diff_reference()
-						self.flux -= self.ref
+			if getattr(self, '_bkg_method', 'default') == 'spline':
+				from .spline_background import run_spline_background_reduce
+				run_spline_background_reduce(
+					self, mask_scale=mask_scale, ref_start=ref_start, ref_stop=ref_stop,
+					moving_mask=moving_mask, mask=mask, test_seed=test_seed, _times=_times
+				)
+				if self.diff:
+					if self.corr_correction:
+						_t = time.perf_counter()
 						if self.verbose > 0:
-							print('refined shifts: median |residual| %.4f px' % np.nanmedian(np.hypot(e[:,0],e[:,1])))
-
-				# self.ref -= self.bkg[self.ref_ind]
-				self._ref_bkg = self.bkg[self.ref_ind]
-				# remake mask
-				self.make_mask(catalogue_path=self._catalogue_path,maglim=13,strapsize=7,scale=mask_scale*.5,useref=False)#Source_mask(ref,grid=0)
-				frac = np.nansum((self.mask== 0) * 1.) / (self.mask.shape[0] * self.mask.shape[1])
-				#print('mask frac ',frac)
-				if frac < 0.05:
-					print('!!!WARNING!!! mask is too dense, lowering mask_scale to 0.5, and raising maglim to 15. Background quality will be reduced.')
-					self.make_mask(catalogue_path=self._catalogue_path,maglim=11,strapsize=7,scale=mask_scale*.5*.5)
-				# assuming that the target is in the centre, so masking it out
-				#m_tar = np.zeros_like(self.mask,dtype=int)
-				#m_tar[self.ref.shape[0]//2,self.ref.shape[1]//2]= 1
-				#m_tar = convolve(m_tar,np.ones((5,5)))
-				#self.mask = self.mask | m_tar
-				#mask
-				#mask = convolve(self.mask,np.ones((3,3))) > 1
-				#elf.mask = mask
-				if moving_mask is not None:
-					self._moving_mask = moving_mask > 0		# held apart from self.mask, which stays 2D
-				_times['difference imaging setup'] = time.perf_counter() - _t
-				if self.verbose > 0:
-					print(f'diff setup done ({_times["difference imaging setup"]:.2f}s)')
-
-				self.bkg_orig = deepcopy(self.bkg)
-				if self.verbose > 0:
-					print('background pass 2...')
+							print('correlation correction...')
+						self.correlation_corrector()
+						_times['correlation correction'] = time.perf_counter() - _t
+						if self.verbose > 0:
+							print(f'correlation correction done ({_times["correlation correction"]:.2f}s)')
+					if self.kernel_match:
+						_t = time.perf_counter()
+						self._flux_nokernel = self.flux.astype(np.float32)
+						self.kernel_matching(diff=self.diff)
+						_times['kernel matching'] = time.perf_counter() - _t
+						if self.verbose > 0:
+							print(f'kernels matched ({_times["kernel matching"]:.2f}s)')
+					if self.orbit_ref:
+						if self._ref_image is not None:
+							warnings.warn('orbit_ref=True replaces the difference baseline with per-orbit medians, overriding ref_image')
+						if self.verbose > 0:
+							print('orbit ref subtraction')
+						self.orbit_ref_subtract()
+			else:
+				# make source mask
 				_t = time.perf_counter()
-				self.background(calc_qe = False,strap_iso = False,source_hunt=self._sourcehunt,
-								gauss_smooth=self._bkg_gauss_sigma,interpolate=False,
-								rerun_negative=False,rerun_diff=True,blend_dynamic=True)
-				self.flux -= self.bkg
-				_times['background (pass 2)'] = time.perf_counter() - _t
+				if mask is None:
+					self.make_mask(catalogue_path=self._catalogue_path,maglim=18,strapsize=7,scale=mask_scale)
+					frac = np.nansum((self.mask == 0) * 1.) / (self.mask.shape[0] * self.mask.shape[1])
+					#print('mask frac ',frac)
+					if frac < 0.05:
+						print('!!!WARNING!!! mask is too dense, lowering mask_scale to 0.5, and raising maglim to 15. Background quality will be reduced.')
+						self.make_mask(catalogue_path=self._catalogue_path,maglim=15,strapsize=7,scale=0.2)
+					_mask_msg = 'made source mask'
+				else:
+					self.mask = mask
+					_mask_msg = 'assigned source mask'
+				if moving_mask is not None:
+						self._moving_mask = moving_mask > 0		# held apart from self.mask, which stays 2D
+				_times['source mask'] = time.perf_counter() - _t
 				if self.verbose > 0:
-					print(f'background pass 2 done ({_times["background (pass 2)"]:.2f}s)')
+					print(f'{_mask_msg} ({_times["source mask"]:.2f}s)')
+				# calculate background for each frame
+				if self.verbose > 0:
+					print('calculating background')
+				
+				# calculate the background
+				#self.flux -= self.ref
+				if self.verbose > 0:
+					print('background pass 1...')
+				_t = time.perf_counter()
+				self.background(rerun_negative=True)
+				self.flux -= self.bkg
+				_times['background (pass 1)'] = time.perf_counter() - _t
+				if self.verbose > 0:
+					print(f'background pass 1 done ({_times["background (pass 1)"]:.2f}s)')
 
-				if self.corr_correction:
-					_t = time.perf_counter()
-					if self.verbose > 0:
-						print('correlation correction...')
-					self.correlation_corrector()
-					_times['correlation correction'] = time.perf_counter() - _t
-					if self.verbose > 0:
-						print(f'correlation correction done ({_times["correlation correction"]:.2f}s)')
-				if self.kernel_match:
-					_t = time.perf_counter()
-					# stellar light curves (diff_lc(diff=False)) use the frames before the kernel: the kernel
-					# removes the PSF changes from the difference images but adds per-frame noise to bright stars
-					self._flux_nokernel = self.flux.astype(np.float32)
-					self.kernel_matching(diff=self.diff)
-					_times['kernel matching'] = time.perf_counter() - _t
-					if self.verbose > 0:
-						print(f'kernels matched ({_times["kernel matching"]:.2f}s)')
+				if np.isnan(self.bkg).all():
+					raise ValueError('bkg all nans')
+				
+				# flux = strip_units(self.flux)
+				# subtract background from unitless flux
+				# self.flux = flux - self.bkg
+				# get a ref with low background
+				# self.ref = deepcopy(self.flux[self.ref_ind])
+				if self.verbose > 0:
+					print('background subtracted')
+				
+				
+				if np.isnan(self.flux).all():
+					raise ValueError('flux all nans')
 
-				if self.orbit_ref:
-					if self._ref_image is not None:
-						warnings.warn('orbit_ref=True replaces the difference baseline with per-orbit medians, overriding ref_image')
+				_t = time.perf_counter()
+				if self.align and self.shift is None:
 					if self.verbose > 0:
-						print('orbit ref subtraction')
-					self.orbit_ref_subtract()
+						print('aligning images')
+
+					# try:
+					if self._shift_method  == 'centroid':
+						self.centroids_shifts_starfind()
+					elif self._shift_method == 'difference':
+						self.fit_shift(smooth=self._smooth_motion)
+					elif self._shift_method == 'sep_core':
+						from .sep_aligner import SepAligner
+						try:
+							aligner = SepAligner.from_tessreduce(self, max_sources=self._align_max_sources)
+							aligner.run(verbose=self._joblib_verbose)
+							if self._smooth_motion:
+								aligner.smooth_shift(time=self.mjd,
+													 gap_thresh=0.5, # days
+													 update_shift=True)
+							self.shift = aligner.shift
+						except RuntimeError as err:
+							# too few usable stars to measure shifts (e.g. a sparse or saturated field): carry on
+							# unaligned rather than abandoning the reduction
+							warnings.warn(f'{err}; continuing without image alignment')
+							self.align = False
+							self.shift = np.zeros((len(self.flux),2))
+					else:
+						m = f'Shift method {self._shift_method} is not supported, choose from:\ncentroid\ndifference\nsep_core'
+						raise ValueError(m)
+						#if double_shift:
+						#self.shift_images()
+						#self.ref = deepcopy(self.flux[self.ref_ind])
+
+						#self.shift_images()
+
+					# except:
+					# 	print('Something went wrong, switching to serial')
+					# 	self.parallel = False
+					# 	if self._shift_method  == 'centroid':
+					# 		self.centroids_shifts_starfind()
+					# 	elif self._shift_method == 'minimize':
+					# 		self.fit_shift()
+				elif self.shift is None:
+					self.shift = np.zeros((len(self.flux),2))
+
+				_times['alignment'] = time.perf_counter() - _t
+				if self.verbose > 0:
+					print(f'alignment done ({_times["alignment"]:.2f}s)')
+
+				_bad_frames = np.nansum(self.flux_raw,axis=(1,2))==0
+
+				if not self.diff:
+					if self.align:
+						_t = time.perf_counter()
+						self.shift_images()
+						self.flux[_bad_frames] = np.nan
+						_times['image shifting'] = time.perf_counter() - _t
+						if self.verbose > 0:
+							print(f'images shifted ({_times["image shifting"]:.2f}s)')
+						#if self.kernel_match:
+						#	self.kernel_matching(diff=False)
+
+				if self.diff:
+					if self.verbose > 0:
+						print('!!Re-running for difference image!!')
+					# reseting to do diffim
+					_t = time.perf_counter()
+
+					self.flux = self.flux_raw / self.qe
+
+					if self.align:
+						self.shift_images()
+
+						if self.verbose > 0:
+							print('shifting images')
+					self._flux_aligned = deepcopy(self.flux)
+					if test_seed is not None:
+						self.flux += test_seed
+					self.flux[_bad_frames] = np.nan
+					# subtract reference
+					self._diff_reference()
+					self.flux -= self.ref
+
+					if self.align and self._refine_shifts:
+						# remove the slow residual translation the aligner leaves, then redo the
+						# shift, reference and subtraction with the corrected shifts. The
+						# finite-difference gradient underestimates the slope of the undersampled
+						# PRF, so one linear step overshoots; iterate to convergence.
+						# the per-frame jitter left above ~0.0005 px still raises the
+						# photometric scatter, so converge well below the slow drift
+						for _ in range(6):
+							e = self.residual_shifts()
+							good = np.isfinite(e).all(axis=1)
+							if (good.sum() == 0) or (np.nanmedian(np.abs(e[good])) < 0.0005):
+								break
+							self.shift[good,0] -= e[good,1]
+							self.shift[good,1] -= e[good,0]
+							self.flux = self.flux_raw / self.qe
+							self.shift_images()
+							self._flux_aligned = deepcopy(self.flux)
+							if test_seed is not None:
+								self.flux += test_seed
+							self.flux[_bad_frames] = np.nan
+							self._diff_reference()
+							self.flux -= self.ref
+							if self.verbose > 0:
+								print('refined shifts: median |residual| %.4f px' % np.nanmedian(np.hypot(e[:,0],e[:,1])))
+
+					# self.ref -= self.bkg[self.ref_ind]
+					self._ref_bkg = self.bkg[self.ref_ind]
+					# remake mask
+					self.make_mask(catalogue_path=self._catalogue_path,maglim=13,strapsize=7,scale=mask_scale*.5,useref=False)#Source_mask(ref,grid=0)
+					frac = np.nansum((self.mask== 0) * 1.) / (self.mask.shape[0] * self.mask.shape[1])
+					#print('mask frac ',frac)
+					if frac < 0.05:
+						print('!!!WARNING!!! mask is too dense, lowering mask_scale to 0.5, and raising maglim to 15. Background quality will be reduced.')
+						self.make_mask(catalogue_path=self._catalogue_path,maglim=11,strapsize=7,scale=mask_scale*.5*.5)
+					# assuming that the target is in the centre, so masking it out
+					#m_tar = np.zeros_like(self.mask,dtype=int)
+					#m_tar[self.ref.shape[0]//2,self.ref.shape[1]//2]= 1
+					#m_tar = convolve(m_tar,np.ones((5,5)))
+					#self.mask = self.mask | m_tar
+					#mask
+					#mask = convolve(self.mask,np.ones((3,3))) > 1
+					#elf.mask = mask
+					if moving_mask is not None:
+						self._moving_mask = moving_mask > 0		# held apart from self.mask, which stays 2D
+					_times['difference imaging setup'] = time.perf_counter() - _t
+					if self.verbose > 0:
+						print(f'diff setup done ({_times["difference imaging setup"]:.2f}s)')
+
+					self.bkg_orig = deepcopy(self.bkg)
+					if self.verbose > 0:
+						print('background pass 2...')
+					_t = time.perf_counter()
+					self.background(calc_qe = False,strap_iso = False,source_hunt=self._sourcehunt,
+									gauss_smooth=self._bkg_gauss_sigma,interpolate=False,
+									rerun_negative=False,rerun_diff=True,blend_dynamic=True)
+					self.flux -= self.bkg
+					_times['background (pass 2)'] = time.perf_counter() - _t
+					if self.verbose > 0:
+						print(f'background pass 2 done ({_times["background (pass 2)"]:.2f}s)')
+
+					if self.corr_correction:
+						_t = time.perf_counter()
+						if self.verbose > 0:
+							print('correlation correction...')
+						self.correlation_corrector()
+						_times['correlation correction'] = time.perf_counter() - _t
+						if self.verbose > 0:
+							print(f'correlation correction done ({_times["correlation correction"]:.2f}s)')
+					if self.kernel_match:
+						_t = time.perf_counter()
+						# stellar light curves (diff_lc(diff=False)) use the frames before the kernel: the kernel
+						# removes the PSF changes from the difference images but adds per-frame noise to bright stars
+						self._flux_nokernel = self.flux.astype(np.float32)
+						self.kernel_matching(diff=self.diff)
+						_times['kernel matching'] = time.perf_counter() - _t
+						if self.verbose > 0:
+							print(f'kernels matched ({_times["kernel matching"]:.2f}s)')
+
+					if self.orbit_ref:
+						if self._ref_image is not None:
+							warnings.warn('orbit_ref=True replaces the difference baseline with per-orbit medians, overriding ref_image')
+						if self.verbose > 0:
+							print('orbit ref subtraction')
+						self.orbit_ref_subtract()
 
 			if self.calibrate:
 				_t = time.perf_counter()
