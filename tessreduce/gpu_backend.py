@@ -135,6 +135,127 @@ def _get_raw_kernels():
 	}
 	''', 'quintic_shift_eval')
 
+	_RAW_KERNELS['quintic_shift_single'] = cp.RawKernel(r'''
+	extern "C" __device__ __forceinline__ double bspline5_s(double x) {
+		double u = fabs(x);
+		if (u >= 3.0) return 0.0;
+		double t3 = 3.0 - u;
+		double t2 = (u < 2.0) ? (2.0 - u) : 0.0;
+		double t1 = (u < 1.0) ? (1.0 - u) : 0.0;
+		double p3 = t3 * t3 * t3 * t3 * t3;
+		double p2 = t2 * t2 * t2 * t2 * t2;
+		double p1 = t1 * t1 * t1 * t1 * t1;
+		return (p3 - 6.0 * p2 + 15.0 * p1) * (1.0 / 120.0);
+	}
+
+	extern "C" __global__ void quintic_shift_single_eval(
+		const double* __restrict__ coeff_single,
+		const double* __restrict__ shifts,
+		const int* __restrict__ active,
+		double* __restrict__ out,
+		int B, int NY, int NX, int npad
+	) {
+		int idx = blockDim.x * blockIdx.x + threadIdx.x;
+		int total = B * NY * NX;
+		if (idx >= total) return;
+
+		int x = idx % NX;
+		int tmp = idx / NX;
+		int y = tmp % NY;
+		int b = tmp / NY;
+
+		if (!active[b]) {
+			out[idx] = 0.0;
+			return;
+		}
+
+		int NYP = NY + 2 * npad;
+		int NXP = NX + 2 * npad;
+
+		double dy = shifts[2 * b + 0];
+		double dx = shifts[2 * b + 1];
+		double cy = (double)y - dy + (double)npad;
+		double cx = (double)x - dx + (double)npad;
+
+		int iy0 = (int)floor(cy) - 2;
+		int ix0 = (int)floor(cx) - 2;
+
+		double wy[6], wx[6];
+		int jy[6], jx[6];
+		for (int k = 0; k < 6; ++k) {
+			int py = iy0 + k;
+			wy[k] = bspline5_s(cy - (double)py);
+			jy[k] = (py < 0) ? 0 : ((py >= NYP) ? (NYP - 1) : py);
+
+			int px = ix0 + k;
+			wx[k] = bspline5_s(cx - (double)px);
+			jx[k] = (px < 0) ? 0 : ((px >= NXP) ? (NXP - 1) : px);
+		}
+
+		double sum = 0.0;
+		for (int ky = 0; ky < 6; ++ky) {
+			const double* row_ptr = coeff_single + (size_t)jy[ky] * NXP;
+			double row_sum = 0.0;
+			for (int kx = 0; kx < 6; ++kx) {
+				row_sum += wx[kx] * row_ptr[jx[kx]];
+			}
+			sum += wy[ky] * row_sum;
+		}
+		out[idx] = sum;
+	}
+	''', 'quintic_shift_single_eval')
+
+	_RAW_KERNELS['bilinear_nan_mask'] = cp.RawKernel(r'''
+	extern "C" __global__ void bilinear_nan_mask_eval(
+		const unsigned char* __restrict__ nan_mask,
+		const double* __restrict__ shifts,
+		const int* __restrict__ active,
+		double* __restrict__ out,
+		int B, int NY, int NX
+	) {
+		int idx = blockDim.x * blockIdx.x + threadIdx.x;
+		int total = B * NY * NX;
+		if (idx >= total) return;
+
+		int x = idx % NX;
+		int tmp = idx / NX;
+		int y = tmp % NY;
+		int b = tmp / NY;
+
+		if (!active[b]) {
+			out[idx] = nan("");
+			return;
+		}
+
+		double dy = shifts[2 * b + 0];
+		double dx = shifts[2 * b + 1];
+		double cy = (double)y - dy;
+		double cx = (double)x - dx;
+
+		int iy = (int)floor(cy);
+		int ix = (int)floor(cx);
+		double fy = cy - (double)iy;
+		double fx = cx - (double)ix;
+
+		int y0 = (iy < 0) ? 0 : ((iy >= NY) ? (NY - 1) : iy);
+		int y1 = (iy + 1 < 0) ? 0 : ((iy + 1 >= NY) ? (NY - 1) : (iy + 1));
+		int x0 = (ix < 0) ? 0 : ((ix >= NX) ? (NX - 1) : ix);
+		int x1 = (ix + 1 < 0) ? 0 : ((ix + 1 >= NX) ? (NX - 1) : (ix + 1));
+
+		const unsigned char* m = nan_mask + (size_t)b * NY * NX;
+		double v00 = (double)m[y0 * NX + x0];
+		double v01 = (double)m[y0 * NX + x1];
+		double v10 = (double)m[y1 * NX + x0];
+		double v11 = (double)m[y1 * NX + x1];
+
+		double val = (1.0 - fy) * ((1.0 - fx) * v00 + fx * v01)
+		           + fy * ((1.0 - fx) * v10 + fx * v11);
+		if (val > 0.2) {
+			out[idx] = nan("");
+		}
+	}
+	''', 'bilinear_nan_mask_eval')
+
 	# 2. Batched SepAligner optimizer: exact _loss_composite minimization on 12-px padded
 	# prefiltered (T, 5, 5*N_stars) composite strips via coarse grid + damped Gauss-Newton.
 	_RAW_KERNELS['quintic_align'] = cp.RawKernel(r'''
@@ -2677,3 +2798,179 @@ def gpu_orbit_ref_subtract(flux, times_mjd, sector=None, camera=None, vector_pat
 			del sub_g, med_g
 		orbit_refs[s] = ref_s
 	return result, segments, orbit_refs
+
+
+# ── Stage 11: Streaming Spline+Strap Raw-Frame Shift & Alignment Helpers ──────
+
+def gpu_backshift_single_ref(flux_raw, ref_star0, shifts_arr, bad_frames, out_dtype=np.float32, chunk=256):
+	"""Compute D_work = flux_raw - shift(ref_star0, -shifts_arr, order=5, mode='nearest') in chunks on GPU,
+	prefiltering ref_star0 once and preserving NaN locations of flux_raw."""
+	cp, cpx_ndi, _ = _require_gpu()
+	T, NY, NX = flux_raw.shape
+	npad = 12
+	rk_single = _get_raw_kernels()['quintic_shift_single']
+
+	ref_clean = np.nan_to_num(np.asarray(ref_star0, dtype=np.float64), nan=0.0)
+	ref_pad = cp.pad(cp.asarray(ref_clean)[None, :, :], ((0, 0), (npad, npad), (npad, npad)), mode='edge')
+	ref_coeff = cpx_ndi.spline_filter1d(ref_pad, order=5, axis=1, output=cp.float64, mode='nearest')
+	ref_coeff = cpx_ndi.spline_filter1d(ref_coeff, order=5, axis=2, output=cp.float64, mode='nearest')[0]
+
+	eff_chunk = _auto_chunk(chunk, NY, NX, min_chunk=64)
+	D_out = np.empty((T, NY, NX), dtype=out_dtype)
+	sh_neg = -np.asarray(shifts_arr, dtype=np.float64)
+	active_np = (~np.asarray(bad_frames, dtype=bool)).astype(np.int32)
+
+	for s0 in range(0, T, eff_chunk):
+		s1 = min(T, s0 + eff_chunk)
+		B = s1 - s0
+		f_g = cp.asarray(flux_raw[s0:s1], dtype=cp.float64)
+		sh_g = cp.asarray(sh_neg[s0:s1], dtype=cp.float64)
+		act_g = cp.asarray(active_np[s0:s1], dtype=cp.int32)
+		ref_raw_g = cp.empty((B, NY, NX), dtype=cp.float64)
+		tot = B * NY * NX
+		rk_single(((tot + 255) // 256,), (256,),
+				  (ref_coeff, sh_g, act_g, ref_raw_g,
+				   np.int32(B), np.int32(NY), np.int32(NX), np.int32(npad)))
+		d_g = f_g - ref_raw_g
+		if out_dtype == np.float32:
+			D_out[s0:s1] = cp.asnumpy(d_g.astype(cp.float32))
+		else:
+			D_out[s0:s1] = cp.asnumpy(d_g)
+	return D_out
+
+
+def gpu_shift_star_only_and_nan(flux_raw, bkg_cube, shifts_arr, bad_frames, out_dtype=np.float64, chunk=256):
+	"""Subtract bkg_cube from flux_raw in raw detector coordinates (filling isolated NaNs with bkg_cube
+	prior to order=5 spline prefiltering), shift to aligned coordinates, and propagate any raw NaNs."""
+	cp, cpx_ndi, _ = _require_gpu()
+	T, NY, NX = flux_raw.shape
+	npad = 12
+	rk_shift = _get_raw_kernels()['quintic_shift']
+	rk_nan = _get_raw_kernels()['bilinear_nan_mask']
+
+	eff_chunk = _auto_chunk(chunk, NY, NX, min_chunk=64)
+	aligned = np.empty((T, NY, NX), dtype=out_dtype)
+	shifts_f64 = np.asarray(shifts_arr, dtype=np.float64)
+	active_np = (~np.asarray(bad_frames, dtype=bool)).astype(np.int32)
+
+	for s0 in range(0, T, eff_chunk):
+		s1 = min(T, s0 + eff_chunk)
+		B = s1 - s0
+		raw_g = cp.asarray(flux_raw[s0:s1], dtype=cp.float64)
+		bkg_g = cp.asarray(bkg_cube[s0:s1], dtype=cp.float64)
+		nan_g = ~cp.isfinite(raw_g)
+		has_nan = bool(cp.any(nan_g))
+		star_g = cp.where(nan_g, 0.0, raw_g - bkg_g)
+
+		act_g = cp.asarray(active_np[s0:s1], dtype=cp.int32)
+		sh_g = cp.asarray(shifts_f64[s0:s1], dtype=cp.float64)
+		padded = cp.pad(star_g, ((0, 0), (npad, npad), (npad, npad)), mode='edge')
+		coeff = cpx_ndi.spline_filter1d(padded, order=5, axis=1, output=cp.float64, mode='nearest')
+		coeff = cpx_ndi.spline_filter1d(coeff, order=5, axis=2, output=cp.float64, mode='nearest')
+
+		res_g = cp.empty((B, NY, NX), dtype=cp.float64)
+		tot = B * NY * NX
+		rk_shift(((tot + 255) // 256,), (256,),
+				 (coeff, sh_g, act_g, res_g,
+				  np.int32(B), np.int32(NY), np.int32(NX), np.int32(npad)))
+
+		if has_nan or not bool(cp.all(act_g)):
+			rk_nan(((tot + 255) // 256,), (256,),
+				   (nan_g.astype(cp.uint8), sh_g, act_g, res_g,
+					np.int32(B), np.int32(NY), np.int32(NX)))
+
+		if out_dtype == np.float32:
+			aligned[s0:s1] = cp.asnumpy(res_g.astype(cp.float32))
+		else:
+			aligned[s0:s1] = cp.asnumpy(res_g)
+	return aligned
+
+
+def gpu_refine_shifts_streaming(flux_sub, shifts_init, q_idx, bad_frames, ra, dec, wcs,
+								min_ref=500, half=2, exclude_radius=6, max_sources=200,
+								sat_frac=0.7, max_iter=6, tol=0.0005, verbose=0, chunk=256):
+	"""Run tessreduce.residual_shifts() iterative shift refinement entirely on GPU chunks without
+	materializing or copying full (T, NY, NX) cubes on CPU."""
+	from scipy.ndimage import maximum_filter
+	cp, cpx_ndi, _ = _require_gpu()
+	T, NY, NX = flux_sub.shape
+	npad = 12
+	rk_shift = _get_raw_kernels()['quintic_shift']
+	eff_chunk = _auto_chunk(chunk, NY, NX, min_chunk=64)
+
+	shifts = np.asarray(shifts_init, dtype=np.float64).copy()
+	bad_f = np.asarray(bad_frames, dtype=bool)
+	q_idx = np.asarray(q_idx, dtype=int)
+	tx, ty = [float(np.ravel(v)[0]) for v in wcs.all_world2pix(ra, dec, 0)]
+
+	for _ in range(max_iter):
+		# 1. Shift only quiet reference frames to build current stacked reference
+		q_sh = gpu_shift_star_only_and_nan(
+			flux_sub[q_idx], np.zeros((len(q_idx), NY, NX), dtype=np.float32),
+			shifts[q_idx], bad_f[q_idx], out_dtype=np.float64, chunk=eff_chunk
+		)
+		ref_cur = np.nanmedian(q_sh, axis=0)
+		ref_cur -= np.nanpercentile(ref_cur, 1)
+		ref = np.nan_to_num(ref_cur, nan=0.0)
+
+		gy, gx = np.gradient(ref)
+		ys, xs = np.where((ref == maximum_filter(ref, 7)) & (ref > min_ref))
+		ok = (
+			(ys > half + 2) & (xs > half + 2)
+			& (ys < NY - half - 3) & (xs < NX - half - 3)
+			& (np.hypot(xs - tx, ys - ty) > exclude_radius)
+			& (ref[ys, xs] < sat_frac * np.nanmax(ref))
+		)
+		if ok.sum() < 3:
+			break
+		ys, xs = ys[ok], xs[ok]
+		if max_sources is not None and len(ys) > max_sources:
+			keep = np.argsort(ref[ys, xs])[::-1][:max_sources]
+			ys, xs = ys[keep], xs[keep]
+
+		pix = np.zeros((NY, NX), dtype=bool)
+		lab = np.zeros((NY, NX), dtype=int)
+		for k, (y, x) in enumerate(zip(ys, xs)):
+			pix[y - half:y + half + 1, x - half:x + half + 1] = True
+			lab[y - half:y + half + 1, x - half:x + half + 1] = k
+
+		A = np.column_stack([-gx[pix], -gy[pix], np.eye(len(ys))[lab[pix]]])
+		P2_g = cp.asarray(np.linalg.pinv(A)[:2], dtype=cp.float64)  # (2, N_pix)
+		pix_flat_g = cp.asarray(np.flatnonzero(pix.ravel()), dtype=cp.int64)
+		ref_pix_g = cp.asarray(ref_cur.ravel()[np.flatnonzero(pix.ravel())], dtype=cp.float64)
+
+		e = np.full((T, 2), np.nan, dtype=np.float64)
+		active_np = (~bad_f & np.all(np.isfinite(shifts), axis=1)).astype(np.int32)
+
+		for s0 in range(0, T, eff_chunk):
+			s1 = min(T, s0 + eff_chunk)
+			B = s1 - s0
+			f_g = cp.asarray(flux_sub[s0:s1], dtype=cp.float64)
+			nan_g = ~cp.isfinite(f_g)
+			f_clean = cp.where(nan_g, 0.0, f_g)
+			act_g = cp.asarray(active_np[s0:s1], dtype=cp.int32)
+			sh_g = cp.asarray(shifts[s0:s1], dtype=cp.float64)
+			padded = cp.pad(f_clean, ((0, 0), (npad, npad), (npad, npad)), mode='edge')
+			coeff = cpx_ndi.spline_filter1d(padded, order=5, axis=1, output=cp.float64, mode='nearest')
+			coeff = cpx_ndi.spline_filter1d(coeff, order=5, axis=2, output=cp.float64, mode='nearest')
+
+			res_g = cp.empty((B, NY, NX), dtype=cp.float64)
+			tot = B * NY * NX
+			rk_shift(((tot + 255) // 256,), (256,),
+					 (coeff, sh_g, act_g, res_g,
+					  np.int32(B), np.int32(NY), np.int32(NX), np.int32(npad)))
+
+			D_sub_g = res_g.reshape(B, NY * NX)[:, pix_flat_g] - ref_pix_g[None, :]
+			e_chunk = cp.asnumpy(D_sub_g @ P2_g.T)
+			act_mask = active_np[s0:s1] > 0
+			e[s0:s1][act_mask] = e_chunk[act_mask]
+
+		good = np.isfinite(e).all(axis=1)
+		if (good.sum() == 0) or (np.nanmedian(np.abs(e[good])) < tol):
+			break
+		shifts[good, 0] -= e[good, 1]
+		shifts[good, 1] -= e[good, 0]
+		if verbose > 0:
+			print('refined shifts: median |residual| %.4f px' % np.nanmedian(np.hypot(e[:, 0], e[:, 1])))
+
+	return shifts.astype(np.float32)

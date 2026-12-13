@@ -1,3 +1,4 @@
+import os
 import unittest
 import numpy as np
 from numpy.testing import assert_allclose
@@ -306,6 +307,159 @@ class TestCpuMathematicalIdentities(unittest.TestCase):
 		self.assertTrue(int(fast.sum()) > 0)
 		assert_allclose(fast, legacy, rtol=0, atol=0)
 
+	def test_separable_spline_matches_dense_kronecker_and_pcg(self):
+		"""Separable 2D Kronecker normal matrix and PCG must match dense kron(By, Bx) direct solve."""
+		from tessreduce.spline_background import (
+			_eval_spline_batch_cpu,
+			_proj_spline_batch_cpu,
+			batched_separable_pcg_cpu,
+			build_separable_2d_spline,
+			separable_normal_matrix,
+		)
+		from scipy.linalg import cho_factor, cho_solve
+
+		rng = np.random.default_rng(2027)
+		NY, NX = 42, 46
+		By, Bx, P_pen = build_separable_2d_spline(NY, NX, knot_step=10.0, lam=25.0)
+		Phi_dense = np.kron(By, Bx)
+		w_2d = rng.uniform(0.0, 1.0, (NY, NX))
+		w_2d[10:15, 12:18] = 0.0
+
+		H_sep = separable_normal_matrix(By, Bx, w_2d, P_pen)
+		H_dense = Phi_dense.T @ (w_2d.ravel()[:, None] * Phi_dense) + P_pen
+		assert_allclose(H_sep, H_dense, rtol=1e-12, atol=1e-12)
+
+		# Verify PCG with dynamic zero-weight hunted pixels against exact per-frame direct solve
+		C = 6
+		Y_3d = rng.normal(150.0, 20.0, (C, NY, NX))
+		W_3d = np.repeat(w_2d[None], C, axis=0) * rng.uniform(0.4, 1.0, (C, NY, NX))
+		W_3d[2, 20:27, 22:29] = 0.0  # hunted transient hole
+
+		cf_pre = cho_factor(H_sep, lower=True)
+		rhs0 = _proj_spline_batch_cpu(By, Bx, Y_3d * w_2d[None])
+		A_init = cho_solve(cf_pre, rhs0.T).T
+		A_pcg = batched_separable_pcg_cpu(By, Bx, P_pen, cf_pre, W_3d, Y_3d, A_init, n_cg=10)
+		B_pcg = _eval_spline_batch_cpu(By, Bx, A_pcg)
+
+		for c in range(C):
+			wc = W_3d[c].ravel()
+			Hc = Phi_dense.T @ (wc[:, None] * Phi_dense) + P_pen
+			bc = Phi_dense.T @ (wc * Y_3d[c].ravel())
+			ac_exact = np.linalg.solve(Hc, bc)
+			bc_exact = (Phi_dense @ ac_exact).reshape(NY, NX)
+			rel_err = np.linalg.norm(B_pcg[c] - bc_exact) / np.linalg.norm(bc_exact)
+			self.assertLess(rel_err, 1e-8)
+
+	def test_spline_strap_zero_star_notch_and_transient_preservation(self):
+		"""Constant star on a physical strap column must suffer zero glare notch, and uncatalogued
+		transients must be hunted with >99% flux preservation."""
+		import pandas as pd
+		from astropy.wcs import WCS
+		from tessreduce.spline_background import fit_spline_strap_background, physical_strap_columns
+
+		rng = np.random.default_rng(2028)
+		T, NY, NX = 48, 90, 90
+		col1 = 100
+		strap_cols = physical_strap_columns(NX, col1, expand=1)
+		self.assertTrue(len(strap_cols) > 0)
+		sc_center = int(strap_cols[len(strap_cols) // 2])
+
+		yy, xx = np.mgrid[:NY, :NX]
+		prf_y, prf_x = np.mgrid[:11, :11]
+		prf_2d = np.exp(-((prf_x - 5.0) ** 2 + (prf_y - 5.0) ** 2) / (2.0 * 1.05 ** 2))
+		prf_2d /= np.sum(prf_2d)
+
+		mjd = np.linspace(59000.0, 59012.0, T)
+		ref_ind = 5
+		shifts = rng.uniform(-0.18, 0.18, (T, 2))
+		shifts[ref_ind] = 0.0
+
+		# Static star scene including a bright constant star directly on sc_center
+		stars_xyf = [
+			(float(sc_center), 32.0, 4200.0, 10.5),
+			(22.4, 25.1, 3500.0, 10.7),
+			(64.2, 60.8, 2800.0, 11.0),
+			(28.0, 68.5, 1900.0, 11.4),
+		]
+		star_scene = np.zeros((NY, NX), dtype=np.float64)
+		for sx, sy, flux0, _ in stars_xyf:
+			star_scene += flux0 * np.exp(-((xx - sx) ** 2 + (yy - sy) ** 2) / (2.0 * 1.05 ** 2)) / (2.0 * np.pi * 1.05 ** 2)
+
+		eps_true = np.zeros(NX, dtype=np.float64)
+		eps_true[sc_center] = 0.055
+		if sc_center - 1 >= 0:
+			eps_true[sc_center - 1] = 0.022
+		if sc_center + 1 < NX:
+			eps_true[sc_center + 1] = 0.022
+
+		glare_amp = 110.0 + 1400.0 * np.exp(-0.5 * ((np.arange(T) - 34.0) / 4.0) ** 2)
+		gamma_true = 0.95 + 0.20 * (glare_amp / np.max(glare_amp))
+
+		flux_raw = np.empty((T, NY, NX), dtype=np.float64)
+		b_raw_true = np.empty((T, NY, NX), dtype=np.float64)
+		for t in range(T):
+			b_smooth_t = glare_amp[t] * (1.0 + 0.18 * (xx - 45.0) / 45.0 - 0.12 * (yy - 45.0) / 45.0 + 0.06 * ((xx - 45.0) / 45.0) ** 2)
+			b_raw_t = b_smooth_t * (1.0 + gamma_true[t] * eps_true[None, :])
+			b_raw_true[t] = b_raw_t
+			star_raw_t = cpu_shift(star_scene, (-shifts[t, 0], -shifts[t, 1]), order=5, mode='nearest')
+			flux_raw[t] = star_raw_t + b_raw_t + rng.normal(0.0, 0.45, (NY, NX))
+
+		# Inject uncatalogued 300-count transient at (54, 24) on frames 28..42 (overlapping glare peak!)
+		tx0, ty0 = 54, 24
+		inj_amp = 300.0
+		p9 = prf_2d[1:10, 1:10] / np.sum(prf_2d[1:10, 1:10])
+		flux_inj = flux_raw.copy()
+		for t in range(28, 43):
+			p_sh = cpu_shift(p9, (-shifts[t, 0], -shifts[t, 1]), order=3, mode='nearest')
+			flux_inj[t, ty0 - 4:ty0 + 5, tx0 - 4:tx0 + 5] += inj_amp * p_sh
+
+		# Blank frame 2 and add an isolated NaN
+		flux_raw[2] = 0.0
+		flux_inj[2] = 0.0
+		flux_raw[15, 40, 41] = np.nan
+		flux_inj[15, 40, 41] = np.nan
+
+		eflux = np.full((T, NY, NX), 0.5, dtype=np.float32)
+		wcs = WCS(naxis=2)
+		wcs.wcs.crpix = [45.0, 45.0]
+		wcs.wcs.cdelt = [-0.0058, 0.0058]
+		wcs.wcs.crval = [100.0, -70.0]
+		wcs.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+		gaia_df = pd.DataFrame({
+			'x': [s[0] for s in stars_xyf],
+			'y': [s[1] for s in stars_xyf],
+			'mag': [s[3] for s in stars_xyf],
+		})
+
+		diff_clean, _, bkg_clean, diag_clean = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, ref_ind, gaia_df, wcs, col1, prf_2d,
+			center_xy=None, center_half=0, enable_hunt=True, n_jobs=1, use_gpu=False
+		)
+		diff_inj, _, bkg_inj, _ = fit_spline_strap_background(
+			flux_inj, eflux, shifts, mjd, ref_ind, gaia_df, wcs, col1, prf_2d,
+			center_xy=None, center_half=0, enable_hunt=True, n_jobs=1, use_gpu=False
+		)
+
+		self.assertTrue(np.all(np.isnan(diff_clean[2])))
+		self.assertGreater(diag_clean['strap_eps_max_ppt'], 48.0)
+
+		# 1. Background model directly underneath the 4,200-count strap star during the 1,510-count/px glare peak
+		# must match true raw sky+strap within < 1.5 counts/px (vs an ~85 counts/px error if straps were unmodelled
+		# or a -265 count star notch if flux_raw / qe(t) were applied to starlight!)
+		bkg_err_under_star = np.abs(bkg_clean[30:39, 30:35, sc_center - 1:sc_center + 2] - b_raw_true[30:39, 30:35, sc_center - 1:sc_center + 2])
+		self.assertLess(float(np.median(bkg_err_under_star)), 1.5)
+		strap_star_ap = np.nansum(diff_clean[30:39, 30:35, sc_center - 2:sc_center + 3], axis=(1, 2))
+		self.assertLess(float(np.nanmedian(np.abs(strap_star_ap))), 15.0)
+
+		# 2. Uncatalogued transient recovery > 99 % across active frames
+		dd = diff_inj[28:43, ty0 - 4:ty0 + 5, tx0 - 4:tx0 + 5] - diff_clean[28:43, ty0 - 4:ty0 + 5, tx0 - 4:tx0 + 5]
+		yy9, xx9 = np.mgrid[-4:5, -4:5]
+		A_sc = np.column_stack([p9.ravel(), np.ones(81), xx9.ravel() / 4.0, yy9.ravel() / 4.0])
+		rec = (dd.reshape(-1, 81) @ np.linalg.pinv(A_sc)[0]) / inj_amp
+		self.assertGreater(float(np.median(rec)), 0.99)
+		self.assertLess(float(np.median(rec)), 1.01)
+		self.assertTrue(np.isfinite(bkg_inj[15, 40, 41]))
+
 
 @unittest.skipUnless(gpu_available(), 'CUDA GPU / CuPy not available on this host')
 class TestGpuKernelParity(unittest.TestCase):
@@ -543,6 +697,150 @@ class TestGpuKernelParity(unittest.TestCase):
 		assert_allclose(fg, fc, rtol=1e-11, atol=1e-11)
 		assert_allclose(eg, ec, rtol=1e-11, atol=1e-11)
 		assert_allclose(cg, cc, rtol=1e-11, atol=1e-11)
+
+	def test_gpu_spline_strap_background_matches_cpu(self):
+		"""CUDA/CuPy spline + physical strap background must match CPU numerically across
+		straps, sub-pixel shifts, uncatalogued hunted transients, NaNs, and blanked frames."""
+		import pandas as pd
+		from astropy.wcs import WCS
+		from tessreduce.spline_background import fit_spline_strap_background, physical_strap_columns
+
+		rng = np.random.default_rng(909)
+		T, NY, NX = 40, 90, 90
+		col1 = 100
+		strap_cols = physical_strap_columns(NX, col1, expand=1)
+		sc_center = int(strap_cols[len(strap_cols) // 2])
+
+		yy, xx = np.mgrid[:NY, :NX]
+		py, px = np.mgrid[:11, :11]
+		prf_2d = np.exp(-((px - 5.0) ** 2 + (py - 5.0) ** 2) / (2.0 * 1.05 ** 2))
+		prf_2d /= np.sum(prf_2d)
+
+		mjd = np.linspace(59000.0, 59010.0, T)
+		ref_ind = 4
+		shifts = rng.uniform(-0.22, 0.22, (T, 2))
+		shifts[ref_ind] = 0.0
+
+		stars_xyf = [
+			(float(sc_center), 30.0, 3800.0, 10.6),
+			(20.3, 24.7, 3200.0, 10.8),
+			(66.1, 58.4, 2900.0, 11.0),
+			(34.5, 66.2, 2100.0, 11.3),
+		]
+		star_scene = np.zeros((NY, NX), dtype=np.float64)
+		for sx, sy, flux0, _ in stars_xyf:
+			star_scene += flux0 * np.exp(-((xx - sx) ** 2 + (yy - sy) ** 2) / (2.0 * 1.05 ** 2)) / (2.0 * np.pi * 1.05 ** 2)
+
+		eps_true = np.zeros(NX, dtype=np.float64)
+		eps_true[sc_center] = 0.05
+		glare_amp = 100.0 + 1200.0 * np.exp(-0.5 * ((np.arange(T) - 28.0) / 3.5) ** 2)
+
+		flux_raw = np.empty((T, NY, NX), dtype=np.float64)
+		for t in range(T):
+			b_sm = glare_amp[t] * (1.0 + 0.15 * (xx - 45.0) / 45.0 - 0.10 * (yy - 45.0) / 45.0)
+			b_rw = b_sm * (1.0 + 1.05 * eps_true[None, :])
+			s_rw = cpu_shift(star_scene, (-shifts[t, 0], -shifts[t, 1]), order=5, mode='nearest')
+			flux_raw[t] = s_rw + b_rw + rng.normal(0.0, 0.4, (NY, NX))
+
+		# Uncatalogued transient + isolated NaN + zero frame
+		p9 = prf_2d[1:10, 1:10] / np.sum(prf_2d[1:10, 1:10])
+		flux_raw[22:34, 46:55, 50:59] += 260.0 * p9[None, :, :]
+		flux_raw[1] = 0.0
+		flux_raw[12, 35, 36] = np.nan
+
+		eflux = np.full((T, NY, NX), 0.45, dtype=np.float32)
+		wcs = WCS(naxis=2)
+		wcs.wcs.crpix = [45.0, 45.0]
+		wcs.wcs.cdelt = [-0.0058, 0.0058]
+		wcs.wcs.crval = [100.0, -70.0]
+		wcs.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+		gaia_df = pd.DataFrame({
+			'x': [s[0] for s in stars_xyf],
+			'y': [s[1] for s in stars_xyf],
+			'mag': [s[3] for s in stars_xyf],
+		})
+
+		d_cpu, r_cpu, b_cpu, diag_cpu = fit_spline_strap_background(
+			flux_raw.copy(), eflux, shifts, mjd, ref_ind, gaia_df, wcs, col1, prf_2d,
+			center_xy=(45, 45), center_half=3, enable_hunt=True, n_jobs=2, use_gpu=False
+		)
+		d_gpu, r_gpu, b_gpu, diag_gpu = fit_spline_strap_background(
+			flux_raw.copy(), eflux, shifts, mjd, ref_ind, gaia_df, wcs, col1, prf_2d,
+			center_xy=(45, 45), center_half=3, enable_hunt=True, n_jobs=2, use_gpu=True
+		)
+
+		assert_allclose(diag_gpu['strap_eps_col'], diag_cpu['strap_eps_col'], rtol=1e-5, atol=1e-6)
+		assert_allclose(diag_gpu['strap_gamma_t'], diag_cpu['strap_gamma_t'], rtol=1e-5, atol=1e-5)
+		assert_allclose(b_gpu, b_cpu, rtol=2e-5, atol=5e-4)
+		assert_allclose(r_gpu, r_cpu, rtol=2e-5, atol=5e-4)
+		self.assertTrue(np.array_equal(np.isnan(d_gpu), np.isnan(d_cpu)))
+		fin = np.isfinite(d_cpu)
+		assert_allclose(d_gpu[fin], d_cpu[fin], rtol=2e-5, atol=8e-4)
+
+	def test_gpu_end_to_end_reduce_bkg_method_spline_matches_cpu(self):
+		"""End-to-end tessreduce.reduce(bkg_method='spline') on GPU must match CPU."""
+		import tempfile
+		import pandas as pd
+		from astropy.wcs import WCS
+
+		rng = np.random.default_rng(1010)
+		T, NY, NX = 30, 64, 64
+		yy, xx = np.mgrid[:NY, :NX]
+		wcs = WCS(naxis=2)
+		wcs.wcs.crpix = [32.0, 32.0]
+		wcs.wcs.cdelt = [-0.0058, 0.0058]
+		wcs.wcs.crval = [100.0, -70.0]
+		wcs.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+
+		stars = [
+			(14.3, 16.8, 5200.0, 10.2), (48.6, 15.4, 4100.0, 10.5),
+			(17.2, 47.9, 3900.0, 10.6), (49.1, 48.3, 4700.0, 10.3),
+			(31.8, 18.5, 3100.0, 10.9), (20.5, 32.4, 2800.0, 11.0),
+		]
+		base = np.zeros((NY, NX), dtype=np.float64)
+		for sx, sy, amp, _ in stars:
+			base += amp * np.exp(-((xx - sx) ** 2 + (yy - sy) ** 2) / (2.0 * 1.1 ** 2))
+
+		true_sh = rng.uniform(-0.20, 0.20, (T, 2))
+		true_sh[3] = 0.0
+		mjd = np.linspace(59000.0, 59006.0, T)
+		cube = np.empty((T, NY, NX), dtype=np.float64)
+		for t in range(T):
+			sky = (90.0 + 400.0 * (t / T) ** 2) * (1.0 + 0.1 * (xx - 32.0) / 32.0)
+			cube[t] = cpu_shift(base, (true_sh[t, 0], true_sh[t, 1]), order=5, mode='nearest') + sky + rng.normal(0.0, 0.35, (NY, NX))
+
+		ra_s, dec_s = wcs.all_pix2world([s[0] for s in stars], [s[1] for s in stars], 0)
+		cat_df = pd.DataFrame({
+			'Source': np.arange(1, len(stars) + 1),
+			'ra': ra_s, 'dec': dec_s,
+			'Gmag': [s[3] for s in stars],
+			'BPmag': [s[3] + 0.3 for s in stars],
+			'RPmag': [s[3] - 0.35 for s in stars],
+		})
+
+		with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(__file__))) as tdir:
+			cat_csv = os.path.join(tdir, 'gaia_synth.csv')
+			cat_df.to_csv(cat_csv, index=False)
+
+			kw = dict(
+				mjd=mjd, wcs=wcs, sector=31, camera=4, ccd=3, ref_ind=3,
+				reduce=False, calibrate=False, create_lc=False, plot=False, verbose=0,
+				kernel_match=False, sourcehunt=False, bkg_method='spline',
+				num_cores=2, parallel=True,
+			)
+			tr_cpu = tr.tessreduce(flux=cube.copy(), gpu=False, **kw)
+			tr_cpu.column = 100
+			tr_cpu._catalogue_path = cat_csv
+			tr_cpu.reduce()
+
+			tr_gpu = tr.tessreduce(flux=cube.copy(), gpu=True, **kw)
+			tr_gpu.column = 100
+			tr_gpu._catalogue_path = cat_csv
+			tr_gpu.reduce()
+
+			assert_allclose(tr_gpu.shift, tr_cpu.shift, atol=2e-3)
+			assert_allclose(tr_gpu.bkg, tr_cpu.bkg, rtol=2e-3, atol=0.15)
+			assert_allclose(tr_gpu.flux, tr_cpu.flux, rtol=5e-3, atol=0.35)
 
 
 if __name__ == '__main__':
