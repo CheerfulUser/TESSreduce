@@ -793,6 +793,7 @@ class TestGpuKernelParity(unittest.TestCase):
 		wcs.wcs.ctype = ['RA---TAN', 'DEC--TAN']
 
 		stars = [
+			(36.2, 34.1, 14000.0, 9.2),
 			(14.3, 16.8, 5200.0, 10.2), (48.6, 15.4, 4100.0, 10.5),
 			(17.2, 47.9, 3900.0, 10.6), (49.1, 48.3, 4700.0, 10.3),
 			(31.8, 18.5, 3100.0, 10.9), (20.5, 32.4, 2800.0, 11.0),
@@ -838,6 +839,7 @@ class TestGpuKernelParity(unittest.TestCase):
 			tr_gpu._catalogue_path = cat_csv
 			tr_gpu.reduce()
 
+			self.assertGreater(float(np.nanmax(np.abs(tr_cpu.shift))), 0.05)
 			assert_allclose(tr_gpu.shift, tr_cpu.shift, atol=2e-3)
 			assert_allclose(tr_gpu.bkg, tr_cpu.bkg, rtol=2e-3, atol=0.15)
 			assert_allclose(tr_gpu.flux, tr_cpu.flux, rtol=5e-3, atol=0.35)
