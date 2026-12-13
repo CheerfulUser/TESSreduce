@@ -1,4 +1,5 @@
 import contextlib
+import importlib
 import io
 import os
 import tempfile
@@ -95,7 +96,10 @@ class TestCoordinateAndInitFixes(unittest.TestCase):
 		t.flux = np.zeros((2, 20, 20))
 		t.wcs = _tan_wcs(shape=(20, 20))
 		t._catalogue_path = None
-		with patch('tessreduce.tessreduce.Get_Catalogue', side_effect=ValueError('Either no sources were found')):
+		# The package attribute tessreduce.tessreduce is the class, not the module, and
+		# patch() with a string target resolves to the class on Python < 3.11.
+		module = importlib.import_module('tessreduce.tessreduce')
+		with patch.object(module, 'Get_Catalogue', side_effect=ValueError('Either no sources were found')):
 			t._get_gaia()
 		self.assertEqual(len(t.gaia), 0)
 		self.assertIn('x', t.gaia.columns)
