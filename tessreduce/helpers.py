@@ -1926,7 +1926,7 @@ def get_orbit_segments(times_mjd, sector=None, camera=None, vector_path=None,
 
 
 def orbit_ref_subtract(flux, times_mjd, sector=None, camera=None,
-					   vector_path=None, gap_threshold=0.5):
+					   vector_path=None, gap_threshold=0.5, good=None):
 	"""
 	Subtract a per-orbit reference from each orbit's frames.
 
@@ -1940,6 +1940,8 @@ def orbit_ref_subtract(flux, times_mjd, sector=None, camera=None,
 	sector, camera: int — used to fetch TESSVectors orbit assignments
 	vector_path   : str or None — local directory for cached TESSVectors files
 	gap_threshold : float — fallback gap size in days if TESSVectors unavailable
+	good          : ndarray (T,) of bool or None — frames that set the orbits and their references. The
+	                others join the orbit of the good frame nearest in time.
 
 	Returns
 	-------
@@ -1947,12 +1949,21 @@ def orbit_ref_subtract(flux, times_mjd, sector=None, camera=None,
 	segments : ndarray (T,)
 	orbit_refs : dict
 	"""
-	segments = get_orbit_segments(times_mjd, sector=sector, camera=camera,
+	times_mjd = np.asarray(times_mjd)
+	good = np.ones(len(times_mjd), dtype=bool) if good is None else np.asarray(good, dtype=bool)
+	segments = get_orbit_segments(times_mjd[good], sector=sector, camera=camera,
 								  vector_path=vector_path,
 								  gap_threshold=gap_threshold)
+	if not good.all():
+		t_good = times_mjd[good]
+		right = np.clip(np.searchsorted(t_good, times_mjd), 1, max(len(t_good) - 1, 1))
+		left = right - 1
+		right = np.minimum(right, len(t_good) - 1)
+		nearest = np.where(np.abs(times_mjd - t_good[left]) <= np.abs(t_good[right] - times_mjd), left, right)
+		segments = segments[nearest]
 	orbs = np.unique(segments)
 
-	orbit_refs = {s: np.nanmedian(flux[segments == s], axis=0) for s in orbs}
+	orbit_refs = {s: np.nanmedian(flux[(segments == s) & good], axis=0) for s in orbs}
 
 	result = np.empty_like(flux)
 	for s in orbs:
