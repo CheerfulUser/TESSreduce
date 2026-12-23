@@ -54,16 +54,18 @@ def _find_bkg_cor(tess,cores):
     y,x = np.where(np.isfinite(tess.ref))
     coord = np.c_[y,x]
     cors = np.zeros_like(tess.ref)
+    good = getattr(tess, '_good_index', slice(None))
+    flux, bkg = tess.flux[good], tess.bkg[good]
 
     cor = Parallel(n_jobs=cores, backend=getattr(tess, 'backend', 'loky'), verbose=(1 if getattr(tess, 'verbose', 1) >= 2 else 0))(delayed(_parallel_correlation)
-                                           (tess.flux[:,coord[i,0],coord[i,1]],
-                                            tess.bkg[:,coord[i,0],coord[i,1]],
+                                           (flux[:,coord[i,0],coord[i,1]],
+                                            bkg[:,coord[i,0],coord[i,1]],
                                             cors,coord[i],30) for i in range(len(coord)))
     cor = np.array(cor)
     cors[coord[:,0],coord[:,1]] = cor
     return cors
 
-def _correct_pixel_correlation(flux, bkg, bright_pct=70, max_coeff=0.1):
+def _correct_pixel_correlation(flux, bkg, bright_pct=70, max_coeff=0.1, good=None):
     """Remove the linear flux-background correlation for a single pixel.
 
     Fits alpha = sum(flux * bkg_centered) / sum(bkg_centered²) on the
@@ -79,12 +81,15 @@ def _correct_pixel_correlation(flux, bkg, bright_pct=70, max_coeff=0.1):
         Percentile threshold for "scattered-light" frames used in fitting.
     max_coeff : float
         Hard cap on |alpha| to prevent overcorrection.
+    good : array (T,) of bool or None
+        Frames that set the coefficient, the quiet level and the check; it is applied to every frame.
 
     Returns
     -------
     corrected flux : array (T,)  — same as input if correction not helpful.
     """
-    nn = np.isfinite(flux) & np.isfinite(bkg)
+    finite = np.isfinite(flux) & np.isfinite(bkg)
+    nn = finite if good is None else finite & good
     if nn.sum() < 10:
         return flux.copy()
 
@@ -108,7 +113,7 @@ def _correct_pixel_correlation(flux, bkg, bright_pct=70, max_coeff=0.1):
                     -max_coeff, max_coeff)
 
     corrected = flux.copy()
-    corrected[nn] = f - alpha * b_centered
+    corrected[finite] = flux[finite] - alpha * (bkg[finite] - bkg_quiet)
 
     # Validate: only keep if |r| on bright frames actually decreases
     r_before = abs(pearsonr(f[bright], b[bright])[0])
@@ -160,6 +165,7 @@ def multi_correlation_cor(tess, limit=0.8, cores=7):
         delayed(_correct_pixel_correlation)(
             tess.flux[:, y[i], x[i]],
             tess.bkg[:,  y[i], x[i]],
+            good=getattr(tess, '_good_frames', None),
         )
         for i in range(len(y))
     )

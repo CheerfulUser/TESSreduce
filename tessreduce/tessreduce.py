@@ -146,7 +146,7 @@ class tessreduce():
 			  	 flux=None,mjd=None,wcs=None,camera=None,ccd=None,shifts=None,
 				 reduce=True,align=True,diff=True,corr_correction=False,kernel_match=False,calibrate=True,sourcehunt=True,
 				 phot_method='scene',imaging=False,parallel=True,num_cores=-1,backend='loky',diagnostic_plot=False,plot=True,
-				 savename=None,quality_bitmask='default',cache_dir=None,cache=True,catalogue_path=False,
+				 savename=None,quality_bitmask='default',flag_bitmask=0,cache_dir=None,cache=True,catalogue_path=False,
 				 shift_method='sep_core',use_error_image=False,prf_path=None,verbose=1,col_offset=0,
 				 bkg_temporal_window=501,ref_ind=None,ref_type='stack',ref_time_window=2,vector_path=None,refine_shifts=True,
 				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,create_lc=True,center_mask=True,timing=False):
@@ -203,6 +203,11 @@ class tessreduce():
 			During reduction, plot resulting light curve. The default is True.
 		savename : str, optional
 			Save name for the outputs. The default is None.
+		flag_bitmask : int, optional
+			TESS quality bits of frames that are reduced but take no part in the statistics shared between frames
+			(mask, reference, strap QE, temporal smoothing, correlation correction, orbit references), so the good
+			frames come out as if the flagged frames were absent. Needs a quality_bitmask that keeps those frames.
+			The default is 0 (every frame counts).
 		quality_bitmask : str, optional
 			Parameter for lightkurve download of TESS TPF. The default is 'default'.
 		cache_dir : str, optional
@@ -259,6 +264,7 @@ class tessreduce():
 		self._ref_type = ref_type
 		self._ref_time_window = ref_time_window
 		self._quality_bitmask = quality_bitmask
+		self._flag_bitmask = 0 if flag_bitmask is None else int(flag_bitmask)
 		self._smooth_motion = smooth_motion
 		self._timing = timing
 		self._cache_path = None
@@ -431,6 +437,37 @@ class tessreduce():
 
 		if reduce:
 			self.reduce()
+
+	@property
+	def _good_frames(self):
+		"""
+		Frames that set the reduction's shared statistics: those without a flag_bitmask bit in self.quality.
+		Flagged frames are reduced with what the good frames give. All True without flags or without good frames.
+		"""
+		good = np.ones(len(self.flux),dtype=bool)
+		if self._flag_bitmask and (self.quality is not None):
+			good = (np.asarray(self.quality).astype(np.int64) & self._flag_bitmask) == 0
+			if not good.any():
+				good[:] = True
+		return good
+
+	@property
+	def _good_index(self):
+		"""Index of the good frames; a slice when every frame is good, so that no copy of a cube is made."""
+		good = self._good_frames
+		return slice(None) if good.all() else np.flatnonzero(good)
+
+	def _smooth_good_first(self,smooth,*arrays):
+		"""
+		Apply smooth(*arrays) along time so that flagged frames cannot change good ones: good frames are smoothed
+		on their own, and flagged frames take their values from a smooth over all frames.
+		"""
+		good = self._good_frames
+		if good.all():
+			return smooth(*arrays)
+		out = smooth(*arrays)
+		out[good] = smooth(*[a[good] for a in arrays])
+		return out
 
 	@property
 	def _joblib_verbose(self):
@@ -697,6 +734,7 @@ class tessreduce():
 		sky[sky==0] = np.nan
 		tmp = np.nansum(data*sky,axis=(1,2))
 		tmp[tmp==0] = 1e12 # random big number 
+		tmp[~self._good_frames] = np.inf # a flagged frame never sets the mask
 		ref = data[np.argmin(tmp)] * sky
 
 		## Old code, no longer used 
@@ -822,7 +860,6 @@ class tessreduce():
 		'''
 		Calculate the effective quantum efficiency enhancement of the detector from scattered light.
 		'''
-		time = deepcopy(self.mjd)
 		# only unmasked strap pixels measure the QE; everything else is NaN, not 0, so the per-column median
 		# is not pulled to 0 (and then floored to QE = 1) when most of a strap column is covered by sources
 		strap_pix = ((self.mask & 4) > 0) & ((self.mask & 1) == 0)
@@ -835,6 +872,13 @@ class tessreduce():
 		qes[np.isnan(qes)] = 1
 
 		av_bkg = np.sum(self.bkg,axis=(1,2))/(self.bkg.shape[1]*self.bkg.shape[2])
+		self.qe = self._smooth_good_first(self._smooth_qe,qes,av_bkg,np.asarray(self.mjd))
+
+	@staticmethod
+	def _smooth_qe(qes,av_bkg,time):
+		'''
+		Smooth the per-frame strap quantum efficiency in time, leaving frames with very high background as measured.
+		'''
 		m,med,std = sigma_clipped_stats(av_bkg)
 		ind = av_bkg < med + 5*std
 		breaks = np.where(np.diff(time[ind]) > 0.5)[0]+1
@@ -852,7 +896,7 @@ class tessreduce():
 				sav = savgol_filter(qes[ind][breaks[i]:breaks[i+1]], window_size, 1, axis=0)
 				new_qes[seg_idx] = sav
 		new_qes[new_qes < 1.001] = 1 # set a limit of 1% adjustment
-		self.qe = new_qes
+		return new_qes
 
 	def background(self,gauss_smooth=None,calc_qe=True,strap_iso=True,source_hunt=False,
 					interpolate=True,rerun_negative=False,rerun_diff=False,blend_dynamic=False):
@@ -946,7 +990,7 @@ class tessreduce():
 						over_sub = (deepcopy(self.flux) - bkg_smth) < -self.eflux # -0.5
 					else:
 						over_sub = (deepcopy(self.flux) - bkg_smth) <  -0.5
-					over_sub = np.nansum(over_sub,axis=0) > 0
+					over_sub = np.nansum(over_sub[self._good_index],axis=0) > 0
 					#self._over_sub = over_sub
 					#print('overshape ',over_sub.shape)
 					#print('m ',m.shape)
@@ -976,9 +1020,10 @@ class tessreduce():
 
 					bkg_smth = np.array(bkg_smth)
 					mean_bkg = np.nanmean(bkg_smth,axis=(1,2))
-					low = bkg_smth[mean_bkg < 300]
+					quiet = (mean_bkg < 300) & self._good_frames
+					low = bkg_smth[quiet]
 					fixed_bkg = gaussian_filter(low, sigma=6,axes = 0)
-					fixed = flux[mean_bkg < 300] - fixed_bkg
+					fixed = flux[quiet] - fixed_bkg
 					# np.save('intermediate_flux.npy',fixed)
 					# np.save('intermediate_bkg.npy',fixed_bkg)
 					m,med,std = sigma_clipped_stats(fixed,axis=0)
@@ -1075,11 +1120,12 @@ class tessreduce():
 		if self.verbose >= 2:
 			print('adaptive temporal smoothing...')
 		from .adaptive_background import AdaptiveBackground
-		smoother = AdaptiveBackground(self.bkg, self.mjd, sector=self.sector, camera=self.camera,
-									  data_path=self._vector_path,n_jobs=self.num_cores,backend=self.backend,verbose=self._joblib_verbose)
-		if smoother._df is not None:
-			smoothed = smoother.smooth(method='savgol').smoothed
-			self.bkg = smoothed
+		if _df is not None:
+			def _smooth(bkg,mjd):
+				return AdaptiveBackground(bkg, mjd, sector=self.sector, camera=self.camera,
+										  data_path=self._vector_path,n_jobs=self.num_cores,backend=self.backend,
+										  verbose=self._joblib_verbose).smooth(method='savgol').smoothed
+			self.bkg = self._smooth_good_first(_smooth,self.bkg,np.asarray(self.mjd))
 		_times['adaptive temporal smoothing'] = time.perf_counter() - _t
 		if self.verbose >= 2:
 			print(f'adaptive temporal smoothing done ({_times["adaptive temporal smoothing"]:.2f}s)')
@@ -1097,7 +1143,7 @@ class tessreduce():
 				excluded &= ~self._moving_mask
 			bkg2d_mask = excluded
 			if bkg2d_mask.ndim == 3:
-				bkg2d_mask = np.any(bkg2d_mask, axis=0)
+				bkg2d_mask = np.any(bkg2d_mask[self._good_index], axis=0)
 			if self._moving_mask is not None:
 				bkg2d_mask = bkg2d_mask | self._moving_mask
 			bkg_corr = parallel_background2d(f, box_size=9, filter_size=3,
@@ -1112,7 +1158,7 @@ class tessreduce():
 					new_sources = excluded[np.newaxis, :, :]
 			else:
 				if excluded.ndim == 3:
-					new_sources = np.any(excluded, axis=0)
+					new_sources = np.any(excluded[self._good_index], axis=0)
 				else:
 					new_sources = excluded
 			self.mask = self.mask | (new_sources.astype(self.mask.dtype) * 8)
@@ -1533,6 +1579,7 @@ class tessreduce():
 			med = np.nanmedian(_p, axis=1)
 			std = np.nanmedian(np.abs(_p - med[:, np.newaxis]), axis=1) * 1.4826
 		# sm, smed, sstd = sigma_clipped_stats(std)
+		std[~self._good_frames] = np.nan	# flagged frames are neither stacked nor set the limits
 		smed = np.nanmedian(std)
 		sstd = np.nanmedian(np.abs(std - smed)) * 1.4826
 		ind = np.where(np.isfinite(std) & (std < (smed + 3*sstd)) & (std > (smed - 3*sstd)))[0]
@@ -3125,7 +3172,7 @@ class tessreduce():
 		camera = self.camera
 		flux, segments, orbit_refs = orbit_ref_subtract(deepcopy(self.flux), self.mjd,
 														sector=sector, camera=camera,
-														vector_path=self._vector_path)
+														vector_path=self._vector_path,good=self._good_frames)
 		self.flux = flux
 		self.orbit_segments = segments
 		self.orbit_refs = orbit_refs
@@ -3390,7 +3437,8 @@ class tessreduce():
 					for _ in range(6):
 						e = self.residual_shifts()
 						good = np.isfinite(e).all(axis=1)
-						if (good.sum() == 0) or (np.nanmedian(np.abs(e[good])) < 0.0005):
+						settled = good & self._good_frames	# flagged frames do not decide convergence
+						if (settled.sum() == 0) or (np.nanmedian(np.abs(e[settled])) < 0.0005):
 							break
 						self.shift[good,0] -= e[good,1]
 						self.shift[good,1] -= e[good,0]
