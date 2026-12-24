@@ -370,6 +370,8 @@ class tessreduce():
 		self._moving_mask = None
 		# self.flux = None
 		self.flux_raw = None
+		self._raw_nan_mask = None
+		self._texp_seconds = None
 		self.quality = None
 		self.column = None
 		self.row = None
@@ -420,7 +422,9 @@ class tessreduce():
 				self.eflux = np.asarray(strip_units(self.tpf.flux_err), dtype=np.float32)
 			except Exception:
 				self.eflux = None
-			self.flux[np.isnan(self.flux)] = 0
+			_nan_m = np.isnan(self.flux)
+			self._raw_nan_mask = _nan_m if (self._bkg_method == 'spline' and _nan_m.any()) else None
+			self.flux[_nan_m] = 0
 			self.mjd = self.tpf.time.mjd
 			self.wcs = self.tpf.wcs
 			self.ra = self.tpf.ra
@@ -457,6 +461,12 @@ class tessreduce():
 
 			# All values needed downstream are now class attributes, so drop the
 			# tpf object rather than keep its flux cube duplicated in memory.
+			try:
+				_exp = self.tpf.hdu[1].header.get('EXPOSURE')
+				if _exp is not None and np.isfinite(float(_exp)) and float(_exp) > 0:
+					self._texp_seconds = float(_exp) * 86400.0
+			except Exception:
+				pass
 			try:
 				self.tpf.hdu.close()
 			except Exception:
@@ -714,7 +724,9 @@ class tessreduce():
 		
 		self.tpf = tpf
 		self.flux = strip_units(tpf.flux)  # Stripping astropy units so only numbers are returned
-		self.flux[np.isnan(self.flux)] = 0
+		_nan_m = np.isnan(self.flux)
+		self._raw_nan_mask = _nan_m if (self._bkg_method == 'spline' and _nan_m.any()) else None
+		self.flux[_nan_m] = 0
 		# per-pixel errors of the frames, kept for the scene-photometry error propagation (float32 to halve the memory)
 		try:
 			self.eflux = np.asarray(strip_units(tpf.flux_err), dtype=np.float32)
@@ -732,6 +744,12 @@ class tessreduce():
 
 		# All values needed downstream are now class attributes, so drop the
 		# tpf object rather than keep its flux cube duplicated in memory.
+		try:
+			_exp = self.tpf.hdu[1].header.get('EXPOSURE')
+			if _exp is not None and np.isfinite(float(_exp)) and float(_exp) > 0:
+				self._texp_seconds = float(_exp) * 86400.0
+		except Exception:
+			pass
 		try:
 			self.tpf.hdu.close()
 		except Exception:

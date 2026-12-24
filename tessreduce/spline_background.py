@@ -641,6 +641,158 @@ def _cpu_shift_star_only_and_nan(flux_raw, bkg_cube, shift_arr, bad_frames, n_jo
 	return out
 
 
+class _MaskedRawCubeView:
+	"""Zero-copy sliceable view overlaying a 3D boolean NaN mask onto `flux_raw`."""
+	def __init__(self, raw, nan_mask_3d):
+		self.raw = raw
+		self.nan_mask_3d = nan_mask_3d
+		self.shape = raw.shape
+		self.ndim = raw.ndim
+
+	def __len__(self):
+		return len(self.raw)
+
+	def __getitem__(self, idx):
+		arr = np.asarray(self.raw[idx], dtype=np.float64)
+		m = self.nan_mask_3d[idx]
+		return np.where(m, np.nan, arr) if np.any(m) else arr
+
+
+def _detect_off_ccd_and_raw_nans(flux_raw, eflux, valid_f, raw_nan_mask=None, use_gpu=False, chunk=256):
+	"""Detect static off-CCD / zero-padded border pixels (`always_zero_2d`) and transient
+	pre-zero-fill NaN pixels (`transient_nan_3d`, or `None` when none exist) in streaming chunks."""
+	T, ny, nx = flux_raw.shape
+	v_idx = np.flatnonzero(valid_f)
+	if len(v_idx) == 0:
+		return np.zeros((ny, nx), dtype=bool), None
+
+	zero_cnt = np.zeros((ny, nx), dtype=np.int64)
+	nonpos_cnt = np.zeros((ny, nx), dtype=np.int64)
+	s_idx = v_idx[np.linspace(0, len(v_idx) - 1, min(len(v_idx), 16), dtype=int)]
+	with warnings.catch_warnings():
+		warnings.simplefilter('ignore', RuntimeWarning)
+		sample_med = float(np.nanmedian(np.asarray(flux_raw[s_idx], dtype=np.float64)))
+	if use_gpu:
+		from .gpu_backend import _auto_chunk, _require_gpu
+		cp, _, _ = _require_gpu()
+		c_step = _auto_chunk(chunk, ny, nx, min_chunk=64)
+		zc_g = cp.zeros((ny, nx), dtype=cp.int64)
+		npc_g = cp.zeros((ny, nx), dtype=cp.int64)
+		for s0 in range(0, len(v_idx), c_step):
+			vi = v_idx[s0:s0 + c_step]
+			fg = cp.asarray(flux_raw[vi], dtype=cp.float64)
+			nfin = ~cp.isfinite(fg)
+			zc_g += cp.sum(nfin | (fg == 0.0), axis=0)
+			npc_g += cp.sum(nfin | (fg <= 0.0), axis=0)
+		zero_cnt = cp.asnumpy(zc_g)
+		nonpos_cnt = cp.asnumpy(npc_g)
+	else:
+		c_step = 256 if (ny * nx > 16384) else 512
+		for s0 in range(0, len(v_idx), c_step):
+			vi = v_idx[s0:s0 + c_step]
+			fc = np.asarray(flux_raw[vi])
+			nfin = ~np.isfinite(fc)
+			zero_cnt += np.sum(nfin | (fc == 0.0), axis=0)
+			nonpos_cnt += np.sum(nfin | (fc <= 0.0), axis=0)
+
+	# TESS collateral/overclock columns carry zero or negative smear-subtracted values (temporal median `<= 0`)
+	if np.isfinite(sample_med) and sample_med > 5.0:
+		always_zero_2d = nonpos_cnt >= max(int(np.ceil(0.50 * len(v_idx))), 1)
+	else:
+		always_zero_2d = zero_cnt >= max(int(np.ceil(0.98 * len(v_idx))), 1)
+
+	trans_nan = None
+	if raw_nan_mask is not None and np.shape(raw_nan_mask) == flux_raw.shape:
+		found_any = False
+		for s0 in range(0, T, 512):
+			s1 = min(T, s0 + 512)
+			rm = np.asarray(raw_nan_mask[s0:s1], dtype=bool) & (~always_zero_2d[None, :, :]) & valid_f[s0:s1, None, None]
+			if np.any(rm):
+				if not found_any:
+					trans_nan = np.zeros((T, ny, nx), dtype=bool)
+					found_any = True
+				trans_nan[s0:s1] = rm
+	elif eflux is not None and np.ndim(eflux) == 3 and np.shape(eflux) == flux_raw.shape:
+		# Recover pre-zero-fill TPF NaNs from `eflux` (which `tessreduce` never zero-fills) in chunks
+		found_any = False
+		for s0 in range(0, T, 512):
+			s1 = min(T, s0 + 512)
+			em = (~np.isfinite(eflux[s0:s1])) & (~always_zero_2d[None, :, :]) & valid_f[s0:s1, None, None]
+			if np.any(em):
+				if not found_any:
+					trans_nan = np.zeros((T, ny, nx), dtype=bool)
+					found_any = True
+				trans_nan[s0:s1] = em
+	return always_zero_2d, trans_nan
+
+
+def grow_dynamic_bleed_mask(raw_cube, star_sub_cube, sat_thresh=7.2e4, col_excess=4.0e3, max_grow=28):
+	"""Detect frames where `sky + star` crosses full-well (`sat_thresh`) during extreme glare
+	and grow along the CCD column (`axis=0` of 2D frame) in raw detector coordinates while
+	star-subtracted excess (`star_sub_cube - med_sky > col_excess`) persists."""
+	T, ny, nx = raw_cube.shape
+	active_f = []
+	for s0 in range(0, T, 512):
+		s1 = min(T, s0 + 512)
+		sub = np.asarray(raw_cube[s0:s1])
+		hit = np.any(np.isfinite(sub) & (sub > sat_thresh), axis=(1, 2))
+		if np.any(hit):
+			active_f.extend((s0 + np.flatnonzero(hit)).tolist())
+	if not active_f:
+		return None
+
+	out = np.zeros((T, ny, nx), dtype=bool)
+	k_col = np.ones((3, 1), dtype=bool)
+	k_lat = np.ones((3, 3), dtype=bool)
+	for i in active_f:
+		im = np.asarray(raw_cube[i], dtype=np.float64)
+		d_i = np.asarray(star_sub_cube[i], dtype=np.float64)
+		c_i = np.isfinite(im) & (im > sat_thresh)
+		pos_d = d_i[np.isfinite(d_i) & (im > 0)]
+		med_i = float(np.median(pos_d)) if len(pos_d) > 0 else 0.0
+		bleed_elig = np.isfinite(d_i) & ((d_i - med_i) > col_excess)
+		cur = c_i
+		for _ in range(max_grow):
+			nxt = binary_dilation(cur, structure=k_col) & (bleed_elig | c_i)
+			if np.array_equal(nxt, cur):
+				break
+			cur = nxt
+		out[i] = binary_dilation(cur, structure=k_lat)
+	return out
+
+
+def estimate_effective_texp(flux_raw, eflux, mjd, valid_2d, texp_seconds=None):
+	"""Return clamped single-frame effective integration time `t_exp` (seconds) from FITS
+	`EXPOSURE` header or differential `d(eflux^2) / d(flux)` slope."""
+	T = flux_raw.shape[0]
+	mjd_arr = np.asarray(mjd, dtype=np.float64)
+	dt_days = float(np.nanmedian(np.diff(mjd_arr))) if T > 1 else (10.0 / 1440.0)
+	dt_sec = float(np.clip(dt_days * 86400.0, 20.0, 1800.0))
+	if texp_seconds is not None and np.isfinite(texp_seconds):
+		ts = float(texp_seconds)
+		if 0.50 * dt_sec <= ts <= 0.98 * dt_sec:
+			return ts
+	t_nominal = 0.792 * dt_sec
+	if eflux is None or np.ndim(eflux) != 3 or np.shape(eflux) != flux_raw.shape:
+		return t_nominal
+	idx = np.linspace(0, T - 1, min(T, 24), dtype=int)
+	f_sub = np.asarray(flux_raw[idx], dtype=np.float64)
+	e_sub = np.asarray(eflux[idx], dtype=np.float64)
+	m_sub = valid_2d[None, :, :] & np.isfinite(f_sub) & np.isfinite(e_sub) & (f_sub > 20.0) & (f_sub < 5.0e4)
+	if np.sum(m_sub) < 400:
+		return t_nominal
+	fv = f_sub[m_sub]
+	ev2 = e_sub[m_sub] ** 2
+	q25, q85 = float(np.percentile(fv, 25)), float(np.percentile(fv, 85))
+	lo = fv <= q25
+	hi = fv >= q85
+	df = float(np.median(fv[hi]) - np.median(fv[lo]))
+	de2 = float(np.median(ev2[hi]) - np.median(ev2[lo]))
+	if df > 20.0 and de2 > 1e-6:
+		return float(np.clip(df / de2, 0.50 * dt_sec, 0.98 * dt_sec))
+	return t_nominal
+
+
 def fit_spline_strap_background(
 	flux_raw,
 	eflux,
@@ -668,6 +820,11 @@ def fit_spline_strap_background(
 	ref_stop=None,
 	out_dtype=np.float64,
 	bkg_dtype=np.float32,
+	raw_nan_mask=None,
+	holdout_mask_2d=None,
+	texp_seconds=None,
+	prnu_frac=5.5e-4,
+	fullwell_counts=7.2e4,
 ):
 	"""Fit raw-detector-coordinate penalized cubic tensor B-spline + physical `tess_straps.csv`
 	additive sky strap background, subtract in raw coordinates, and shift to aligned reference."""
@@ -694,6 +851,11 @@ def fit_spline_strap_background(
 		c_step = 256 if (ny * nx > 16384) else 512
 
 	valid_f = ~bad_frames
+	always_zero_2d, trans_nan_3d = _detect_off_ccd_and_raw_nans(
+		flux_raw, eflux, valid_f, raw_nan_mask=raw_nan_mask, use_gpu=use_gpu, chunk=c_step
+	)
+	has_off_ccd = bool(np.any(always_zero_2d))
+
 	By, Bx, P_pen = build_separable_2d_spline(ny, nx, knot_step=knot_step, lam=lam)
 	ky_n, kx_n = By.shape[1], Bx.shape[1]
 	K = ky_n * kx_n
@@ -707,22 +869,48 @@ def fit_spline_strap_background(
 		flux_raw, mjd, ref_ind, time_window=0.85, max_frames=300,
 		ref_start=ref_start, ref_stop=ref_stop, use_gpu=use_gpu
 	)
-	if use_gpu:
+	if has_off_ccd or (trans_nan_3d is not None and np.any(trans_nan_3d[q_idx])):
+		q_sh = []
+		for i in q_idx:
+			bad_q = always_zero_2d | (trans_nan_3d[i] if trans_nan_3d is not None else False)
+			im_q = np.where(bad_q, np.nan, np.asarray(flux_raw[i], dtype=np.float64))
+			med_qi = float(np.nanmedian(im_q)) if np.isfinite(im_q).any() else 0.0
+			sh_im = _shift_one(np.where(np.isfinite(im_q), im_q, med_qi), sh_arr[i])
+			if np.any(~np.isfinite(im_q)):
+				bad_qs = nd_shift((~np.isfinite(im_q)).astype(np.float64), [float(sh_arr[i, 0]), float(sh_arr[i, 1])], mode='constant', cval=1.0, order=1) > 0.15
+				sh_im[bad_qs] = np.nan
+			q_sh.append(sh_im)
+		with warnings.catch_warnings():
+			warnings.simplefilter('ignore', RuntimeWarning)
+			ref_0 = np.nanmedian(np.stack(q_sh, axis=0), axis=0)
+		del q_sh
+		on_ccd_ref = np.isfinite(ref_0) & (~always_zero_2d)
+	elif use_gpu:
 		q_shifted = gpu_shift_star_only_and_nan(
 			flux_raw[q_idx], np.zeros((len(q_idx), ny, nx), dtype=np.float32),
 			sh_arr[q_idx], bad_frames[q_idx], out_dtype=np.float64, chunk=c_step
 		)
 		ref_0 = np.nanmedian(q_shifted, axis=0)
 		del q_shifted
+		on_ccd_ref = np.isfinite(ref_0)
 	else:
 		q_shifted = np.array([_shift_one(np.nan_to_num(flux_raw[i]), sh_arr[i]) for i in q_idx], dtype=np.float64)
 		ref_0 = np.nanmedian(q_shifted, axis=0)
 		del q_shifted
+		on_ccd_ref = np.isfinite(ref_0)
 
+	ref_for_w = np.where(on_ccd_ref, ref_0, np.nan)
 	w_static, R_star, sigma_q, sat_mask, exclude_hunt_al = build_spline_static_weights(
-		ref_0, eflux, gaia_df, wcs, strap_cols, center_xy=center_xy,
+		ref_for_w, eflux, gaia_df, wcs, strap_cols, center_xy=center_xy,
 		center_half=center_half, min_sky_frac=min_sky_frac, use_gpu=use_gpu
 	)
+	if not np.all(on_ccd_ref):
+		w_static = np.where(on_ccd_ref, w_static, 0.0)
+		exclude_hunt_al = exclude_hunt_al | (~on_ccd_ref)
+	if holdout_mask_2d is not None:
+		hm_2d = np.asarray(holdout_mask_2d, dtype=bool)
+		w_static = np.where(hm_2d, 0.0, w_static)
+		exclude_hunt_al = exclude_hunt_al | hm_2d
 	w_off_2d = w_static * (~strap_2d)
 	H_off = separable_normal_matrix(By, Bx, w_off_2d, P_pen)
 	H_all = separable_normal_matrix(By, Bx, w_static, P_pen)
@@ -734,17 +922,29 @@ def fit_spline_strap_background(
 	eps_ref0 = np.zeros(nx, dtype=np.float64)
 	if len(strap_cols) > 0:
 		for c in strap_cols:
-			rows_ok = (w_static[:, c] > 0.20) & np.isfinite(ref_0[:, c]) & (b_ref0[:, c] > 3.0 * sigma_q)
+			rows_ok = (w_static[:, c] > 0.20) & on_ccd_ref[:, c] & (b_ref0[:, c] > 3.0 * sigma_q)
 			if rows_ok.sum() >= 4:
 				ratios = (ref_0[rows_ok, c] - b_ref0[rows_ok, c]) / b_ref0[rows_ok, c]
 				eps_ref0[c] = np.clip(float(np.nanmedian(ratios)), -0.01, 0.12)
-	ref_star0 = np.nan_to_num(ref_0 - b_ref0 * (1.0 + eps_ref0[None, :]), nan=0.0)
+	ref_star0 = np.where(on_ccd_ref, np.nan_to_num(ref_0 - b_ref0 * (1.0 + eps_ref0[None, :]), nan=0.0), 0.0)
+	t_exp_eff = estimate_effective_texp(flux_raw, eflux, mjd, on_ccd_ref, texp_seconds=texp_seconds)
 
 	# 1. Back-shift static star template into raw detector coordinates -> compact float32 D_work
 	if use_gpu:
 		D_work = gpu_backshift_single_ref(flux_raw, ref_star0, sh_arr, bad_frames, out_dtype=np.float32, chunk=c_step)
 	else:
 		D_work = _cpu_backshift_single_ref(flux_raw, ref_star0, sh_arr, bad_frames, n_jobs=n_jobs, out_dtype=np.float32)
+
+	dyn_bleed_3d = grow_dynamic_bleed_mask(flux_raw, D_work, sat_thresh=fullwell_counts)
+	n_dyn_bleed_frames = int(np.sum(np.any(dyn_bleed_3d, axis=(1, 2)))) if dyn_bleed_3d is not None else 0
+	if dyn_bleed_3d is not None and trans_nan_3d is not None:
+		dyn_bleed_3d |= trans_nan_3d
+		dyn_bad_3d = dyn_bleed_3d
+	elif dyn_bleed_3d is not None:
+		dyn_bad_3d = dyn_bleed_3d
+	else:
+		dyn_bad_3d = trans_nan_3d
+	del dyn_bleed_3d
 
 	# 2. 3-pass alternating joint calibration of (B_smooth, eps_col) using exact separable 1D column contraction
 	S_all = np.empty((T, ky_n, nx), dtype=np.float64)
@@ -762,11 +962,20 @@ def fit_spline_strap_background(
 
 		for s0 in range(0, T, c_step):
 			s1 = min(T, s0 + c_step)
-			d_g = cp.nan_to_num(cp.asarray(D_work[s0:s1], dtype=np.float64), nan=0.0)
+			d_raw_g = cp.asarray(D_work[s0:s1], dtype=np.float64)
+			if dyn_bad_3d is not None and np.any(dyn_bad_3d[s0:s1]):
+				db_g = cp.asarray(dyn_bad_3d[s0:s1], dtype=cp.bool_)
+				d_g = cp.where(db_g | (~cp.isfinite(d_raw_g)), 0.0, d_raw_g)
+			else:
+				db_g = None
+				d_g = cp.nan_to_num(d_raw_g, nan=0.0)
 			s_g = cp.matmul(By_g.T[None, :, :], d_g * w_static_g[None, :, :])  # (C, ky_n, nx)
 			S_all[s0:s1] = cp.asnumpy(s_g)
 			rhs_off_g = cp.matmul(s_g * off_col_g[None, None, :], Bx_g[None, :, :]).reshape(s1 - s0, K)
 			a_g = _gpu_cho_solve(L_off_g, rhs_off_g)
+			if db_g is not None:
+				w_sub_g = cp.where(db_g, 0.0, w_static_g[None, :, :] * off_col_g[None, None, :])
+				a_g = batched_separable_pcg_gpu(By_g, Bx_g, P_pen_g, L_off_g, w_sub_g, d_g, a_g, n_cg=4)
 			A_cur[s0:s1] = cp.asnumpy(a_g)
 			bsp_g = cp.matmul(cp.matmul(By_g[None, :, :], a_g.reshape(s1 - s0, ky_n, kx_n)), Bx_g.T[None, :, :])
 			sky_med[s0:s1] = cp.asnumpy(cp.nanmedian(bsp_g, axis=(1, 2)))
@@ -774,22 +983,37 @@ def fit_spline_strap_background(
 		off_col = (~strap_2d)[0, :].astype(np.float64)
 		for s0 in range(0, T, c_step):
 			s1 = min(T, s0 + c_step)
-			d_c = np.nan_to_num(np.asarray(D_work[s0:s1], dtype=np.float64), nan=0.0)
+			d_raw_c = np.asarray(D_work[s0:s1], dtype=np.float64)
+			if dyn_bad_3d is not None and np.any(dyn_bad_3d[s0:s1]):
+				db_c = dyn_bad_3d[s0:s1]
+				d_c = np.where(db_c | (~np.isfinite(d_raw_c)), 0.0, d_raw_c)
+			else:
+				db_c = None
+				d_c = np.nan_to_num(d_raw_c, nan=0.0)
 			s_c = np.matmul(By.T[None, :, :], d_c * w_static[None, :, :])
 			S_all[s0:s1] = s_c
 			rhs_off = np.matmul(s_c * off_col[None, None, :], Bx[None, :, :]).reshape(s1 - s0, K)
 			a_c = cho_solve(cf_off, rhs_off.T).T
+			if db_c is not None:
+				w_sub_c = np.where(db_c, 0.0, w_off_2d[None, :, :])
+				a_c = batched_separable_pcg_cpu(By, Bx, P_pen, cf_off, w_sub_c, d_c, a_c, n_cg=4)
 			A_cur[s0:s1] = a_c
 			bsp_c = _eval_spline_batch_cpu(By, Bx, a_c)
 			sky_med[s0:s1] = np.nanmedian(bsp_c, axis=(1, 2))
 
 	eps_col = np.zeros(nx, dtype=np.float64)
-	D_strap_orig = np.asarray(D_work[:, :, strap_cols], dtype=np.float64) if len(strap_cols) > 0 else None
+	if len(strap_cols) > 0:
+		D_strap_orig = np.asarray(D_work[:, :, strap_cols], dtype=np.float64)
+		if dyn_bad_3d is not None and np.any(dyn_bad_3d[:, :, strap_cols]):
+			D_strap_orig = np.where(dyn_bad_3d[:, :, strap_cols], np.nan, D_strap_orig)
+	else:
+		D_strap_orig = None
 	if len(strap_cols) > 0 and valid_f.any():
 		hi_f = valid_f & (sky_med > np.nanpercentile(sky_med[valid_f], 70))
 		if hi_f.sum() < 10:
 			hi_f = valid_f
 		Bx_strap = Bx[strap_cols, :]
+		D_strap_hi = D_strap_orig[hi_f]
 		A_hi = A_cur[hi_f]
 		for _ in range(3):
 			B_strap_hi = np.matmul(np.matmul(By[None, :, :], A_hi.reshape(-1, ky_n, kx_n)), Bx_strap.T[None, :, :])
@@ -799,7 +1023,7 @@ def fit_spline_strap_background(
 				if rows_ok.sum() < 4:
 					continue
 				bs = B_strap_hi[:, rows_ok, ci]
-				rc = D_strap_orig[hi_f][:, rows_ok, ci] - bs
+				rc = D_strap_hi[:, rows_ok, ci] - bs
 				fin_rc = np.isfinite(rc)
 				rc_clean = np.where(fin_rc, rc, 0.0)
 				w_rc = wy[rows_ok][None, :] * (bs > 3.0 * sigma_q) * fin_rc
@@ -816,6 +1040,21 @@ def fit_spline_strap_background(
 			Bx_scaled = Bx / (1.0 + eps_col[:, None])
 			rhs_joint = np.matmul(S_all, Bx_scaled[None, :, :]).reshape(T, K)
 			A_cur = cho_solve(cf_all, rhs_joint.T).T
+			if dyn_bad_3d is not None:
+				bad_f_dyn = np.flatnonzero(valid_f & np.any(dyn_bad_3d, axis=(1, 2)))
+				for b0 in range(0, len(bad_f_dyn), c_step):
+					bf_sub = bad_f_dyn[b0:b0 + c_step]
+					if use_gpu:
+						db_g = cp.asarray(dyn_bad_3d[bf_sub], dtype=cp.bool_)
+						w_dyn_g = cp.where(db_g, 0.0, w_static_g[None, :, :])
+						d_dyn_g = cp.nan_to_num(cp.asarray(D_work[bf_sub], dtype=cp.float64), nan=0.0)
+						y_dyn_g = cp.where(db_g, 0.0, d_dyn_g / (1.0 + cp.asarray(eps_col, dtype=cp.float64)[None, None, :]))
+						a_dyn_g = batched_separable_pcg_gpu(By_g, Bx_g, P_pen_g, L_all_g, w_dyn_g, y_dyn_g, cp.asarray(A_cur[bf_sub], dtype=cp.float64), n_cg=4)
+						A_cur[bf_sub] = cp.asnumpy(a_dyn_g)
+					else:
+						w_dyn = np.where(dyn_bad_3d[bf_sub], 0.0, w_static[None, :, :])
+						y_dyn = np.where(dyn_bad_3d[bf_sub], 0.0, np.nan_to_num(np.asarray(D_work[bf_sub], dtype=np.float64), nan=0.0) / (1.0 + eps_col[None, None, :]))
+						A_cur[bf_sub] = batched_separable_pcg_cpu(By, Bx, P_pen, cf_all, w_dyn, y_dyn, A_cur[bf_sub], n_cg=4)
 			A_hi = A_cur[hi_f]
 	del S_all
 
@@ -863,7 +1102,10 @@ def fit_spline_strap_background(
 				a_g = cp.asarray(A_cur[s0:s1], dtype=np.float64).reshape(C, ky_n, kx_n)
 				bsp_g = cp.matmul(cp.matmul(By_g[None, :, :], a_g), Bx_g.T[None, :, :])
 				sfac_g = 1.0 + cp.asarray(gamma_t[s0:s1], dtype=np.float64)[:, None, None] * eps_g[None, None, :]
-				pres_g = cp.nan_to_num(d_g - bsp_g * sfac_g, nan=0.0).reshape(C, ny * nx)[:, fp_g]
+				raw_pres_g = cp.nan_to_num(d_g - bsp_g * sfac_g, nan=0.0)
+				if dyn_bad_3d is not None and np.any(dyn_bad_3d[s0:s1]):
+					raw_pres_g = cp.where(cp.asarray(dyn_bad_3d[s0:s1], dtype=cp.bool_), 0.0, raw_pres_g)
+				pres_g = raw_pres_g.reshape(C, ny * nx)[:, fp_g]
 				c6_g = pres_g @ pinv6_g.T
 				wmod_g = (c6_g @ B6_g.T).reshape(C, ny, nx)
 				wmod_g -= cp.median(wmod_g, axis=(1, 2), keepdims=True)
@@ -875,7 +1117,10 @@ def fit_spline_strap_background(
 				d_c = np.asarray(D_work[s0:s1], dtype=np.float64)
 				bsp_c = _eval_spline_batch_cpu(By, Bx, A_cur[s0:s1])
 				sfac_c = 1.0 + gamma_t[s0:s1, None, None] * eps_col[None, None, :]
-				pres_c = np.nan_to_num(d_c - bsp_c * sfac_c, nan=0.0).reshape(C, ny * nx)[:, fp_idx]
+				raw_pres_c = np.nan_to_num(d_c - bsp_c * sfac_c, nan=0.0)
+				if dyn_bad_3d is not None and np.any(dyn_bad_3d[s0:s1]):
+					raw_pres_c = np.where(dyn_bad_3d[s0:s1], 0.0, raw_pres_c)
+				pres_c = raw_pres_c.reshape(C, ny * nx)[:, fp_idx]
 				c6_c = pres_c @ pinv_A6_6.T
 				wmod_c = (c6_c @ B6.T).reshape(C, ny, nx)
 				wmod_c -= np.median(wmod_c, axis=(1, 2), keepdims=True)
@@ -924,12 +1169,24 @@ def fit_spline_strap_background(
 					if den2 > 500.0:
 						eps_col[c] = np.clip(float(np.sum(wh * rc_clean * bs) / den2), -0.01, 0.12)
 
-	# 6. Chunked 2-iteration joint (a_t, gamma_t) Huber IRLS via Separable Preconditioned CG
+	# 6. Chunked 3-iteration joint (a_t, gamma_t) per-pixel Poisson+PRNU+star-wing Huber IRLS via Separable PCG
 	pos_w_idx = np.flatnonzero(w_static.ravel() > 0.25)
+	if len(pos_w_idx) == 0:
+		pos_w_idx = np.flatnonzero(on_ccd_ref.ravel())
+	core_ok_2d = w_static > 0.0
+	star_var_2d = (0.035 * R_star) ** 2
+	inv_texp = 1.0 / max(float(t_exp_eff), 1.0)
+	prnu2 = float(prnu_frac) ** 2
+	sig_q2 = float(sigma_q) ** 2
+	max_irls = 8
+	irls_tol = 0.15 * float(sigma_q)
 	B_final = np.empty((T, ny, nx), dtype=bkg_dtype)
 
 	if use_gpu:
 		pos_idx_g = cp.asarray(pos_w_idx, dtype=cp.int64)
+		core_ok_g = cp.asarray(core_ok_2d, dtype=cp.bool_)[None, :, :]
+		star_var_g = cp.asarray(star_var_2d, dtype=cp.float64)[None, :, :]
+		always_zero_g = cp.asarray(always_zero_2d, dtype=cp.bool_)[None, :, :] if has_off_ccd else None
 		eps_g = cp.asarray(eps_col, dtype=np.float64)
 		strap_idx_g = cp.asarray(strap_cols, dtype=cp.int64) if len(strap_cols) > 0 else None
 		has_straps = (len(strap_cols) > 0) and bool(np.any(np.abs(eps_col) > 1e-5))
@@ -939,34 +1196,59 @@ def fit_spline_strap_background(
 			C = s1 - s0
 			d_g = cp.asarray(D_work[s0:s1], dtype=np.float64)
 			d_orig_s_g = cp.asarray(D_strap_orig[s0:s1], dtype=np.float64) if has_straps else None
-			zero_g = cp.asarray(hunted_3d[s0:s1], dtype=cp.bool_) | (~cp.isfinite(d_g))
+			zero_g = cp.asarray(hunted_3d[s0:s1], dtype=cp.bool_) | (~cp.isfinite(d_g)) | (~core_ok_g)
+			if dyn_bad_3d is not None and np.any(dyn_bad_3d[s0:s1]):
+				zero_g = zero_g | cp.asarray(dyn_bad_3d[s0:s1], dtype=cp.bool_)
 			a_g = cp.asarray(A_cur[s0:s1], dtype=np.float64)
 			gam_g = cp.asarray(gamma_t[s0:s1], dtype=np.float64)
 			bsp_g = cp.matmul(cp.matmul(By_g[None, :, :], a_g.reshape(C, ky_n, kx_n)), Bx_g.T[None, :, :])
+			w_g = cp.zeros((C, ny, nx), dtype=cp.float64)
 
-			w_g = None
-			for _ in range(2):
-				sfac_g = 1.0 + gam_g[:, None, None] * eps_g[None, None, :]
-				res_g = cp.nan_to_num(d_g - bsp_g * sfac_g, nan=0.0)
-				rpos_g = res_g.reshape(C, ny * nx)[:, pos_idx_g]
-				med_r = cp.median(rpos_g, axis=1)[:, None, None]
-				sig_f = cp.maximum(1.4826 * cp.median(cp.abs(rpos_g - med_r[:, :, 0]), axis=1), 0.5 * sigma_q)[:, None, None]
-				hw_g = cp.minimum(1.0, (2.5 * sig_f) / cp.maximum(cp.abs(res_g - med_r), 1e-6))
-				w_g = cp.where(zero_g, 0.0, w_static_g[None, :, :] * hw_g)
+			act_idx = np.arange(C, dtype=np.int64)
+			for it_h in range(max_irls):
+				if len(act_idx) == 0:
+					break
+				k_eff = 3.5 if it_h == 0 else 2.5
+				ca = len(act_idx)
+				idx_g = cp.asarray(act_idx, dtype=cp.int64)
+				da_g = d_g[idx_g]
+				za_g = zero_g[idx_g]
+				aa_g = a_g[idx_g]
+				ga_g = gam_g[idx_g]
+				ba_g = bsp_g[idx_g]
+
+				sfac_g = 1.0 + ga_g[:, None, None] * eps_g[None, None, :]
+				btot_g = cp.maximum(ba_g * sfac_g, 0.0)
+				res_g = cp.where(za_g, 0.0, cp.nan_to_num(da_g - ba_g * sfac_g, nan=0.0))
+				rpos_g = cp.where(za_g, cp.nan, res_g).reshape(ca, ny * nx)[:, pos_idx_g]
+				med_r = cp.nan_to_num(cp.nanmedian(rpos_g, axis=1), nan=0.0)[:, None, None]
+
+				sig_pix_g = cp.sqrt(btot_g * inv_texp + sig_q2 + prnu2 * (btot_g ** 2) + star_var_g)
+				hw_g = cp.minimum(1.0, (k_eff * sig_pix_g) / cp.maximum(cp.abs(res_g - med_r), 1e-6))
+				wa_g = cp.where(za_g, 0.0, w_static_g[None, :, :] * hw_g)
 
 				if has_straps:
-					bs_s = bsp_g[:, :, strap_idx_g]
+					bs_s = ba_g[:, :, strap_idx_g]
 					u_s = bs_s * eps_g[None, None, strap_idx_g]
-					r_s = cp.nan_to_num(d_orig_s_g - bs_s, nan=0.0)
-					w_s = w_g[:, :, strap_idx_g]
+					r_s = cp.nan_to_num(d_orig_s_g[idx_g] - bs_s, nan=0.0)
+					w_s = wa_g[:, :, strap_idx_g]
 					s_uu = cp.sum(w_s * (u_s ** 2), axis=(1, 2))
 					tau2 = 0.04 * s_uu + (25.0 * sigma_q) ** 2
-					gam_g = cp.clip((cp.sum(w_s * r_s * u_s, axis=(1, 2)) + tau2) / cp.maximum(s_uu + tau2, 1e-12), 0.65, 1.45)
+					ga_g = cp.clip((cp.sum(w_s * r_s * u_s, axis=(1, 2)) + tau2) / cp.maximum(s_uu + tau2, 1e-12), 0.65, 1.45)
 
-				sfac_g = 1.0 + gam_g[:, None, None] * eps_g[None, None, :]
-				ysky_g = cp.nan_to_num(d_g / sfac_g, nan=0.0)
-				a_g = batched_separable_pcg_gpu(By_g, Bx_g, P_pen_g, L_all_g, w_g, ysky_g, a_g, n_cg=n_cg)
-				bsp_g = cp.matmul(cp.matmul(By_g[None, :, :], a_g.reshape(C, ky_n, kx_n)), Bx_g.T[None, :, :])
+				sfac_g = 1.0 + ga_g[:, None, None] * eps_g[None, None, :]
+				ysky_g = cp.where(za_g, 0.0, cp.nan_to_num(da_g / sfac_g, nan=0.0))
+				aa_new = batched_separable_pcg_gpu(By_g, Bx_g, P_pen_g, L_all_g, wa_g, ysky_g, aa_g, n_cg=n_cg)
+				ba_new = cp.matmul(cp.matmul(By_g[None, :, :], aa_new.reshape(ca, ky_n, kx_n)), Bx_g.T[None, :, :])
+
+				a_g[idx_g] = aa_new
+				gam_g[idx_g] = ga_g
+				bsp_g[idx_g] = ba_new
+				w_g[idx_g] = wa_g
+
+				if it_h >= 1:
+					max_db = cp.asnumpy(cp.max(cp.abs(ba_new - ba_g), axis=(1, 2)))
+					act_idx = act_idx[max_db > irls_tol]
 
 			if has_straps:
 				bs_s = bsp_g[:, :, strap_idx_g]
@@ -979,6 +1261,9 @@ def fit_spline_strap_background(
 
 			sfac_g = 1.0 + gam_g[:, None, None] * eps_g[None, None, :]
 			bf_g = bsp_g * sfac_g
+			if always_zero_g is not None:
+				raw_az_g = cp.nan_to_num(cp.asarray(flux_raw[s0:s1], dtype=cp.float64), nan=0.0)
+				bf_g = cp.where(always_zero_g, raw_az_g, bf_g)
 			B_final[s0:s1] = cp.asnumpy(bf_g.astype(cp.float32) if bkg_dtype == np.float32 else bf_g)
 			A_cur[s0:s1] = cp.asnumpy(a_g)
 			gamma_t[s0:s1] = cp.asnumpy(gam_g)
@@ -988,34 +1273,60 @@ def fit_spline_strap_background(
 			s1 = min(T, s0 + c_step)
 			C = s1 - s0
 			d_c = np.asarray(D_work[s0:s1], dtype=np.float64)
-			zero_c = hunted_3d[s0:s1] | (~np.isfinite(d_c))
+			zero_c = hunted_3d[s0:s1] | (~np.isfinite(d_c)) | (~core_ok_2d[None, :, :])
+			if dyn_bad_3d is not None and np.any(dyn_bad_3d[s0:s1]):
+				zero_c = zero_c | dyn_bad_3d[s0:s1]
 			a_c = A_cur[s0:s1].copy()
 			gam_c = gamma_t[s0:s1].copy()
 			bsp_c = _eval_spline_batch_cpu(By, Bx, a_c)
+			w_c = np.zeros((C, ny, nx), dtype=np.float64)
 
-			w_c = None
-			for _ in range(2):
-				sfac_c = 1.0 + gam_c[:, None, None] * eps_col[None, None, :]
-				res_c = np.nan_to_num(d_c - bsp_c * sfac_c, nan=0.0)
-				rpos_c = res_c.reshape(C, ny * nx)[:, pos_w_idx]
-				med_r = np.median(rpos_c, axis=1)[:, None, None]
-				sig_f = np.maximum(1.4826 * np.median(np.abs(rpos_c - med_r[:, :, 0]), axis=1), 0.5 * sigma_q)[:, None, None]
-				hw_c = np.minimum(1.0, (2.5 * sig_f) / np.maximum(np.abs(res_c - med_r), 1e-6))
-				w_c = np.where(zero_c, 0.0, w_static[None, :, :] * hw_c)
+			act_idx = np.arange(C, dtype=np.int64)
+			for it_h in range(max_irls):
+				if len(act_idx) == 0:
+					break
+				k_eff = 3.5 if it_h == 0 else 2.5
+				ca = len(act_idx)
+				da_c = d_c[act_idx]
+				za_c = zero_c[act_idx]
+				aa_c = a_c[act_idx]
+				ga_c = gam_c[act_idx]
+				ba_c = bsp_c[act_idx]
+
+				sfac_c = 1.0 + ga_c[:, None, None] * eps_col[None, None, :]
+				btot_c = np.maximum(ba_c * sfac_c, 0.0)
+				res_c = np.where(za_c, 0.0, np.nan_to_num(da_c - ba_c * sfac_c, nan=0.0))
+				rpos_c = np.where(za_c, np.nan, res_c).reshape(ca, ny * nx)[:, pos_w_idx]
+				with warnings.catch_warnings():
+					warnings.simplefilter('ignore', RuntimeWarning)
+					med_r = np.nan_to_num(np.nanmedian(rpos_c, axis=1), nan=0.0)[:, None, None]
+
+				sig_pix_c = np.sqrt(btot_c * inv_texp + sig_q2 + prnu2 * (btot_c ** 2) + star_var_2d[None, :, :])
+				hw_c = np.minimum(1.0, (k_eff * sig_pix_c) / np.maximum(np.abs(res_c - med_r), 1e-6))
+				wa_c = np.where(za_c, 0.0, w_static[None, :, :] * hw_c)
 
 				if has_straps:
-					bs_s = bsp_c[:, :, strap_cols]
+					bs_s = ba_c[:, :, strap_cols]
 					u_s = bs_s * eps_col[None, None, strap_cols]
-					r_s = np.nan_to_num(D_strap_orig[s0:s1] - bs_s, nan=0.0)
-					w_s = w_c[:, :, strap_cols]
+					r_s = np.nan_to_num(D_strap_orig[s0 + act_idx] - bs_s, nan=0.0)
+					w_s = wa_c[:, :, strap_cols]
 					s_uu = np.sum(w_s * (u_s ** 2), axis=(1, 2))
 					tau2 = 0.04 * s_uu + (25.0 * sigma_q) ** 2
-					gam_c = np.clip((np.sum(w_s * r_s * u_s, axis=(1, 2)) + tau2) / np.maximum(s_uu + tau2, 1e-12), 0.65, 1.45)
+					ga_c = np.clip((np.sum(w_s * r_s * u_s, axis=(1, 2)) + tau2) / np.maximum(s_uu + tau2, 1e-12), 0.65, 1.45)
 
-				sfac_c = 1.0 + gam_c[:, None, None] * eps_col[None, None, :]
-				ysky_c = np.nan_to_num(d_c / sfac_c, nan=0.0)
-				a_c = batched_separable_pcg_cpu(By, Bx, P_pen, cf_all, w_c, ysky_c, a_c, n_cg=n_cg)
-				bsp_c = _eval_spline_batch_cpu(By, Bx, a_c)
+				sfac_c = 1.0 + ga_c[:, None, None] * eps_col[None, None, :]
+				ysky_c = np.where(za_c, 0.0, np.nan_to_num(da_c / sfac_c, nan=0.0))
+				aa_new = batched_separable_pcg_cpu(By, Bx, P_pen, cf_all, wa_c, ysky_c, aa_c, n_cg=n_cg)
+				ba_new = _eval_spline_batch_cpu(By, Bx, aa_new)
+
+				a_c[act_idx] = aa_new
+				gam_c[act_idx] = ga_c
+				bsp_c[act_idx] = ba_new
+				w_c[act_idx] = wa_c
+
+				if it_h >= 1:
+					max_db = np.max(np.abs(ba_new - ba_c), axis=(1, 2))
+					act_idx = act_idx[max_db > irls_tol]
 
 			if has_straps:
 				bs_s = bsp_c[:, :, strap_cols]
@@ -1028,6 +1339,9 @@ def fit_spline_strap_background(
 
 			sfac_c = 1.0 + gam_c[:, None, None] * eps_col[None, None, :]
 			bf_c = bsp_c * sfac_c
+			if has_off_ccd:
+				raw_az_c = np.nan_to_num(np.asarray(flux_raw[s0:s1], dtype=np.float64)[:, always_zero_2d], nan=0.0)
+				bf_c[:, always_zero_2d] = raw_az_c
 			B_final[s0:s1] = bf_c.astype(bkg_dtype, copy=False)
 			A_cur[s0:s1] = a_c
 			gamma_t[s0:s1] = gam_c
@@ -1035,13 +1349,14 @@ def fit_spline_strap_background(
 	del D_work, D_strap_orig
 
 	# 7. Subtract background + straps in raw detector coordinates prior to order-5 shifting
+	flux_for_shift = _MaskedRawCubeView(flux_raw, trans_nan_3d) if trans_nan_3d is not None else flux_raw
 	if use_gpu:
 		aligned_clean = gpu_shift_star_only_and_nan(
-			flux_raw, B_final, sh_arr, bad_frames, out_dtype=out_dtype, chunk=c_step
+			flux_for_shift, B_final, sh_arr, bad_frames, out_dtype=out_dtype, chunk=c_step
 		)
 	else:
 		aligned_clean = _cpu_shift_star_only_and_nan(
-			flux_raw, B_final, sh_arr, bad_frames, n_jobs=n_jobs, out_dtype=out_dtype
+			flux_for_shift, B_final, sh_arr, bad_frames, n_jobs=n_jobs, out_dtype=out_dtype
 		)
 	aligned_clean[bad_frames] = np.nan
 
@@ -1070,6 +1385,9 @@ def fit_spline_strap_background(
 	diag = dict(
 		runtime_seconds=float(elapsed),
 		sigma_quiet_counts=float(sigma_q),
+		t_exp_eff_seconds=float(t_exp_eff),
+		off_ccd_ref_pixels=int(np.sum(~on_ccd_ref)),
+		dynamic_bleed_frames=n_dyn_bleed_frames,
 		positive_weight_sky_frac=float(np.mean(w_static > 0)),
 		n_physical_strap_cols=int(len(strap_cols)),
 		strap_cols=strap_cols.tolist(),
@@ -1281,17 +1599,28 @@ def run_spline_background_reduce(tess, mask_scale=1, ref_start=None, ref_stop=No
 	if tess.align and tess.shift is None:
 		if tess.verbose > 0:
 			print('aligning images')
+		valid_al = (np.nansum(tess.flux_raw, axis=(1, 2)) != 0)
+		az0_2d, _ = _detect_off_ccd_and_raw_nans(
+			tess.flux_raw, tess.eflux, valid_al,
+			raw_nan_mask=getattr(tess, '_raw_nan_mask', None), use_gpu=use_gpu
+		)
+		ref_al0 = np.where(az0_2d, np.nan, np.asarray(tess.ref, dtype=np.float64))
 		By0, Bx0, P0 = build_separable_2d_spline(ny, nx, knot_step=tess._bkg_knot_step, lam=tess._bkg_lam)
 		w_st0, _, _, _, _ = build_spline_static_weights(
-			np.asarray(tess.ref, dtype=np.float64), tess.eflux, gaia_df, tess.wcs, strap_cols,
+			ref_al0, tess.eflux, gaia_df, tess.wcs, strap_cols,
 			center_xy=center_xy, center_half=center_half, min_sky_frac=tess._bkg_min_sky_frac, use_gpu=use_gpu
 		)
+		w_st0 = np.where(az0_2d, 0.0, w_st0)
 		w_off0 = w_st0 * (~strap_2d)
 		cf_off0 = cho_factor(separable_normal_matrix(By0, Bx0, w_off0, P0), lower=True)
-		rhs_r0 = _proj_spline_batch_cpu(By0, Bx0, (w_off0 * np.nan_to_num(tess.ref, nan=0.0))[None, :, :])[0]
+		rhs_r0 = _proj_spline_batch_cpu(By0, Bx0, (w_off0 * np.nan_to_num(ref_al0, nan=0.0))[None, :, :])[0]
 		b_r0 = _eval_spline_batch_cpu(By0, Bx0, cho_solve(cf_off0, rhs_r0)[None, :])[0]
+		if np.any(az0_2d):
+			b_r0[az0_2d] = 0.0
 		tess.ref = np.asarray(tess.ref, dtype=np.float64) - b_r0
 		tess.flux = prelim_smooth_sky_subtract(tess.flux_raw, w_off0, By0, Bx0, cf_off0, use_gpu=use_gpu, out_dtype=np.float32)
+		if np.any(az0_2d):
+			tess.flux[:, az0_2d] = 0.0
 
 		if tess._shift_method == 'centroid':
 			tess.centroids_shifts_starfind()
@@ -1369,6 +1698,8 @@ def run_spline_background_reduce(tess, mask_scale=1, ref_start=None, ref_stop=No
 		ref_stop=ref_stop,
 		out_dtype=np.float64,
 		bkg_dtype=np.float32,
+		raw_nan_mask=getattr(tess, '_raw_nan_mask', None),
+		texp_seconds=getattr(tess, '_texp_seconds', None),
 	)
 	if test_seed is not None:
 		flux_out = flux_out + test_seed
@@ -1377,6 +1708,7 @@ def run_spline_background_reduce(tess, mask_scale=1, ref_start=None, ref_stop=No
 	tess.ref = ref_clean
 	tess.bkg = bkg_final
 	tess.qe = None
+	tess._raw_nan_mask = None
 	tess._spline_bkg_diagnostics = diag
 	_times['background (spline + strap)'] = time.perf_counter() - _t
 	if tess.verbose > 0:

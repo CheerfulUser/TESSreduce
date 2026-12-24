@@ -460,6 +460,81 @@ class TestCpuMathematicalIdentities(unittest.TestCase):
 		self.assertLess(float(np.median(rec)), 1.01)
 		self.assertTrue(np.isfinite(bkg_inj[15, 40, 41]))
 
+	def test_spline_off_ccd_bleed_streak_and_texp_guards(self):
+		"""Spline background must ignore zero-padded off-CCD borders and dynamic full-well column
+		bleeds, clamp sector-sum SPOC EXPOSURE headers, and clip 1-frame streaks with hunt OFF."""
+		from tessreduce.spline_background import (
+			estimate_effective_texp,
+			fit_spline_strap_background,
+		)
+
+		rng = np.random.default_rng(2031)
+		T, NY, NX = 24, 64, 64
+		yy, xx = np.mgrid[:NY, :NX]
+		mjd = 60000.0 + np.arange(T, dtype=np.float64) * (600.0 / 86400.0)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+
+		# True smooth background (~320 counts/s during glare frames 14..23) with 14 off-CCD zero columns
+		true_bkg = np.empty((T, NY, NX), dtype=np.float64)
+		flux_raw = np.empty((T, NY, NX), dtype=np.float64)
+		for t in range(T):
+			amp = 90.0 if t < 14 else 320.0
+			b_t = amp + 0.35 * (xx - 32.0) - 0.20 * (yy - 32.0)
+			true_bkg[t] = b_t
+			flux_raw[t] = b_t + rng.normal(0.0, np.sqrt(np.maximum(b_t, 1.0) / 475.2 + 0.45 ** 2))
+		flux_raw[:, :, :7] = -1.8   # smear-subtracted negative collateral columns (like S22 Cam 3-3)
+		flux_raw[:, :, 7:14] = 0.0  # TESScut zero-filled off-CCD border
+
+		# Frame 18: dynamic full-well column bleed (> 7.2e4 core + 1.5e4 column trail)
+		flux_raw[18, 28:32, 42] = 9.5e4
+		flux_raw[18, 16:44, 42] += 1.4e4
+
+		# Frame 20 (quiet sky ~90 counts/s, frame 6): 1-frame 180-count 30-px streak (with enable_hunt=False!)
+		dist_line = np.abs((yy - 34.0) - 0.4 * (xx - 38.0)) / np.hypot(1.0, 0.4)
+		streak = np.where((xx >= 23) & (xx <= 53), 180.0 * np.exp(-0.5 * (dist_line / 1.1) ** 2), 0.0)
+		flux_raw[6] += streak
+
+		eflux = np.sqrt(np.maximum(flux_raw, 1.0) / 475.2 + 0.45 ** 2).astype(np.float32)
+		eflux[:, :, :14] = np.nan
+
+		# Zero-filled transient cosmic-ray / missing TPF pixels recorded via `raw_nan_mask`
+		raw_nan = np.zeros((T, NY, NX), dtype=bool)
+		raw_nan[10, 28, 30] = True
+		flux_raw[10, 28, 30] = 0.0
+
+		# Verify SPOC sector-sum EXPOSURE (~20 d = 1.7e6 s) is rejected while differential slope recovers ~475 s
+		valid_2d = np.ones((NY, NX), dtype=bool)
+		valid_2d[:, :14] = False
+		t_spoc = estimate_effective_texp(flux_raw, eflux, mjd, valid_2d, texp_seconds=1.7e6)
+		self.assertGreater(t_spoc, 420.0)
+		self.assertLess(t_spoc, 530.0)
+		t_exact = estimate_effective_texp(flux_raw, eflux, mjd, valid_2d, texp_seconds=475.2)
+		self.assertAlmostEqual(t_exact, 475.2, places=5)
+
+		diff_fit, _, bkg_fit, diag = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 3, None, None, 0, None,
+			center_xy=None, center_half=0, enable_hunt=False, n_jobs=1,
+			use_gpu=False, raw_nan_mask=raw_nan, texp_seconds=475.2,
+		)
+		self.assertGreaterEqual(diag['off_ccd_ref_pixels'], 14 * NY)
+		self.assertEqual(diag['dynamic_bleed_frames'], 1)
+		self.assertTrue(np.all(bkg_fit[:, :, 7:14] == 0.0))
+		assert_allclose(bkg_fit[:, :, :7], -1.8, rtol=0, atol=1e-6)
+		self.assertTrue(np.isnan(diff_fit[10, 28, 30]))
+		self.assertTrue(np.isfinite(bkg_fit[10, 28, 30]))
+
+		# Illuminated sky near off-CCD edge (x = 16..24) must suffer < 1.5 counts/s RMS pull (vs > 60 unguarded)
+		edge_rms = float(np.sqrt(np.mean((bkg_fit[14:18, 6:-6, 16:25] - true_bkg[14:18, 6:-6, 16:25]) ** 2)))
+		self.assertLess(edge_rms, 1.5)
+
+		# Dynamic bleed frame 18 sky error outside bleed column must stay < 1.5 counts/s
+		bleed_sky_rms = float(np.sqrt(np.mean((bkg_fit[18, 6:-6, 46:58] - true_bkg[18, 6:-6, 46:58]) ** 2)))
+		self.assertLess(bleed_sky_rms, 1.5)
+
+		# 1-frame 180-count streak p90 leak on quiet sky must stay < 5.0 counts/s even with enable_hunt=False (vs > 35 unclipped L2)
+		streak_leak_p90 = float(np.percentile(np.abs((bkg_fit[6] - true_bkg[6])[streak > 40.0]), 90))
+		self.assertLess(streak_leak_p90, 5.0)
+
 
 @unittest.skipUnless(gpu_available(), 'CUDA GPU / CuPy not available on this host')
 class TestGpuKernelParity(unittest.TestCase):
@@ -742,11 +817,17 @@ class TestGpuKernelParity(unittest.TestCase):
 			s_rw = cpu_shift(star_scene, (-shifts[t, 0], -shifts[t, 1]), order=5, mode='nearest')
 			flux_raw[t] = s_rw + b_rw + rng.normal(0.0, 0.4, (NY, NX))
 
-		# Uncatalogued transient + isolated NaN + zero frame
+		# Uncatalogued transient + isolated NaN + zero frame + negative/zero off-CCD border + dynamic bleed + raw_nan_mask
 		p9 = prf_2d[1:10, 1:10] / np.sum(prf_2d[1:10, 1:10])
 		flux_raw[22:34, 46:55, 50:59] += 260.0 * p9[None, :, :]
 		flux_raw[1] = 0.0
 		flux_raw[12, 35, 36] = np.nan
+		flux_raw[:, :, :2] = -1.5
+		flux_raw[:, :, 2:4] = 0.0
+		flux_raw[28, 16:26, 70] = 8.5e4
+		raw_nan_g = np.zeros((T, NY, NX), dtype=bool)
+		raw_nan_g[14, 40, 42] = True
+		flux_raw[14, 40, 42] = 0.0
 
 		eflux = np.full((T, NY, NX), 0.45, dtype=np.float32)
 		wcs = WCS(naxis=2)
@@ -762,12 +843,17 @@ class TestGpuKernelParity(unittest.TestCase):
 
 		d_cpu, r_cpu, b_cpu, diag_cpu = fit_spline_strap_background(
 			flux_raw.copy(), eflux, shifts, mjd, ref_ind, gaia_df, wcs, col1, prf_2d,
-			center_xy=(45, 45), center_half=3, enable_hunt=True, n_jobs=2, use_gpu=False
+			center_xy=(45, 45), center_half=3, enable_hunt=True, n_jobs=2, use_gpu=False,
+			raw_nan_mask=raw_nan_g, texp_seconds=475.2,
 		)
 		d_gpu, r_gpu, b_gpu, diag_gpu = fit_spline_strap_background(
 			flux_raw.copy(), eflux, shifts, mjd, ref_ind, gaia_df, wcs, col1, prf_2d,
-			center_xy=(45, 45), center_half=3, enable_hunt=True, n_jobs=2, use_gpu=True
+			center_xy=(45, 45), center_half=3, enable_hunt=True, n_jobs=2, use_gpu=True,
+			raw_nan_mask=raw_nan_g, texp_seconds=475.2,
 		)
+
+		self.assertEqual(diag_gpu['dynamic_bleed_frames'], diag_cpu['dynamic_bleed_frames'])
+		self.assertEqual(diag_gpu['off_ccd_ref_pixels'], diag_cpu['off_ccd_ref_pixels'])
 
 		assert_allclose(diag_gpu['strap_eps_col'], diag_cpu['strap_eps_col'], rtol=1e-5, atol=1e-6)
 		assert_allclose(diag_gpu['strap_gamma_t'], diag_cpu['strap_gamma_t'], rtol=1e-5, atol=1e-5)
