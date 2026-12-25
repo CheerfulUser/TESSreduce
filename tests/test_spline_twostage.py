@@ -308,6 +308,109 @@ class TestSplineTwoStage(unittest.TestCase):
 		self.assertGreater(diag['n_imaging_components'], 1)
 		self.assertFalse(diag['stage2_diag']['enabled'])
 
+	def test_radon_irls_gamma_strong_wave_and_null(self):
+		rng = np.random.default_rng(8181)
+		T, ny, nx = 12, 90, 90
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		th = np.radians(28.9)
+		u = (xx - 45.0) * np.cos(th) + (yy - 45.0) * np.sin(th)
+		sig = 1.5
+		bkg_true = np.broadcast_to((4.0 * sig * np.sin(2.0 * np.pi * u / 20.0))[None, :, :], (T, ny, nx)).copy()
+		noise = rng.normal(0.0, sig, (T, ny, nx))
+		R_clean = bkg_true + noise
+
+		prf = _gauss_prf9(0.85)
+		bare_ann = _bare_ann_frac(prf)
+		R_st = R_clean.copy()
+		R_st[:, 40:49, 40:49] += 200.0 * prf[None, :, :]
+		R_fl = R_clean.copy()
+		R_fl[5:8, 26:35, 58:67] += 120.0 * prf[None, :, :]
+		R_null = rng.normal(0.0, sig, (T, ny, nx))
+
+		sig2 = np.full((T, ny, nx), sig * sig, dtype=np.float64)
+		bad = np.zeros((T, ny, nx), dtype=bool)
+		ok = np.ones((ny, nx), dtype=bool)
+		ok[:2, :] = False
+		ok[-2:, :] = False
+		ok[:, :2] = False
+		ok[:, -2:] = False
+		ok_gap = ok.copy()
+		ok_gap[:, 40:47] = False
+		frames = np.arange(T, dtype=np.int64)
+		mjd = np.linspace(60000.0, 60000.22, T)
+
+		B_c, m_c = fit_stage2_radon_curv_jackknife(R_clean, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0)
+		B_st, _ = fit_stage2_radon_curv_jackknife(R_st, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0)
+		B_fl, _ = fit_stage2_radon_curv_jackknife(R_fl, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0)
+		B_nu, m_nu = fit_stage2_radon_curv_jackknife(R_null, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0)
+		B_ng, m_ng = fit_stage2_radon_curv_jackknife(R_null, sig2, bad, ok_gap, ok_gap, frames, mjd=mjd, r_h=5.0)
+
+		self.assertGreaterEqual(m_c['min_d2'], 25.0)
+		rms0 = float(np.sqrt(np.mean(bkg_true[:, ok] ** 2)))
+		rms1 = float(np.sqrt(np.mean(((R_clean - B_c)[:, ok] - noise[:, ok]) ** 2)))
+		self.assertLess(rms1, 0.25 * rms0)
+
+		qp_st, qa_st = _q5_prf_and_ann(R_st - B_st, R_clean - B_c, prf, bare_ann, 44, 44, frames, 200.0)
+		qp_fl, qa_fl = _q5_prf_and_ann(R_fl - B_fl, R_clean - B_c, prf, bare_ann, 30, 62, [5, 6, 7], 120.0)
+		for v in (qp_st, qa_st, qp_fl, qa_fl):
+			self.assertGreaterEqual(v, 0.985)
+			self.assertLessEqual(v, 1.015)
+
+		self.assertEqual(m_nu['n_active_frames'], 0)
+		self.assertEqual(m_ng['n_active_frames'], 0)
+		assert_allclose(B_nu, 0.0, atol=0.0)
+		assert_allclose(B_ng, 0.0, atol=0.0)
+
+	def test_conv_strap_half_w5_cleans_dx4_wing(self):
+		rng = np.random.default_rng(9191)
+		T, ny, nx = 24, 90, 90
+		col_1 = 951
+		scols = physical_strap_columns(nx, col_1, expand=0)
+		self.assertGreater(len(scols), 0)
+		wing_col = int(scols[0]) - 4
+		self.assertGreaterEqual(wing_col, 2)
+
+		sky = np.concatenate([np.full(10, 80.0), np.full(14, 1000.0)])
+		eps_col = np.zeros(nx, dtype=np.float64)
+		for c0 in scols:
+			for d in range(-4, 5):
+				cc = int(c0) + d
+				if 0 <= cc < nx:
+					eps_col[cc] = max(eps_col[cc], 0.05 if d == -4 else 0.03 * np.exp(-0.5 * (d / 1.5) ** 2))
+		flux_raw = sky[:, None, None] * (1.0 + eps_col[None, None, :]) + rng.normal(0.0, 1.0, (T, ny, nx))
+		eflux = np.full((ny, nx), 1.0, dtype=np.float64)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		mjd = np.linspace(60000.0, 60002.0, T)
+
+		out, _, _, _ = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 1, None, None, col_1, None,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+			conv_strap=True, glare_flat=False, strap_jackknife=True, stage2_refine=False,
+		)
+		rms0 = float(np.sqrt(np.mean((sky[10:, None] * eps_col[wing_col]) ** 2)))
+		rms1 = float(np.sqrt(np.mean(out[10:, 2:-2, wing_col] ** 2)))
+		self.assertLess(rms1, 0.30 * rms0)
+
+	def test_stage2_radon_cleaned_straps_fallback_when_disabled(self):
+		rng = np.random.default_rng(9292)
+		T, ny, nx = 24, 64, 64
+		sky = np.concatenate([np.full(16, 80.0), np.full(8, 800.0)])
+		flux_raw = sky[:, None, None] + rng.normal(0.0, 1.0, (T, ny, nx))
+		eflux = np.full((ny, nx), 1.0, dtype=np.float64)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		mjd = np.linspace(60000.0, 60001.0, T)
+
+		for jk_flag in (True, False):
+			_, _, _, diag = fit_spline_strap_background(
+				flux_raw, eflux, shifts, mjd, 1, None, None, 951, None,
+				center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+				conv_strap=True, glare_flat=False, strap_jackknife=jk_flag,
+				stage2_refine=True, stage2_mode='radon',
+			)
+			self.assertTrue(diag['stage2_diag']['enabled'])
+			self.assertGreaterEqual(diag['stage2_diag']['n_active_frames'], 4)
+			self.assertEqual(diag['stage2_diag']['radon']['n_active_frames'], 0)
+
 
 if __name__ == '__main__':
 	unittest.main()

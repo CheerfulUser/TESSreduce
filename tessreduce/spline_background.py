@@ -11,6 +11,7 @@ from scipy.interpolate import BSpline
 from scipy.linalg import cho_factor, cho_solve
 from scipy.ndimage import (
 	binary_dilation,
+	gaussian_filter,
 	label as cc_label,
 	maximum_filter,
 	median_filter,
@@ -874,7 +875,7 @@ def _eval_strap_cols_batch(By, Bx_aff, A_sub, use_gpu=False):
 
 def fit_convolutional_strap_model(
 	D_work, A_cur, By, Bx, sky_1d, mjd, valid_f, strap_0, w_static, sat_mask, on_ccd_ref,
-	dyn_bad_3d, sigma_q, block_id=None, half_w=3, n_alt=4, hunted_3d=None,
+	dyn_bad_3d, sigma_q, block_id=None, half_w=5, n_alt=4, hunted_3d=None,
 	fixed_basis=None, use_gpu=False,
 ):
 	"""Convolutional shifting strap excess model:
@@ -1398,7 +1399,7 @@ def _classify_imaging_components(flux_raw, valid_f, always_zero_2d, min_dim=15, 
 
 def _apply_strap_column_shrinkage(
 	eps_conv, D_work, A_cur, By, Bx, sky_med, valid_f, strap_0, w_static, sat_mask,
-	on_ccd_ref, dyn_bad_3d, hunted_3d, sigma_q, t_exp_eff, tau=0.0, half_w=3, use_gpu=False,
+	on_ccd_ref, dyn_bad_3d, hunted_3d, sigma_q, t_exp_eff, tau=0.0, half_w=5, use_gpu=False,
 ):
 	"""Opt-in empirical per-frame, per-column Huber shrinkage of `eps_conv(t, c)` toward
 	measured row-mean fractional excess `Y(t, c)` with `omega = S / (S + tau^-2)`,
@@ -1931,6 +1932,14 @@ def _apply_one_radon_jackknife(
 	return P_out.reshape(nt, ny, nx), float(min_d2)
 
 
+def _masked_gauss_2d(img, mask, sigma):
+	"""Normalized 2D Gaussian smoothing over valid pixels in `mask`."""
+	m = mask.astype(np.float64)
+	num = gaussian_filter(np.where(mask, img, 0.0), sigma=float(sigma), mode='nearest')
+	den = gaussian_filter(m, sigma=float(sigma), mode='nearest')
+	return np.where(den > 1e-6, num / np.maximum(den, 1e-6), 0.0)
+
+
 def fit_stage2_radon_curv_jackknife(
 	R_in,
 	sig2_3d,
@@ -1984,24 +1993,62 @@ def fit_stage2_radon_curv_jackknife(
 
 	sd_f = _frame_sig_d(R_f, sig_f, ev_f)
 
+	# Precompute bandpass-filtered maps (float32) for neighbor similarity weights.
+	ev_flat = ev_f.reshape(nt, -1)
+	vecs = np.zeros((nt, ny * nx), dtype=np.float32)
+	for ti in range(nt):
+		if int(np.sum(ev_f[ti])) >= 50:
+			zi = np.where(
+				ev_f[ti],
+				np.clip(np.nan_to_num(R_f[ti] / sig_f[ti], nan=0.0), -4.0, 4.0),
+				0.0,
+			)
+			g_bp = _masked_gauss_2d(zi, ev_f[ti], 1.5) - _masked_gauss_2d(zi, ev_f[ti], 6.0)
+			vecs[ti] = np.where(ev_f[ti], g_bp, 0.0).ravel().astype(np.float32)
+
 	def _min_donors(rm):
-		return 6 if float(rm) <= 14.0 else 10
+		return 6 if (np.isfinite(rm) and float(rm) <= 14.0) else 10
 
-	def _loss(res_sub, sd_sub, ev_sub):
-		m = ev_sub & np.isfinite(res_sub)
-		return float(np.mean(_tukey_loss(res_sub[m] / sd_sub[m], c=tukey_c))) if int(np.sum(m)) >= 100 else np.inf
+	def _loss(res_sub, sd_sub, ev_sub, w_nb=None):
+		if w_nb is None:
+			m = ev_sub & np.isfinite(res_sub)
+			return float(np.mean(_tukey_loss(res_sub[m] / sd_sub[m], c=tukey_c))) if int(np.sum(m)) >= 100 else np.inf
+		n_tot = 0
+		num = 0.0
+		den = 0.0
+		for k in range(res_sub.shape[0]):
+			m = ev_sub[k] & np.isfinite(res_sub[k])
+			nk = int(np.sum(m))
+			if nk > 0:
+				wk = float(w_nb[k])
+				n_tot += nk
+				num += wk * float(np.sum(_tukey_loss(res_sub[k][m] / sd_sub[k][m], c=tukey_c)))
+				den += wk * float(nk)
+		return (num / den) if (n_tot >= 100 and den > 1e-12) else np.inf
 
-	def _fit_gamma(cur, p, sig_sub, sd_sub, ev_sub):
+	def _fit_gamma(cur, p, sig_sub, sd_sub, ev_sub, w_nb=None, n_iter=3, g_init=0.8):
 		m = ev_sub & (p != 0.0) & np.isfinite(cur)
 		if int(np.sum(m)) < 100:
 			return 0.0
 		yt, pt, st_e, sd_e = cur[m], p[m], sig_sub[m], sd_sub[m]
-		tw = _tukey_weights(yt / sd_e, c=tukey_c) / (st_e * st_e)
-		den = float(np.sum(tw * pt * pt))
-		num = float(np.sum(tw * pt * yt))
+		if w_nb is None:
+			inv_v = 1.0 / (st_e * st_e)
+		else:
+			w3 = np.broadcast_to(w_nb[:, None, None], cur.shape)
+			inv_v = w3[m] / (st_e * st_e)
+		g = float(g_init)
+		den = 0.0
+		num = 0.0
+		for _ in range(int(n_iter)):
+			tw = inv_v * _tukey_weights((yt - g * pt) / sd_e, c=tukey_c)
+			den = float(np.sum(tw * pt * pt))
+			num = float(np.sum(tw * pt * yt))
+			if den <= 1e-10:
+				return 0.0
+			g = float(np.clip(num / den, 0.0, 1.0))
 		if den <= 1e-10 or (num / np.sqrt(den)) < 4.0:
 			return 0.0
-		return float(np.clip(num / den, 0.0, 1.0))
+		return g
 
 	def _ang_far(deg_val, modes):
 		for md in modes:
@@ -2013,7 +2060,7 @@ def fit_stage2_radon_curv_jackknife(
 	# Precompute per-frame baseline and coarse-angle bounded Tukey loss sums once across all frames.
 	thetas_c = np.linspace(0.0, np.pi, int(n_coarse), endpoint=False)
 	r_max_base = float(r_max)
-	r_max_grid = (18.0, 32.0) if r_max_base >= 18.0 else (r_max_base, 18.0, 32.0)
+	r_max_grid = (18.0, 32.0, np.inf) if r_max_base >= 18.0 else (r_max_base, 18.0, 32.0, np.inf)
 	kaps_fine = (-0.012, 0.0, 0.012)
 	md_base = _min_donors(r_max_base)
 	precomp_f = _radon_donor_precomp(R_f, sig_f, ok_f, donor_w, tukey_c=5.0)
@@ -2041,19 +2088,34 @@ def fit_stage2_radon_curv_jackknife(
 		if mjd_f is not None:
 			ti = mjd_f[i]
 			if not np.isfinite(ti):
-				return np.array([], dtype=np.int64)
+				return np.array([], dtype=np.int64), np.array([], dtype=np.float64)
 			nb = [
 				j for j in (i - 2, i - 1, i + 1, i + 2)
 				if 0 <= j < nt and j != i and np.isfinite(mjd_f[j]) and abs(mjd_f[j] - ti) <= float(neighbor_dt_days)
 			]
 		else:
 			nb = [j for j in (i - 1, i + 1) if 0 <= j < nt and j != i]
-		return np.array(nb, dtype=np.int64)
+		if not nb:
+			return np.array([], dtype=np.int64), np.array([], dtype=np.float64)
+		nb_arr = np.array(nb, dtype=np.int64)
+		w = np.empty(len(nb_arr), dtype=np.float64)
+		for k, j in enumerate(nb_arr):
+			om = ev_flat[i] & ev_flat[j]
+			if int(np.sum(om)) < 50:
+				w[k] = 0.05
+			else:
+				vi = vecs[i][om].astype(np.float64)
+				vj = vecs[j][om].astype(np.float64)
+				dn = float(np.sqrt(np.sum(vi * vi) * np.sum(vj * vj)))
+				c = float(np.sum(vi * vj) / dn) if dn > 1e-12 else 0.0
+				w[k] = max(0.05, c) ** 2
+		w /= max(float(np.mean(w)), 1e-12)
+		return nb_arr, w
 
-	def _select_from_nb(nb_idx, pre_scores):
+	def _select_from_nb(nb_idx, pre_scores, w_nb):
 		cur = R_f[nb_idx].copy()
 		s_n, sd_n, o_n, e_n = sig_f[nb_idx], sd_f[nb_idx], ok_f[nb_idx], ev_f[nb_idx]
-		cur_loss = _loss(cur, sd_n, e_n)
+		cur_loss = _loss(cur, sd_n, e_n, w_nb=w_nb)
 		modes = []
 		for mi in range(int(m_max)):
 			pre_nb = _radon_donor_precomp(cur, s_n, o_n, donor_w, tukey_c=5.0)
@@ -2083,7 +2145,7 @@ def fit_stage2_radon_curv_jackknife(
 						r_h=r_h, r_max=r_max_base, min_donors=md_base, tukey_c=5.0,
 						chunk=len(nb_idx), _precomp=pre_nb,
 					)
-					c_scores.append((_loss(cur - p_c, sd_n, e_n), deg_c))
+					c_scores.append((_loss(cur - p_c, sd_n, e_n, w_nb=w_nb), deg_c))
 				if not c_scores:
 					break
 				c_scores.sort(key=lambda t: t[0])
@@ -2106,7 +2168,7 @@ def fit_stage2_radon_curv_jackknife(
 							r_h=r_h, r_max=r_max_base, min_donors=md_base, tukey_c=5.0,
 							chunk=len(nb_idx), _precomp=pre_nb,
 						)
-						lv = _loss(cur - p_f, sd_n, e_n)
+						lv = _loss(cur - p_f, sd_n, e_n, w_nb=w_nb)
 						if np.isfinite(lv) and lv < cur_loss:
 							cands.append((lv, deg_c, kap_c, r_max_base, p_f))
 
@@ -2122,20 +2184,21 @@ def fit_stage2_radon_curv_jackknife(
 			pool = list(cands)
 			for _, deg_c, kap_c, _, _ in keep_base:
 				for rm in r_max_grid:
-					if rm == r_max_base:
+					rm_f = float(rm)
+					if rm_f == r_max_base:
 						continue
-					key_r = (round(deg_c, 3), round(kap_c, 6), round(float(rm), 3))
+					key_r = (round(deg_c, 3), round(kap_c, 6), 'inf' if not np.isfinite(rm_f) else round(rm_f, 3))
 					if key_r in seen:
 						continue
 					seen.add(key_r)
 					p_r, _ = _apply_one_radon_jackknife(
 						cur, s_n, o_n, donor_w, float(np.radians(deg_c)), kap_c,
-						r_h=r_h, r_max=float(rm), min_donors=_min_donors(rm), tukey_c=5.0,
+						r_h=r_h, r_max=rm_f, min_donors=_min_donors(rm_f), tukey_c=5.0,
 						chunk=len(nb_idx), _precomp=pre_nb,
 					)
-					lv_r = _loss(cur - p_r, sd_n, e_n)
+					lv_r = _loss(cur - p_r, sd_n, e_n, w_nb=w_nb)
 					if np.isfinite(lv_r) and lv_r < cur_loss:
-						pool.append((lv_r, deg_c, kap_c, float(rm), p_r))
+						pool.append((lv_r, deg_c, kap_c, rm_f, p_r))
 
 			pool.sort(key=lambda t: t[0])
 			l_min = pool[0][0]
@@ -2173,8 +2236,8 @@ def fit_stage2_radon_curv_jackknife(
 			comps = [(w / w_tot, d, k, r) for w, d, k, r in comps]
 			theta_rep = float((0.5 * np.degrees(np.arctan2(s2t, c2t))) % 180.0)
 
-			gam = _fit_gamma(cur, p_ens, s_n, sd_n, e_n)
-			l_gam = _loss(cur - gam * p_ens, sd_n, e_n)
+			gam = _fit_gamma(cur, p_ens, s_n, sd_n, e_n, w_nb=w_nb)
+			l_gam = _loss(cur - gam * p_ens, sd_n, e_n, w_nb=w_nb)
 			rel_gain = (cur_loss - l_gam) / max(cur_loss, 1e-12)
 			if gam <= 0.0 or rel_gain < float(min_rel_gain):
 				break
@@ -2191,22 +2254,23 @@ def fit_stage2_radon_curv_jackknife(
 	sample_frames = {}
 
 	for i in range(nt):
-		nb_idx = _neighbors(i)
+		nb_idx, w_nb = _neighbors(i)
 		if len(nb_idx) == 0:
 			n_skipped += 1
 			continue
 		n_nb = int(np.sum(n_ev[nb_idx]))
-		if n_nb < 100:
+		den_nb = float(np.sum(w_nb * n_ev[nb_idx]))
+		if n_nb < 100 or den_nb <= 1e-12:
 			n_skipped += 1
 			continue
-		l0_nb = float(np.sum(l_base[nb_idx])) / float(n_nb)
-		scores_nb = np.sum(l_coarse[nb_idx], axis=0) / float(n_nb)
+		l0_nb = float(np.sum(w_nb * l_base[nb_idx])) / den_nb
+		scores_nb = np.sum(w_nb[:, None] * l_coarse[nb_idx], axis=0) / den_nb
 		best_c_nb = float(np.min(scores_nb))
 		if (l0_nb - best_c_nb) / max(l0_nb, 1e-12) < 0.5 * float(min_rel_gain):
 			n_skipped += 1
 			continue
 
-		modes = _select_from_nb(nb_idx, scores_nb)
+		modes = _select_from_nb(nb_idx, scores_nb, w_nb)
 		if not modes:
 			continue
 
@@ -2715,16 +2779,20 @@ def fit_spline_strap_background(
 	K = ky_n * kx_n
 
 	col_1 = int(column_1based or 0)
+	strap_half_w = 5
 	strap_0 = physical_strap_columns(nx, col_1, expand=0, flux_cube=flux_raw if col_1 <= 0 else None)
 	if col_1 > 0:
 		strap_cols = physical_strap_columns(nx, col_1, expand=1, flux_cube=None)
 		strap_3 = physical_strap_columns(nx, col_1, expand=3, flux_cube=None)
+		strap_5 = physical_strap_columns(nx, col_1, expand=strap_half_w, flux_cube=None)
 	elif len(strap_0) > 0:
 		strap_cols = np.array(sorted({int(c + d) for c in strap_0 for d in range(-1, 2) if 0 <= c + d < nx}), dtype=int)
 		strap_3 = np.array(sorted({int(c + d) for c in strap_0 for d in range(-3, 4) if 0 <= c + d < nx}), dtype=int)
+		strap_5 = np.array(sorted({int(c + d) for c in strap_0 for d in range(-strap_half_w, strap_half_w + 1) if 0 <= c + d < nx}), dtype=int)
 	else:
 		strap_cols = np.array([], dtype=int)
 		strap_3 = np.array([], dtype=int)
+		strap_5 = np.array([], dtype=int)
 	strap_2d = np.zeros((ny, nx), dtype=bool)
 	strap_3_2d = np.zeros((ny, nx), dtype=bool)
 	if len(strap_cols) > 0:
@@ -2910,12 +2978,12 @@ def fit_spline_strap_background(
 					D_work[:, cy0:cy1, cx0:cx1], A_comp[ci], By_i, Bx_i, sky_med, mjd, valid_f,
 					s0_loc, w_static[cy0:cy1, cx0:cx1] * cm_sub, sat_mask[cy0:cy1, cx0:cx1],
 					on_ccd_ref[cy0:cy1, cx0:cx1] & cm_sub, dyn_sub, sigma_q,
-					block_id=blk_for_strap, half_w=3, n_alt=4, use_gpu=use_gpu,
+					block_id=blk_for_strap, half_w=strap_half_w, n_alt=4, use_gpu=use_gpu,
 				)
 				comp_strap_bases[ci] = sd_i.get('_basis')
 				best_rank = max(best_rank, int(sd_i.get('rank_used', 0)))
 				n_hi_max = max(n_hi_max, int(sd_i.get('n_hi_frames', 0)))
-				aff_loc = sorted({int(c0 + d) for c0 in s0_loc for d in range(-3, 4) if 0 <= c0 + d < (cx1 - cx0)})
+				aff_loc = sorted({int(c0 + d) for c0 in s0_loc for d in range(-strap_half_w, strap_half_w + 1) if 0 <= c0 + d < (cx1 - cx0)})
 				for lc in aff_loc:
 					gc = cx0 + lc
 					if np.any(cm_sub[:, lc]) and (not eps_set_p2[gc]):
@@ -3013,7 +3081,7 @@ def fit_spline_strap_background(
 						D_work[:, cy0:cy1, cx0:cx1], A_comp[ci], By_i, Bx_i, sky_med, mjd, valid_f,
 						s0_loc, w_static[cy0:cy1, cx0:cx1] * cm_sub, sat_mask[cy0:cy1, cx0:cx1],
 						on_ccd_ref[cy0:cy1, cx0:cx1] & cm_sub, dyn_sub, sigma_q,
-						block_id=blk_for_strap, half_w=3, n_alt=4,
+						block_id=blk_for_strap, half_w=strap_half_w, n_alt=4,
 						hunted_3d=h_sub, fixed_basis=comp_strap_bases[ci], use_gpu=use_gpu,
 					)
 					sd_i.pop('_basis', None)
@@ -3022,9 +3090,9 @@ def fit_spline_strap_background(
 						ep_i, D_work[:, cy0:cy1, cx0:cx1], A_comp[ci], By_i, Bx_i, sky_med, valid_f,
 						s0_loc, w_static[cy0:cy1, cx0:cx1] * cm_sub, sat_mask[cy0:cy1, cx0:cx1],
 						on_ccd_ref[cy0:cy1, cx0:cx1] & cm_sub, dyn_sub, h_sub, sigma_q,
-						t_exp_eff, tau=float(strap_col_shrink_tau), half_w=3, use_gpu=use_gpu,
+						t_exp_eff, tau=float(strap_col_shrink_tau), half_w=strap_half_w, use_gpu=use_gpu,
 					)
-				aff_loc = sorted({int(c0 + d) for c0 in s0_loc for d in range(-3, 4) if 0 <= c0 + d < (cx1 - cx0)})
+				aff_loc = sorted({int(c0 + d) for c0 in s0_loc for d in range(-strap_half_w, strap_half_w + 1) if 0 <= c0 + d < (cx1 - cx0)})
 				for lc in aff_loc:
 					gc = cx0 + lc
 					if np.any(cm_sub[:, lc]) and (not eps_set_p4[gc]):
@@ -3156,7 +3224,7 @@ def fit_spline_strap_background(
 		if len(strap_0) > 0:
 			eps_tc, strap_diag = fit_convolutional_strap_model(
 				D_work, A_cur, By, Bx, sky_med, mjd, valid_f, strap_0, w_static, sat_mask, on_ccd_ref,
-				dyn_bad_3d, sigma_q, block_id=blk_for_strap, half_w=3, n_alt=4, use_gpu=use_gpu,
+				dyn_bad_3d, sigma_q, block_id=blk_for_strap, half_w=strap_half_w, n_alt=4, use_gpu=use_gpu,
 			)
 		else:
 			eps_tc = np.zeros((T, nx), dtype=np.float64)
@@ -3513,7 +3581,7 @@ def fit_spline_strap_background(
 		if len(strap_0) > 0 and strap_diag.get('_basis') is not None:
 			eps_tc, strap_diag = fit_convolutional_strap_model(
 				D_work, A_cur, By, Bx, sky_med, mjd, valid_f, strap_0, w_static, sat_mask, on_ccd_ref,
-				dyn_bad_3d, sigma_q, block_id=blk_for_strap, half_w=3, n_alt=4,
+				dyn_bad_3d, sigma_q, block_id=blk_for_strap, half_w=strap_half_w, n_alt=4,
 				hunted_3d=hunted_3d, fixed_basis=strap_diag['_basis'], use_gpu=use_gpu,
 			)
 		strap_diag.pop('_basis', None)
@@ -3521,7 +3589,7 @@ def fit_spline_strap_background(
 			eps_tc = _apply_strap_column_shrinkage(
 				eps_tc, D_work, A_cur, By, Bx, sky_med, valid_f, strap_0, w_static, sat_mask,
 				on_ccd_ref, dyn_bad_3d, hunted_3d, sigma_q, t_exp_eff,
-				tau=float(strap_col_shrink_tau), half_w=3, use_gpu=use_gpu,
+				tau=float(strap_col_shrink_tau), half_w=strap_half_w, use_gpu=use_gpu,
 			)
 		if valid_f.any():
 			eps_col = np.median(eps_tc[valid_f], axis=0)
@@ -3737,9 +3805,9 @@ def fit_spline_strap_background(
 	# 6b. Detector-coordinate residual strap row-jackknife (K1 Huber) and optional PRNU flat hook
 	strap_jk_diag = dict(enabled=False, n_strap_cols=0, n_active_frames=0, K_s=0)
 	if conv_strap:
-		if strap_jackknife and len(strap_3) > 0:
+		if strap_jackknife and len(strap_5) > 0:
 			B_jk, strap_jk_diag = _fit_strap_row_jackknife_huber(
-				D_work, B_final, sky_med, q_idx, valid_f, strap_3, w_static,
+				D_work, B_final, sky_med, q_idx, valid_f, strap_5, w_static,
 				on_ccd_ref, sat_mask, dyn_bad_3d, t_exp_eff, sigma_q, r_h=4, huber_c=2.5,
 			)
 			strap_jk_diag['enabled'] = True
@@ -3873,12 +3941,23 @@ def fit_spline_strap_background(
 			if int(np.sum(ws_v3 > 0.25)) < 200:
 				ws_v3 = np.where(on_ccd_al & (~sat_mask) & (w_static > 0.10), np.maximum(w_static, 0.30), 0.0)
 
+			if conv_strap and strap_jackknife:
+				rad_sky_al = on_ccd_al & (~sat_mask) & (w_static > 0.55)
+				if int(np.sum(rad_sky_al)) < 200:
+					rad_sky_al = on_ccd_al & (~sat_mask) & (w_static > 0.30)
+				rad_donor_ok = on_ccd_al & (~sat_mask) & (w_static > 0.25)
+				if int(np.sum(rad_donor_ok)) < 200:
+					rad_donor_ok = on_ccd_al & (~sat_mask) & (w_static > 0.15)
+			else:
+				rad_sky_al = sky_al
+				rad_donor_ok = donor_ok
+
 			local_f = np.arange(len(hi_frames), dtype=np.int64)
 			B_s2_tot = np.zeros_like(R_hi)
 			if _s2_mode in ('radon', 'radon_v3'):
 				mjd_hi = np.asarray(mjd, dtype=np.float64)[hi_frames] if mjd is not None else None
 				B_rad, rad_diag = fit_stage2_radon_curv_jackknife(
-					R_hi, sig2_hi, bad_hi, donor_ok, sky_al, local_f, mjd=mjd_hi, r_h=5.0,
+					R_hi, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f, mjd=mjd_hi, r_h=5.0,
 				)
 				B_s2_tot += B_rad
 				stage2_diag['radon'] = rad_diag
