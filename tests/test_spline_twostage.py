@@ -8,6 +8,7 @@ import tessreduce as tr
 from tessreduce.spline_background import (
 	_apply_one_radon_jackknife,
 	_canon_radon_angle,
+	_cpu_shift_star_only_and_nan,
 	_fit_strap_row_jackknife_huber,
 	fit_spline_strap_background,
 	fit_stage2_outward_arc_v3,
@@ -410,6 +411,30 @@ class TestSplineTwoStage(unittest.TestCase):
 			self.assertTrue(diag['stage2_diag']['enabled'])
 			self.assertGreaterEqual(diag['stage2_diag']['n_active_frames'], 4)
 			self.assertEqual(diag['stage2_diag']['radon']['n_active_frames'], 0)
+
+	def test_shift_bleed_isolation_suppresses_gibbs_comb(self):
+		T, ny, nx = 2, 40, 40
+		raw = np.zeros((T, ny, nx), dtype=np.float64)
+		raw[0, 30:, 20] = 7.0e4
+		bkg = np.zeros_like(raw)
+		shifts = np.array([[0.056, -0.064], [0.056, -0.064]], dtype=np.float64)
+		bad = np.zeros(T, dtype=bool)
+		iso = np.zeros_like(raw, dtype=bool)
+		iso[0, 29:, 19:22] = True
+
+		std_out = _cpu_shift_star_only_and_nan(raw, bkg, shifts, bad, n_jobs=1, isolate_mask_3d=None)
+		iso_out = _cpu_shift_star_only_and_nan(raw, bkg, shifts, bad, n_jobs=1, isolate_mask_3d=iso)
+
+		# Surrounding columns (dx = 2..6 away from col 20) lose >99% of order=5 Gibbs ringing.
+		far_cols = [14, 15, 16, 17, 18, 22, 23, 24, 25, 26]
+		ring_std = float(np.max(np.abs(std_out[0, 31:, far_cols])))
+		ring_iso = float(np.max(np.abs(iso_out[0, 31:, far_cols])))
+		self.assertGreater(ring_std, 100.0)
+		self.assertLess(ring_iso, 1e-6)
+		# Frame without bleed is bit-identical and isolated column flux is retained (not NaN).
+		assert_allclose(iso_out[1], std_out[1], atol=0.0)
+		self.assertTrue(np.all(np.isfinite(iso_out[0, 30:, 20])))
+		self.assertGreater(float(np.median(iso_out[0, 32:, 20])), 5.0e4)
 
 
 if __name__ == '__main__':

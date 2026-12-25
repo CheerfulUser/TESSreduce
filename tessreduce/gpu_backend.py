@@ -2839,9 +2839,10 @@ def gpu_backshift_single_ref(flux_raw, ref_star0, shifts_arr, bad_frames, out_dt
 	return D_out
 
 
-def gpu_shift_star_only_and_nan(flux_raw, bkg_cube, shifts_arr, bad_frames, out_dtype=np.float64, chunk=256):
+def gpu_shift_star_only_and_nan(flux_raw, bkg_cube, shifts_arr, bad_frames, out_dtype=np.float64, chunk=256, isolate_mask_3d=None):
 	"""Subtract bkg_cube from flux_raw in raw detector coordinates (filling isolated NaNs with bkg_cube
-	prior to order=5 spline prefiltering), shift to aligned coordinates, and propagate any raw NaNs."""
+	prior to order=5 spline prefiltering), optionally isolating `isolate_mask_3d` spikes via order=1
+	restore, shift to aligned coordinates, and propagate any raw NaNs."""
 	cp, cpx_ndi, _ = _require_gpu()
 	T, NY, NX = flux_raw.shape
 	npad = 12
@@ -2861,10 +2862,16 @@ def gpu_shift_star_only_and_nan(flux_raw, bkg_cube, shifts_arr, bad_frames, out_
 		nan_g = ~cp.isfinite(raw_g)
 		has_nan = bool(cp.any(nan_g))
 		star_g = cp.where(nan_g, 0.0, raw_g - bkg_g)
+		iso_g = None
+		has_iso = False
+		if isolate_mask_3d is not None:
+			iso_g = cp.asarray(isolate_mask_3d[s0:s1], dtype=bool) & (~nan_g)
+			has_iso = bool(cp.any(iso_g))
+		clean_g = cp.where(iso_g, 0.0, star_g) if has_iso else star_g
 
 		act_g = cp.asarray(active_np[s0:s1], dtype=cp.int32)
 		sh_g = cp.asarray(shifts_f64[s0:s1], dtype=cp.float64)
-		padded = cp.pad(star_g, ((0, 0), (npad, npad), (npad, npad)), mode='edge')
+		padded = cp.pad(clean_g, ((0, 0), (npad, npad), (npad, npad)), mode='edge')
 		coeff = cpx_ndi.spline_filter1d(padded, order=5, axis=1, output=cp.float64, mode='nearest')
 		coeff = cpx_ndi.spline_filter1d(coeff, order=5, axis=2, output=cp.float64, mode='nearest')
 
@@ -2873,6 +2880,16 @@ def gpu_shift_star_only_and_nan(flux_raw, bkg_cube, shifts_arr, bad_frames, out_
 		rk_shift(((tot + 255) // 256,), (256,),
 				 (coeff, sh_g, act_g, res_g,
 				  np.int32(B), np.int32(NY), np.int32(NX), np.int32(npad)))
+
+		if has_iso:
+			hit_idx = cp.asnumpy(cp.flatnonzero(cp.any(iso_g, axis=(1, 2))))
+			for k in hit_idx:
+				if not active_np[s0 + int(k)]:
+					continue
+				sh_k = [float(shifts_f64[s0 + int(k), 0]), float(shifts_f64[s0 + int(k), 1])]
+				raw_o1 = cpx_ndi.shift(star_g[int(k)], sh_k, mode='nearest', order=1)
+				m_s = cpx_ndi.shift(iso_g[int(k)].astype(cp.float64), sh_k, mode='nearest', order=1) > 0.25
+				res_g[int(k)] = cp.where(m_s, raw_o1, res_g[int(k)])
 
 		if has_nan or not bool(cp.all(act_g)):
 			rk_nan(((tot + 255) // 256,), (256,),

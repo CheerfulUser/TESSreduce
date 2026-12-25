@@ -629,8 +629,9 @@ def _cpu_backshift_single_ref(flux_raw, ref_star0, shift_arr, bad_frames, n_jobs
 	return out
 
 
-def _cpu_shift_star_only_and_nan(flux_raw, bkg_cube, shift_arr, bad_frames, n_jobs=1, out_dtype=np.float64):
-	"""Subtract `bkg_cube` in raw coordinates (filling isolated NaNs prior to order=5 shifting)
+def _cpu_shift_star_only_and_nan(flux_raw, bkg_cube, shift_arr, bad_frames, n_jobs=1, out_dtype=np.float64, isolate_mask_3d=None):
+	"""Subtract `bkg_cube` in raw coordinates (filling isolated NaNs prior to order=5 shifting),
+	optionally isolating `isolate_mask_3d` spikes from the order=5 prefilter via order=1 restore,
 	and restore shifted NaN masks on CPU."""
 	T, ny, nx = flux_raw.shape
 	out = np.empty((T, ny, nx), dtype=out_dtype)
@@ -643,9 +644,18 @@ def _cpu_shift_star_only_and_nan(flux_raw, bkg_cube, shift_arr, bad_frames, n_jo
 		bkg_i = np.asarray(bkg_cube[i], dtype=np.float64)
 		nan_i = ~np.isfinite(raw_i)
 		star_i = np.where(nan_i, 0.0, raw_i - bkg_i)
-		out_i = _shift_one(star_i, shift_arr[i])
+		sh = shift_arr[i]
+		mi = (np.asarray(isolate_mask_3d[i], dtype=bool) & (~nan_i)) if isolate_mask_3d is not None else None
+		if mi is not None and np.any(mi):
+			clean_i = np.where(mi, 0.0, star_i)
+			out_i = _shift_one(clean_i, sh)
+			raw_o1 = nd_shift(star_i, [float(sh[0]), float(sh[1])], mode='nearest', order=1)
+			m_s = nd_shift(mi.astype(np.float64), [float(sh[0]), float(sh[1])], mode='nearest', order=1) > 0.25
+			out_i[m_s] = raw_o1[m_s]
+		else:
+			out_i = _shift_one(star_i, sh)
 		if nan_i.any():
-			bad_s = nd_shift(nan_i.astype(np.float64), [float(shift_arr[i, 0]), float(shift_arr[i, 1])], mode='nearest', order=1) > 0.2
+			bad_s = nd_shift(nan_i.astype(np.float64), [float(sh[0]), float(sh[1])], mode='nearest', order=1) > 0.2
 			out_i[bad_s] = np.nan
 		out[i] = out_i.astype(out_dtype, copy=False)
 
@@ -3849,13 +3859,16 @@ def fit_spline_strap_background(
 
 	# 7. Subtract background + straps in raw detector coordinates prior to order-5 shifting
 	flux_for_shift = _MaskedRawCubeView(flux_raw, trans_nan_3d) if trans_nan_3d is not None else flux_raw
+	shift_isolate_3d = dyn_bad_3d if n_dyn_bleed_frames > 0 else None
 	if use_gpu:
 		aligned_clean = gpu_shift_star_only_and_nan(
-			flux_for_shift, B_final, sh_arr, bad_frames, out_dtype=out_dtype, chunk=c_step
+			flux_for_shift, B_final, sh_arr, bad_frames, out_dtype=out_dtype, chunk=c_step,
+			isolate_mask_3d=shift_isolate_3d,
 		)
 	else:
 		aligned_clean = _cpu_shift_star_only_and_nan(
-			flux_for_shift, B_final, sh_arr, bad_frames, n_jobs=n_jobs, out_dtype=out_dtype
+			flux_for_shift, B_final, sh_arr, bad_frames, n_jobs=n_jobs, out_dtype=out_dtype,
+			isolate_mask_3d=shift_isolate_3d,
 		)
 	aligned_clean[bad_frames] = np.nan
 
