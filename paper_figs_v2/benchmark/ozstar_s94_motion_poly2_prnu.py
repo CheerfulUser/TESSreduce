@@ -37,12 +37,10 @@ if REPO not in sys.path:
 	sys.path.insert(0, REPO)
 
 from tessreduce.spline_background import (
-	_cpu_backshift_single_ref,
 	_tukey_loss,
 	_tukey_weights,
 	build_spline_static_weights,
 	fit_spline_strap_background,
-	grow_dynamic_bleed_mask,
 	physical_strap_columns,
 )
 
@@ -75,33 +73,36 @@ def _load_npz_field(cache_dir, lbl):
 		)
 
 
-def _eval_state(fd, R, B, ref_clean, n_top=30):
+def _eval_state(fd, R, B, ref_clean, diag=None, n_top=30):
 	"""Compute unmasked on-CCD sky mask (including straps) and photon variance cube."""
 	T, ny, nx = fd['flux_raw'].shape
-	on_ccd = np.isfinite(np.nanmedian(fd['flux_raw'], axis=0))
+	d = diag or {}
+	texp = float(d.get('t_exp_eff_seconds', fd['texp_s'] if fd['texp_s'] is not None else 200.0))
+	sigq = float(d.get('sigma_quiet_counts', 1.0))
+	im_2d = np.asarray(d.get('imaging_mask_2d', np.ones((ny, nx), dtype=bool)), dtype=bool)
+	on_ccd = np.isfinite(np.nanmedian(fd['flux_raw'], axis=0)) & im_2d
+	border = np.zeros((ny, nx), dtype=bool)
+	border[:2, :] = True
+	border[-2:, :] = True
+	border[:, :2] = True
+	border[:, -2:] = True
+	on_ccd_al = on_ccd & (~border) & np.isfinite(ref_clean)
 	s1_c = physical_strap_columns(nx, fd['column'], expand=1)
 	w_st, _, _, sat_m, _ = build_spline_static_weights(
-		np.where(on_ccd, ref_clean, np.nan), fd['eflux'], fd['gaia_df'], fd['wcs'], s1_c,
+		np.where(on_ccd_al, ref_clean, np.nan), fd['eflux'], fd['gaia_df'], fd['wcs'], s1_c,
 	)
-	bleed = grow_dynamic_bleed_mask(fd['flux_raw'], np.where(np.isfinite(ref_clean), ref_clean, 0.0), fd['shift'])
-	sky_al = on_ccd & (~sat_m) & (w_st > 0.55)
+	sky_al = on_ccd_al & (~sat_m) & (w_st > 0.55)
 	if int(np.sum(sky_al)) < 200:
-		sky_al = on_ccd & (~sat_m) & (w_st > 0.30)
-	texp = float(fd['texp_s']) if fd['texp_s'] is not None else 200.0
-	if fd['eflux'] is not None:
-		s2_raw = np.maximum(np.nan_to_num(fd['eflux'], nan=1.0) ** 2, 0.25)
-	else:
-		b_pos = np.maximum(np.nan_to_num(B, nan=0.0), 0.0)
-		s2_raw = np.maximum(b_pos / max(texp, 1.0) + 1.0, 0.25)
-	sig2 = np.empty_like(s2_raw)
+		sky_al = on_ccd_al & (~sat_m) & (w_st > 0.30)
+	sh = np.asarray(fd['shift'], dtype=np.float64)
+	B_al = np.empty((T, ny, nx), dtype=np.float64)
 	for i in range(T):
-		sig2[i] = np.maximum(
-			_cpu_backshift_single_ref(s2_raw[i], fd['shift'][i]),
-			0.25,
-		)
+		bt = np.maximum(np.nan_to_num(B[i], nan=0.0), 0.0)
+		B_al[i] = np.maximum(nd_shift(bt, [float(sh[i, 0]), float(sh[i, 1])], mode='nearest', order=1), 0.0)
+	sig2 = np.maximum(B_al / max(texp, 1.0) + sigq ** 2, 0.25)
 	sky_1d = np.nanmedian(B, axis=(1, 2))
 	top = np.sort(np.argsort(np.nan_to_num(sky_1d, nan=-1e9))[::-1][:min(n_top, T)])
-	return dict(on_ccd=on_ccd, sat=sat_m, w_st=w_st, sky_al=sky_al, bleed=bleed, sig2=sig2, sky_1d=sky_1d, top=top)
+	return dict(on_ccd=on_ccd_al, sat=sat_m, w_st=w_st, sky_al=sky_al, B_al=B_al, sig2=sig2, sky_1d=sky_1d, top=top)
 
 
 def _fft_peak_ratio(z2d, mask):
@@ -414,8 +415,8 @@ def main():
 	fig, axes = plt.subplots(2, 5, figsize=(13.2, 5.2), gridspec_kw={'wspace': 0.28, 'hspace': 0.34, 'top': 0.87, 'bottom': 0.08, 'left': 0.045, 'right': 0.955})
 	for ri, (lbl, t_list) in enumerate([('s94_326', [128, 129, 130, 131, 132]), ('s94_331', [183, 184, 185, 186, 187])]):
 		fd = _load_npz_field(cache_dir, lbl)
-		R_sp, rc_sp, B_sp, _ = _run_spline(fd, n_jobs=n_jobs)
-		st = _eval_state(fd, R_sp, B_sp, rc_sp)
+		R_sp, rc_sp, B_sp, d_sp = _run_spline(fd, n_jobs=n_jobs)
+		st = _eval_state(fd, R_sp, B_sp, rc_sp, diag=d_sp)
 		R_cl, hp1, hp2 = _prnu_clean_cube(fd, R_sp, B_sp, st, n_jobs=n_jobs)
 		s94_cache[lbl] = (fd, R_sp, B_sp, R_cl, st, hp1, hp2)
 		sky_m = st['sky_al']
@@ -510,8 +511,8 @@ def main():
 			fd, R_use, _, _, st, _, _ = s94_cache[lbl]
 		else:
 			fd = _load_npz_field(cache_dir, lbl)
-			R_use, rc, B, _ = _run_spline(fd, n_jobs=n_jobs)
-			st = _eval_state(fd, R_use, B, rc)
+			R_use, rc, B, d_u = _run_spline(fd, n_jobs=n_jobs)
+			st = _eval_state(fd, R_use, B, rc, diag=d_u)
 		don_w = st['on_ccd'] & (~st['sat']) & (st['w_st'] > 0.25)
 		sky_w = st['sky_al']
 		fr = st['top']
