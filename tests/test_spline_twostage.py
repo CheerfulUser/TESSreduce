@@ -11,6 +11,7 @@ from tessreduce.spline_background import (
 	_cpu_shift_star_only_and_nan,
 	_fit_strap_row_jackknife_huber,
 	fit_spline_strap_background,
+	fit_stage2_donut_streamline,
 	fit_stage2_outward_arc_v3,
 	fit_stage2_radon_curv_jackknife,
 	physical_strap_columns,
@@ -435,6 +436,29 @@ class TestSplineTwoStage(unittest.TestCase):
 		assert_allclose(iso_out[1], std_out[1], atol=0.0)
 		self.assertTrue(np.all(np.isfinite(iso_out[0, 30:, 20])))
 		self.assertGreater(float(np.median(iso_out[0, 32:, 20])), 5.0e4)
+
+	def test_stage2_donut_streamline_curved_arc_and_null(self):
+		rng = np.random.default_rng(1357)
+		T, ny, nx = 4, 80, 80
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		rr = np.sqrt((yy + 10.0) ** 2 + (xx + 10.0) ** 2)
+		arc = 18.0 * np.exp(-0.5 * ((rr - 62.0) / 2.2) ** 2) - 18.0 * np.exp(-0.5 * ((rr - 68.0) / 2.2) ** 2)
+		noise = rng.normal(0.0, 1.0, (T, ny, nx))
+		R_arc = noise + arc[None, :, :]
+		sig2 = np.ones_like(R_arc)
+		bad = np.zeros_like(R_arc, dtype=bool)
+		ok = np.ones((ny, nx), dtype=bool)
+		frames = np.arange(T)
+
+		B_arc, d_arc = fit_stage2_donut_streamline(R_arc, sig2, bad, ok, ok, frames)
+		B_null, d_null = fit_stage2_donut_streamline(noise, sig2, bad, ok, ok, frames)
+
+		self.assertGreater(d_arc['n_active_frames'], 0)
+		rms0 = float(np.sqrt(np.mean(arc ** 2)))
+		rms1 = float(np.sqrt(np.mean(((R_arc - B_arc) - noise) ** 2)))
+		self.assertLess(rms1, 0.50 * rms0)
+		self.assertEqual(d_null['n_active_frames'], 0)
+		assert_allclose(B_null, 0.0, atol=0.0)
 
 
 if __name__ == '__main__':

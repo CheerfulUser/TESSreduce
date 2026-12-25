@@ -13,6 +13,7 @@ from scipy.ndimage import (
 	binary_dilation,
 	gaussian_filter,
 	label as cc_label,
+	map_coordinates,
 	maximum_filter,
 	median_filter,
 	shift as nd_shift,
@@ -2702,6 +2703,199 @@ def fit_stage2_outward_arc_v3(
 	)
 
 
+@lru_cache(maxsize=8)
+def _donut_kernel_2d(r_h_t, sigma_t):
+	"""Cached normalized hollow Gaussian annulus kernel (`r >= r_h_t`)."""
+	rad = int(np.ceil(3.0 * float(sigma_t)))
+	yy, xx = np.mgrid[-rad:rad + 1, -rad:rad + 1].astype(np.float64)
+	rr = np.sqrt(yy * yy + xx * xx)
+	k = np.where(rr >= float(r_h_t), np.exp(-0.5 * (rr / float(sigma_t)) ** 2), 0.0)
+	s = float(np.sum(k))
+	return (k / s) if s > 0.0 else k
+
+
+def _hollow_structure_tensor_2d(img, mask, r_h_t=5.0, sigma_g=1.0, sigma_t=3.5, clip_val=4.0):
+	"""Structure tensor averaged strictly over `r >= r_h_t` so compact sources inside
+	`r < r_h_t` cannot rotate tangent vectors or inflate coherence at their own core."""
+	m = mask & np.isfinite(img)
+	sm = _masked_gauss_2d(np.clip(np.nan_to_num(img, nan=0.0), -clip_val, clip_val), m, sigma_g)
+	gy, gx = np.gradient(sm)
+	gy = np.where(m, gy, 0.0)
+	gx = np.where(m, gx, 0.0)
+	k = _donut_kernel_2d(float(r_h_t), float(sigma_t))
+	den = np.maximum(fftconvolve(m.astype(np.float64), k, mode='same'), 1e-8)
+	jyy = fftconvolve(gy * gy, k, mode='same') / den
+	jxx = fftconvolve(gx * gx, k, mode='same') / den
+	jyx = fftconvolve(gy * gx, k, mode='same') / den
+	tr = jyy + jxx
+	diff = jyy - jxx
+	rad = np.sqrt(diff * diff + 4.0 * jyx * jyx)
+	coh = np.clip(rad / np.maximum(tr, 1e-12), 0.0, 1.0)
+	th_t = 0.5 * np.arctan2(2.0 * jyx, jxx - jyy) + 0.5 * np.pi
+	return np.sin(th_t), np.cos(th_t), coh
+
+
+def _streamline_linear_pred_2d(R_2d, sd_2d, ok_2d, ty, tx, coh,
+							   r_h=5.0, r_max=18.0, step=1.0, min_coh=0.30,
+							   max_turn_deg=70.0, min_donors=6, tukey_c=4.685,
+							   slope_ridge=1.5, s_scale=12.0):
+	"""Blind-spot (`r >= r_h`) RK2 streamline predictor with centered-Tukey median init
+	and ridge-damped 1D linear intercept along the curved arc."""
+	ny, nx = R_2d.shape
+	ok = ok_2d & np.isfinite(R_2d)
+	r_z = np.where(ok, R_2d, np.nan)
+	yy0, xx0 = np.mgrid[0:ny, 0:nx].astype(np.float64)
+	cos_lim = float(np.cos(np.radians(max_turn_deg)))
+	n_steps = int(np.ceil(float(r_max) / float(step)))
+	s_vals, s_pos = [], []
+	for sgn in (1.0, -1.0):
+		y, x = yy0.copy(), xx0.copy()
+		py_d, px_d = sgn * ty.copy(), sgn * tx.copy()
+		ty0, tx0 = py_d.copy(), px_d.copy()
+		alive = coh >= float(min_coh)
+		arc_len = 0.0
+		for _ in range(n_steps):
+			ym = y + 0.5 * step * py_d
+			xm = x + 0.5 * step * px_d
+			in_m = alive & (ym >= 0.5) & (ym <= ny - 1.5) & (xm >= 0.5) & (xm <= nx - 1.5)
+			if not np.any(in_m):
+				break
+			tym = map_coordinates(ty, [ym, xm], order=1, mode='nearest')
+			txm = map_coordinates(tx, [ym, xm], order=1, mode='nearest')
+			flp = (tym * py_d + txm * px_d) < 0.0
+			tym = np.where(flp, -tym, tym)
+			txm = np.where(flp, -txm, txm)
+			tn = np.sqrt(tym * tym + txm * txm)
+			tym = np.where(tn > 1e-8, tym / np.maximum(tn, 1e-8), py_d)
+			txm = np.where(tn > 1e-8, txm / np.maximum(tn, 1e-8), px_d)
+			alive = in_m & ((tym * ty0 + txm * tx0) >= cos_lim)
+			y = y + step * tym
+			x = x + step * txm
+			py_d, px_d = tym, txm
+			arc_len += float(step)
+			in_b = alive & (y >= 0.5) & (y <= ny - 1.5) & (x >= 0.5) & (x <= nx - 1.5)
+			dist = np.sqrt((y - yy0) ** 2 + (x - xx0) ** 2)
+			use = in_b & (dist >= float(r_h)) & (dist <= float(r_max))
+			if np.any(use):
+				iy = np.clip(np.rint(y).astype(np.int64), 0, ny - 1)
+				ix = np.clip(np.rint(x).astype(np.int64), 0, nx - 1)
+				s_vals.append(np.where(use, r_z[iy, ix], np.nan))
+				s_pos.append(sgn * arc_len)
+	if not s_vals:
+		return np.zeros((ny, nx), dtype=np.float64)
+	S = np.stack(s_vals, axis=0)
+	sp = np.array(s_pos, dtype=np.float64)
+	fin = np.isfinite(S)
+	cnt = np.sum(fin, axis=0)
+	with warnings.catch_warnings():
+		warnings.simplefilter('ignore', RuntimeWarning)
+		med = np.nanmedian(S, axis=0)
+	sd_b = np.maximum(sd_2d, 0.25)[None, :, :]
+	tw = np.where(fin, _tukey_weights(np.where(fin, (S - med[None, :, :]) / sd_b, 0.0), c=tukey_c), 0.0)
+	ws = np.exp(-0.5 * (sp / float(s_scale)) ** 2)[:, None, None]
+	w = tw * ws
+	sz = np.where(fin, S, 0.0)
+	sn = (sp / float(r_max))[:, None, None]
+	a00 = np.sum(w, axis=0)
+	a01 = np.sum(w * sn, axis=0)
+	a11 = np.sum(w * sn * sn, axis=0) + float(slope_ridge)
+	b0 = np.sum(w * sz, axis=0)
+	b1 = np.sum(w * sn * sz, axis=0)
+	det = a00 * a11 - a01 * a01
+	c0 = np.where((cnt >= min_donors) & (det > 1e-10) & (a00 > 1e-10), (a11 * b0 - a01 * b1) / np.maximum(det, 1e-12), 0.0)
+	med_ok = np.where(np.isfinite(med), med, 0.0)
+	with warnings.catch_warnings():
+		warnings.simplefilter('ignore', RuntimeWarning)
+		mad_s = np.maximum(1.4826 * np.nanmedian(np.abs(np.where(fin, S - med_ok[None, :, :], np.nan)), axis=0), sd_2d)
+	c0 = np.where(np.isfinite(c0) & (np.abs(c0 - med_ok) <= 2.5 * np.nan_to_num(mad_s, nan=1e6)), c0, med_ok)
+	return np.where((cnt >= min_donors) & np.isfinite(c0), c0, 0.0)
+
+
+def fit_stage2_donut_streamline(
+	R_in,
+	sig2_3d,
+	bad_3d,
+	donor_ok_2d,
+	eval_mask_2d,
+	frames,
+	r_h_t=5.0,
+	sigma_t=3.5,
+	sigma_g=1.0,
+	clip_val=4.0,
+	r_h=5.0,
+	r_max=18.0,
+	step=1.0,
+	wc0=0.30,
+	wc1=0.60,
+	max_turn_deg=70.0,
+	min_donors=6,
+	tukey_c=4.685,
+	slope_ridge=1.5,
+	s_scale=12.0,
+	n_passes=3,
+	min_rel_gain=0.004,
+):
+	"""Coherence-weighted hollow-donut blind-spot RK2 streamline Stage-2b arc cleaner."""
+	frames = np.sort(np.asarray(frames, dtype=np.int64))
+	B_out = np.zeros_like(R_in, dtype=np.float64)
+	if len(frames) == 0:
+		return B_out, dict(n_active_frames=0, med_gamma=0.0)
+	sig_all = np.sqrt(np.maximum(np.nan_to_num(sig2_3d, nan=1.0), 0.25))
+	work = np.asarray(R_in, dtype=np.float64).copy()
+	touched = set()
+	gammas = []
+	for _ in range(int(n_passes)):
+		any_p = False
+		for fi in frames:
+			y = work[fi]
+			ok = (~bad_3d[fi]) & donor_ok_2d & np.isfinite(y)
+			ev = (~bad_3d[fi]) & eval_mask_2d & np.isfinite(y)
+			if int(np.sum(ev)) < 150:
+				continue
+			sig = sig_all[fi]
+			vals = y[ev]
+			mad = max(1.4826 * float(np.median(np.abs(vals - np.median(vals)))), 0.25)
+			sd = np.maximum(sig, mad)
+			ty, tx, coh = _hollow_structure_tensor_2d(
+				y / sig, ok, r_h_t=r_h_t, sigma_g=sigma_g, sigma_t=sigma_t, clip_val=clip_val,
+			)
+			p_raw = _streamline_linear_pred_2d(
+				y, sd, ok, ty, tx, coh, r_h=r_h, r_max=r_max, step=step, min_coh=wc0,
+				max_turn_deg=max_turn_deg, min_donors=min_donors, tukey_c=tukey_c,
+				slope_ridge=slope_ridge, s_scale=s_scale,
+			)
+			wc = np.clip((coh - float(wc0)) / max(float(wc1) - float(wc0), 1e-6), 0.0, 1.0)
+			p = p_raw * wc
+			ye, pe, se, sde = y[ev], p[ev], sig[ev], sd[ev]
+			l0 = float(np.mean(_tukey_loss(ye / sde, c=tukey_c)))
+			iv = 1.0 / np.maximum(se * se, 0.0625)
+			g = 0.8
+			num, den = 0.0, 0.0
+			for _ in range(3):
+				tw = iv * _tukey_weights((ye - g * pe) / sde, c=tukey_c)
+				den = float(np.sum(tw * pe * pe))
+				num = float(np.sum(tw * pe * ye))
+				if den <= 1e-10:
+					g = 0.0
+					break
+				g = float(np.clip(num / den, 0.0, 1.0))
+			if g > 0.0 and den > 1e-10 and (num / np.sqrt(den)) >= 4.0:
+				l1 = float(np.mean(_tukey_loss((ye - g * pe) / sde, c=tukey_c)))
+				if (l0 - l1) / max(l0, 1e-12) >= float(min_rel_gain):
+					sub = g * p
+					B_out[fi] = np.where(np.isfinite(y), B_out[fi] + sub, 0.0)
+					work[fi] = np.where(np.isfinite(y), y - sub, np.nan)
+					touched.add(int(fi))
+					gammas.append(g)
+					any_p = True
+		if not any_p:
+			break
+	return B_out, dict(
+		n_active_frames=len(touched),
+		med_gamma=round(float(np.median(gammas)), 3) if gammas else 0.0,
+	)
+
+
 def fit_spline_strap_background(
 	flux_raw,
 	eflux,
@@ -2743,6 +2937,7 @@ def fit_spline_strap_background(
 	strap_jackknife=True,
 	stage2_refine=True,
 	stage2_mode='radon',
+	stage2_streamline=True,
 	prnu_flat=None,
 ):
 	"""Fit raw-detector-coordinate penalized cubic tensor B-spline + physical `tess_straps.csv`
@@ -3983,6 +4178,13 @@ def fit_spline_strap_background(
 				B_s2_tot += B_v3
 				stage2_diag['v3'] = v3_diag
 				del B_v3
+			if stage2_streamline and _s2_mode != 'none':
+				B_sl, sl_diag = fit_stage2_donut_streamline(
+					R_hi - B_s2_tot, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f,
+				)
+				B_s2_tot += B_sl
+				stage2_diag['streamline'] = sl_diag
+				del B_sl
 
 			if np.any(B_s2_tot != 0.0):
 				upd_mask = (~bad_hi) & np.isfinite(aligned_clean[hi_frames])
