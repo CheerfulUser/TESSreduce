@@ -535,6 +535,201 @@ class TestCpuMathematicalIdentities(unittest.TestCase):
 		streak_leak_p90 = float(np.percentile(np.abs((bkg_fit[6] - true_bkg[6])[streak > 40.0]), 90))
 		self.assertLess(streak_leak_p90, 5.0)
 
+	def test_tess_straps_csv_pair_integrity(self):
+		"""Verify tess_straps.csv contains the repaired 973/974 pair and no stray 874 entry."""
+		from tessreduce.spline_background import _load_straps_csv
+		cols = set(int(c) for c in _load_straps_csv())
+		self.assertIn(973, cols)
+		self.assertIn(974, cols)
+		self.assertNotIn(874, cols)
+		# Every physical strap entry should belong to a consecutive run of length >= 2
+		singles = [c for c in cols if (c - 1) not in cols and (c + 1) not in cols]
+		self.assertEqual(singles, [])
+
+	def test_convolutional_strap_shift_and_dark_fallback(self):
+		"""Shifting 7-tap convolutional strap model recovers lateral dipole wings to <0.5 ppt,
+		and dark sectors fall back cleanly to static column excess (C7)."""
+		from scipy.linalg import cho_factor, cho_solve
+		from tessreduce.spline_background import (
+			_proj_spline_batch_cpu,
+			build_separable_2d_spline,
+			fit_convolutional_strap_model,
+			separable_normal_matrix,
+		)
+
+		rng = np.random.default_rng(3031)
+		T, NY, NX = 48, 40, 44
+		strap_0 = np.array([20, 21, 24, 25], dtype=int)
+		By, Bx, P_pen = build_separable_2d_spline(NY, NX, knot_step=10.0, lam=25.0)
+		w_st = np.ones((NY, NX), dtype=np.float64)
+		sat_m = np.zeros((NY, NX), dtype=bool)
+		on_ccd = np.ones((NY, NX), dtype=bool)
+		cf = cho_factor(separable_normal_matrix(By, Bx, w_st, P_pen), lower=True)
+
+		# Two glare blocks separated by a >1 d orbit gap (exercises C5 segmented median-5 and C4 fade)
+		mjd = np.r_[np.linspace(59000.0, 59001.2, 24), np.linspace(59003.0, 59004.2, 24)]
+		sky_1d = np.r_[
+			100.0 + 3000.0 * np.exp(-0.5 * ((np.arange(24) - 12.0) / 5.0) ** 2),
+			100.0 + 3500.0 * np.exp(-0.5 * ((np.arange(24) - 12.0) / 5.0) ** 2),
+		]
+		# Lateral shift flips between block 0 (+0.55 px) and block 1 (-0.55 px)
+		ds = np.arange(-3, 4, dtype=np.float64)
+		rho_true = np.zeros(NX, dtype=np.float64)
+		rho_true[strap_0] = 0.045
+		eps_true = np.zeros((T, NX), dtype=np.float64)
+		for t in range(T):
+			shift_t = 0.55 if t < 24 else -0.55
+			kt = np.exp(-0.5 * ((ds - shift_t) / 0.85) ** 2)
+			kt /= np.sum(kt)
+			for c0 in strap_0:
+				for ti, d in enumerate(range(-3, 4)):
+					if 0 <= c0 + d < NX:
+						eps_true[t, c0 + d] += kt[ti] * rho_true[c0]
+
+		D_work = sky_1d[:, None, None] * (1.0 + eps_true[:, None, :]) + rng.normal(0.0, 0.8, (T, NY, NX))
+		A_cur = np.repeat(cho_solve(cf, _proj_spline_batch_cpu(By, Bx, np.ones((1, NY, NX)))[0])[None, :], T, axis=0) * sky_1d[:, None]
+		blk_id = np.r_[np.zeros(24, dtype=int), np.ones(24, dtype=int)]
+		eps_hat, sd = fit_convolutional_strap_model(
+			D_work, A_cur, By, Bx, sky_1d, mjd, np.ones(T, dtype=bool),
+			strap_0, w_st, sat_m, on_ccd, None, 0.8, block_id=blk_id,
+		)
+		self.assertFalse(sd['fallback_static'])
+		self.assertGreaterEqual(sd['rank_used'], 1)
+		hi = sky_1d >= sd['hi_cut']
+		max_err_ppt = float(1e3 * np.max(np.abs(eps_hat[hi][:, 17:29] - eps_true[hi][:, 17:29])))
+		self.assertLess(max_err_ppt, 0.3)
+
+		# Dark-sector fallback (C7): low sky (< 100 counts) must trigger static fallback cleanly
+		sky_dark = np.full(T, 30.0, dtype=np.float64)
+		D_dark = sky_dark[:, None, None] * (1.0 + 0.03 * (rho_true[None, None, :] > 0)) + rng.normal(0.0, 0.4, (T, NY, NX))
+		A_dark = np.repeat(cho_solve(cf, _proj_spline_batch_cpu(By, Bx, np.ones((1, NY, NX)))[0])[None, :], T, axis=0) * 30.0
+		eps_d, sd_d = fit_convolutional_strap_model(
+			D_dark, A_dark, By, Bx, sky_dark, mjd, np.ones(T, dtype=bool),
+			strap_0, w_st, sat_m, on_ccd, None, 5.0, block_id=blk_id,
+		)
+		self.assertTrue(sd_d['fallback_static'])
+		self.assertGreater(float(np.median(eps_d[:, strap_0])), 0.015)
+
+	def test_crossfit_glare_flat_t1_t2_and_ghost_suppression(self):
+		"""Verify 3-block T1 recovers static PRNU, 2-block falls back safely to T2, and
+		conservative minmod suppresses single-block flare ghosts below 0.2 sigma_pix."""
+		from scipy.linalg import cho_factor, cho_solve
+		from tessreduce.spline_background import (
+			_proj_spline_batch_cpu,
+			build_separable_2d_spline,
+			fit_crossfit_glare_flat,
+			separable_normal_matrix,
+		)
+
+		rng = np.random.default_rng(3032)
+		NY, NX = 28, 28
+		By, Bx, P_pen = build_separable_2d_spline(NY, NX, knot_step=10.0, lam=25.0)
+		cf = cho_factor(separable_normal_matrix(By, Bx, np.ones((NY, NX)), P_pen), lower=True)
+		a_unit = cho_solve(cf, _proj_spline_batch_cpu(By, Bx, np.ones((1, NY, NX)))[0])
+
+		def _make_3blk(n_blk=3, inject_flare=False):
+			tb = 28
+			T = n_blk * tb
+			mjd = np.concatenate([np.linspace(59000.0 + 4.0 * k, 59001.0 + 4.0 * k, tb) for k in range(n_blk)])
+			one_glare = 100.0 + 6000.0 * np.exp(-0.5 * ((np.arange(tb) - 14.0) / 4.5) ** 2)
+			sky_1d = np.tile(one_glare, n_blk)
+			e_true = rng.normal(0.0, 2.5e-3, (NY, NX))
+			D_work = sky_1d[:, None, None] * (1.0 + e_true[None, :, :]) + rng.normal(0.0, 2.0, (T, NY, NX))
+			if inject_flare:
+				# Bright flare present across high-sky frames of block 0 at (14, 14)
+				hi0 = (np.arange(T) < tb) & (sky_1d >= 2000.0)
+				D_work[hi0, 14, 14] += 250.0
+			A_cur = sky_1d[:, None] * a_unit[None, :]
+			return T, mjd, sky_1d, e_true, D_work, A_cur
+
+		# 2-block -> T2 fallback (min_t1_blocks=3)
+		T2, mjd2, sky2, _, D2, A2 = _make_3blk(n_blk=2)
+		e_map2, _, tier2, fd2 = fit_crossfit_glare_flat(
+			D2, A2, By, Bx, np.zeros((T2, NX)), np.ones((NY, NX), dtype=bool),
+			None, None, mjd2, sky2, np.ones(T2, dtype=bool), 158.4, 2.0, np.zeros((NY, NX)),
+			np.array([], dtype=int), np.zeros((NY, NX), dtype=bool), min_t1_blocks=3,
+		)
+		self.assertIsNone(e_map2)
+		self.assertEqual(tier2, 'T2')
+		self.assertEqual(fd2['n_informative_blocks'], 2)
+
+		# 3-block clean vs single-block flare -> T1, correlated PRNU recovery, ghost <= 0.2 sigma_pix
+		T3, mjd3, sky3, e_true, D3, A3 = _make_3blk(n_blk=3, inject_flare=False)
+		e_clean, bid3, tier3, fd3 = fit_crossfit_glare_flat(
+			D3, A3, By, Bx, np.zeros((T3, NX)), np.ones((NY, NX), dtype=bool),
+			None, None, mjd3, sky3, np.ones(T3, dtype=bool), 158.4, 2.0, np.zeros((NY, NX)),
+			np.array([6, 7], dtype=int), np.zeros((NY, NX), dtype=bool),
+			include_straps=True, strap_demean_col=True, min_t1_blocks=3,
+		)
+		self.assertEqual(tier3, 'T1')
+		self.assertEqual(fd3['n_informative_blocks'], 3)
+		corr = float(np.corrcoef(e_clean[0].ravel(), e_true.ravel())[0, 1])
+		self.assertGreater(corr, 0.85)
+		# Demeaned strap columns have zero median
+		self.assertLess(abs(float(np.median(e_clean[0][:, 6]))), 1e-12)
+
+		# Unmasked 40-sigma flares in block 0 on zero-PRNU pixels: conservative minmod keeps ghost <= 0.2 sigma_pix
+		# (and on nonzero PRNU pixels, suppresses any +19 sigma naive mean ghost to <= |e_true|)
+		D3_z = sky3[:, None, None] + rng.normal(0.0, 2.0, (T3, NY, NX))
+		e_z_clean, _, _, _ = fit_crossfit_glare_flat(
+			D3_z, A3, By, Bx, np.zeros((T3, NX)), np.ones((NY, NX), dtype=bool),
+			None, None, mjd3, sky3, np.ones(T3, dtype=bool), 158.4, 2.0, np.zeros((NY, NX)),
+			np.array([], dtype=int), np.zeros((NY, NX), dtype=bool), min_t1_blocks=3,
+		)
+		D3_zf = D3_z.copy()
+		hi0 = (np.arange(T3) < 28) & (sky3 >= 2000.0)
+		f_pts = [(r, c) for r in (6, 12, 18, 22) for c in (10, 14, 18, 22)]
+		for r0, c0 in f_pts:
+			D3_zf[hi0, r0, c0] += 250.0
+		e_z_flare, _, _, _ = fit_crossfit_glare_flat(
+			D3_zf, A3, By, Bx, np.zeros((T3, NX)), np.ones((NY, NX), dtype=bool),
+			None, None, mjd3, sky3, np.ones(T3, dtype=bool), 158.4, 2.0, np.zeros((NY, NX)),
+			np.array([], dtype=int), np.zeros((NY, NX), dtype=bool), min_t1_blocks=3,
+		)
+		ghost_sigs = []
+		for bk in (1, 2):
+			for r0, c0 in f_pts:
+				de = abs(float(e_z_flare[bk][r0, c0] - e_z_clean[bk][r0, c0]))
+				ghost_sigs.append(de * 6000.0 / np.sqrt(6000.0 / 158.4 + 4.0))
+		self.assertLessEqual(float(np.median(ghost_sigs)), 0.2)
+		self.assertLessEqual(float(np.percentile(ghost_sigs, 95)), 0.35)
+
+	def test_fit_spline_strap_conv_and_glare_flat_options(self):
+		"""End-to-end check of conv_strap=True, glare_flat=False/True, diff=False/True,
+		ref_image, and moving_mask preserving existing diagnostics."""
+		from tessreduce.spline_background import fit_spline_strap_background, physical_strap_columns
+		rng = np.random.default_rng(3033)
+		T, NY, NX = 72, 48, 48
+		col1 = 100
+		s0 = physical_strap_columns(NX, col1, expand=0)
+		mjd = np.concatenate([np.linspace(59000.0 + 3.0 * k, 59000.8 + 3.0 * k, 24) for k in range(3)])
+		sky = np.tile(100.0 + 4500.0 * np.exp(-0.5 * ((np.arange(24) - 12.0) / 5.0) ** 2), 3)
+		flux_raw = sky[:, None, None] + rng.normal(0.0, 0.6, (T, NY, NX))
+		if len(s0):
+			flux_raw[:, :, s0] += 0.04 * sky[:, None, None]
+		eflux = np.full_like(flux_raw, 0.6)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		prf_y, prf_x = np.mgrid[:11, :11]
+		prf_2d = np.exp(-((prf_x - 5.0) ** 2 + (prf_y - 5.0) ** 2) / 2.0)
+		prf_2d /= np.sum(prf_2d)
+		mov = np.zeros((T, NY, NX), dtype=bool)
+		mov[5, 20:23, 20:23] = True
+		ref_im = np.zeros((NY, NX), dtype=np.float64)
+
+		for cs, gf, exp_tier in [(False, False, 'OFF'), (True, False, 'OFF'), (True, True, 'T1')]:
+			out_f, ref_c, bkg, diag = fit_spline_strap_background(
+				flux_raw, eflux, shifts, mjd, 2, None, None, col1, prf_2d,
+				center_xy=None, center_half=0, enable_hunt=True, moving_mask=mov,
+				diff=False, ref_image=ref_im, conv_strap=cs, glare_flat=gf,
+			)
+			self.assertEqual(out_f.shape, (T, NY, NX))
+			self.assertEqual(ref_c.shape, (NY, NX))
+			self.assertEqual(bkg.shape, (T, NY, NX))
+			for key in ('strap_eps_col', 'strap_gamma_t', 'strap_rank', 'strap_fallback_static', 'flat_tier', 'flat_diag'):
+				self.assertIn(key, diag)
+			self.assertEqual(diag['flat_tier'], exp_tier)
+			self.assertTrue(np.all(np.isfinite(out_f)))
+
 
 @unittest.skipUnless(gpu_available(), 'CUDA GPU / CuPy not available on this host')
 class TestGpuKernelParity(unittest.TestCase):

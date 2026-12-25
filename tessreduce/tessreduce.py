@@ -150,7 +150,8 @@ class tessreduce():
 				 shift_method='sep_core',use_error_image=False,prf_path=None,verbose=1,col_offset=0,
 				 bkg_temporal_window=501,ref_ind=None,ref_type='stack',ref_time_window=2,ref_image=None,vector_path=None,refine_shifts=True,
 				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=True,align_max_sources=200,create_lc=True,center_mask=True,timing=False,event_time=None,gpu=False,
-				 bkg_method='default',bkg_knot_step=10.0,bkg_lam=25.0,bkg_min_sky_frac=0.50):
+				 bkg_method='default',bkg_knot_step=10.0,bkg_lam=25.0,bkg_min_sky_frac=0.50,
+				 bkg_conv_strap=True,bkg_glare_flat=False):
 
 		"""
 		Class for extracting reduced TESS photometry around a target coordinate or event. 
@@ -271,6 +272,8 @@ class tessreduce():
 		self._bkg_knot_step = float(bkg_knot_step)
 		self._bkg_lam = float(bkg_lam)
 		self._bkg_min_sky_frac = float(bkg_min_sky_frac)
+		self._bkg_conv_strap = bool(bkg_conv_strap)
+		self._bkg_glare_flat = bool(bkg_glare_flat)
 		self._bkg_gauss_sigma = bkg_gauss_sigma
 		# Gaussian smoothing (px) of the pass-2 background in high scattered-light frames (Earth/Moon angle < 30 deg or
 		# background > 300 counts); None (default) = bkg_gauss_sigma. The former 2 px made the background under masked
