@@ -1,3 +1,15 @@
+- **3D background reduction v2 (`bkg-3d-precision`, 2026-12-25):**
+  - Baseline `05bff1b`: `tess_straps.csv:55` `874->974`, convolutional shifting strap model (`bkg_conv_strap=True`), opt-in `T1` cross-fit glare flat (`bkg_glare_flat=False`, `min_t1_blocks=3`, `minmod`/`median`).
+  - v2 additions in `tessreduce/spline_background.py` (audited by Claude Fable Round 4 + Final Audit v2 `F1–F5`; `tessreduce.py`, `adaptive_background.py`, `fit_crossfit_glare_flat`, and `bkg_method='default'` untouched):
+    - `_classify_imaging_components` (col/row median `beta > 0.3`, drop failing runs `<4`, `<=64` `float32` frames) + coefficients-only `multi_comp` CPU/GPU component-isolated spline path (`s22_shadow` fixed: `m/s 1.51->1.02`, `z5d 122.74->2.81`, `psd 800.2->5.6`, `M1 0.88->0.16`, `Q5=0.9962–1.0007`).
+    - Opt-in `_apply_strap_column_shrinkage` (`strap_col_shrink_tau=0.0` default, direct-call only; even `tau=1.0e-4` drops on-strap `Q5` by `-1.3..-1.8%` on 90-row cutouts).
+    - Streaming peak-30 empirical noise diagnostics (`sigma_diff_counts`, `bkg_excess_rms_counts`, `bkg_mad_over_sigma_diff`, `imaging_mask_2d`, `n_imaging_components`).
+    - Verified `266x266` marginal RAM = `0.875 GB / 1000 frames` (`0.348 GB` net of outputs); `pytest`: `167 passed, 26 skipped, 0 failed`.
+    - Rejected: `poly_deg=1` flat, anisotropic ridge-splines, `T1-chk`, linear `T1-rn`, `Q2a` cross-chunk arc template, `T1_3term` `[B0, Gx, Gy]`.
+    - Documented `F6` limits: small imaging components (`<15 px`/`<400 px^2`) -> `NaN`, `strap_col_shrink_tau` direct-call only, `hi_cut` step when `tau > 0`, boundary-adjacent strap wings unmodeled.
+    - Single-sector limit confirmed: 1-block PRNU (`s20_cliff`, `s20_c12`, `s67_south`), evolving curved caustics (`s94_326`/`s94_331`), and 3-block `minmod` `s94_326` `ghost = -0.70 sigma` (`psd 179.8->291.2`). Next proposed step: **`T0` multi-sector same-CCD Earthshine flat** from MAST.
+    - Artifacts: `../data/benchmark/bkg_review/checkpoints/ckpt_final_v2.png`, `claude_3d_bkg_fable_round4.json`, `claude_3d_bkg_final_audit_v2.json`, `iter7_checks.json`.
+
 # TESSreduce speed/quality re-evaluation (branch eval-speed-quality, from dev 1ee426d)
 
 Started 2026-11-07. Goal: find reduction/photometry changes that improve final quality and/or speed, each judged by

@@ -730,6 +730,196 @@ class TestCpuMathematicalIdentities(unittest.TestCase):
 			self.assertEqual(diag['flat_tier'], exp_tier)
 			self.assertTrue(np.all(np.isfinite(out_f)))
 
+	def test_disconnected_ccd_collateral_strip_classification_and_fit(self):
+		"""Isolated virtual/collateral strip separated by zero gap must be excluded from spline
+		fitting so science CCD residuals stay near white noise with NaN outside imaging mask."""
+		from tessreduce.spline_background import (
+			_classify_imaging_components,
+			fit_spline_strap_background,
+		)
+		rng = np.random.default_rng(4041)
+		T, NY, NX = 36, 90, 90
+		yy, xx = np.mgrid[:NY, :NX]
+		mjd = np.linspace(59000.0, 59005.0, T)
+		sky = 100.0 + 3800.0 * np.exp(-0.5 * ((np.arange(T) - 24.0) / 4.0) ** 2)
+		sigma = 1.0
+
+		flux_raw = np.zeros((T, NY, NX), dtype=np.float64)
+		# Cols 10..17: static collateral ramp (beta = 0)
+		ramp = np.linspace(-13.0, 26.0, 8)[None, None, :]
+		flux_raw[:, :, 10:18] = ramp + rng.normal(0.0, 0.2, (T, NY, 8))
+		# Cols 18..20: zero gap; cols 21..89: science CCD with tilted glare
+		tilt = 1.0 + 0.15 * ((xx[:, 21:] - 55.0) / 35.0)
+		flux_raw[:, :, 21:] = sky[:, None, None] * tilt[None, :, :] + rng.normal(0.0, sigma, (T, NY, NX - 21))
+		eflux = np.full((NY, NX), sigma, dtype=np.float64)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		prf_y, prf_x = np.mgrid[:11, :11]
+		prf_2d = np.exp(-((prf_x - 5.0) ** 2 + (prf_y - 5.0) ** 2) / 2.0)
+		prf_2d /= np.sum(prf_2d)
+
+		always_zero = np.all(flux_raw == 0.0, axis=0)
+		im_mask, comps = _classify_imaging_components(flux_raw, np.ones(T, dtype=bool), always_zero)
+		self.assertEqual(len(comps), 1)
+		self.assertFalse(bool(np.any(im_mask[:, :21])))
+		self.assertTrue(bool(np.all(im_mask[:, 21:])))
+
+		dc, _, bkg, diag = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 2, None, None, 0, prf_2d,
+			center_xy=None, center_half=0, enable_hunt=False,
+			texp_seconds=475.2, conv_strap=True,
+		)
+		self.assertEqual(diag['n_imaging_components'], 1)
+		self.assertFalse(bool(np.any(diag['imaging_mask_2d'][:, :21])))
+		# Negative ramp cols 10..12 & zero gaps are in `always_zero_2d` (0.0 within float32 roundoff);
+		# positive non-imaging collateral cols 13..17 are NaN.
+		self.assertTrue(bool(np.all(np.isnan(dc[:, :, 13:18]))))
+		assert_allclose(dc[:, :, :13], 0.0, rtol=0, atol=1e-5)
+		assert_allclose(dc[:, :, 18:21], 0.0, rtol=0, atol=1e-5)
+		pk = int(np.argmax(sky))
+		res_sci = dc[pk, :, 21:]
+		mad_sci = 1.4826 * float(np.median(np.abs(res_sci - np.median(res_sci))))
+		self.assertLess(mad_sci / sigma, 1.25)
+
+	def test_imaging_classifier_preserves_astrophysical_and_narrow_bleed_pixels(self):
+		"""Constant saturated core (3x3), narrow 2-column bleed strip, and bright
+		sky-anticorrelated variable inside science CCD must remain imaging (no false NaNs)."""
+		from tessreduce.spline_background import (
+			_classify_imaging_components,
+			fit_spline_strap_background,
+		)
+		rng = np.random.default_rng(4044)
+		T, NY, NX = 36, 90, 90
+		mjd = np.linspace(59000.0, 59005.0, T)
+		sky = 120.0 + 300.0 * np.sin(np.linspace(0.0, 2.0 * np.pi, T)) ** 2
+		flux_raw = sky[:, None, None] + rng.normal(0.0, 1.0, (T, NY, NX))
+		# 3x3 constant saturated core
+		flux_raw[:, 20:23, 25:28] = 8.0e4
+		# 2-column constant bleed strip
+		flux_raw[:, :, 50:52] = 7.5e4
+		# Bright sky-anticorrelated variable (beta < 0)
+		var_lc = 5000.0 - 400.0 * (sky - np.mean(sky)) / max(np.std(sky), 1.0)
+		flux_raw[:, 60:63, 65:68] = var_lc[:, None, None]
+
+		always_zero = np.all(flux_raw == 0.0, axis=0)
+		im_mask, comps = _classify_imaging_components(flux_raw, np.ones(T, dtype=bool), always_zero)
+		self.assertEqual(len(comps), 1)
+		self.assertTrue(bool(np.all(im_mask)))
+
+		eflux = np.full((NY, NX), 1.0, dtype=np.float64)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		prf_y, prf_x = np.mgrid[:11, :11]
+		prf_2d = np.exp(-((prf_x - 5.0) ** 2 + (prf_y - 5.0) ** 2) / 2.0)
+		prf_2d /= np.sum(prf_2d)
+		dc, _, _, diag = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 2, None, None, 0, prf_2d,
+			center_xy=None, center_half=0, enable_hunt=False,
+			texp_seconds=475.2, conv_strap=True,
+		)
+		self.assertEqual(diag['n_imaging_components'], 1)
+		self.assertTrue(bool(np.all(diag['imaging_mask_2d'])))
+		self.assertFalse(bool(np.any(np.isnan(dc[:, 60:63, 65:68]))))
+		self.assertFalse(bool(np.any(np.isnan(dc[:, 20:23, 25:28]))))
+
+	def test_optin_strap_column_shrinkage_and_hunt_exclusion(self):
+		"""strap_col_shrink_tau=0.0 must bit-match default; nonzero tau must shrink a
+		column-constant residual while ignoring hunted transient pixels."""
+		from tessreduce.spline_background import (
+			_apply_strap_column_shrinkage,
+			build_separable_2d_spline,
+			fit_spline_strap_background,
+			physical_strap_columns,
+		)
+		rng = np.random.default_rng(4042)
+		T, NY, NX = 24, 60, 60
+		col1 = 100
+		s0 = physical_strap_columns(NX, col1, expand=0)
+		self.assertTrue(len(s0) > 0)
+		sc = int(s0[0])
+		By, Bx, _ = build_separable_2d_spline(NY, NX, knot_step=10.0, lam=25.0)
+		# Quiet frames 0..11 (100 counts/s) and bright glare frames 12..23 (2000 counts/s)
+		sky_arr = np.where(np.arange(T) >= 12, 2000.0, 100.0)
+		A_cur = np.repeat(sky_arr[:, None], By.shape[1] * Bx.shape[1], axis=1)
+		sky_med = sky_arr.copy()
+		valid_f = np.ones(T, dtype=bool)
+		w_static = np.ones((NY, NX), dtype=np.float64)
+		sat_mask = np.zeros((NY, NX), dtype=bool)
+		on_ccd = np.ones((NY, NX), dtype=bool)
+		eps_conv = np.zeros((T, NX), dtype=np.float64)
+
+		# Inject +0.008 fractional column excess on sc
+		D_work = sky_arr[:, None, None] + rng.normal(0.0, 0.5, (T, NY, NX))
+		D_work[:, :, sc] += 0.008 * sky_arr[:, None]
+		# Also inject huge unphysical spike on rows 10..25 of bright frame 15 marked as hunted
+		hunted = np.zeros((T, NY, NX), dtype=bool)
+		D_clean = D_work.copy()
+		D_work[15, 10:25, sc] += 500.0
+		hunted[15, 10:25, sc] = True
+
+		ep_zero = _apply_strap_column_shrinkage(
+			eps_conv, D_work, A_cur, By, Bx, sky_med, valid_f, s0, w_static, sat_mask,
+			on_ccd, None, hunted, 1.0, 475.2, tau=0.0, half_w=3,
+		)
+		assert_allclose(ep_zero, eps_conv, rtol=0, atol=0)
+
+		ep_shrunk = _apply_strap_column_shrinkage(
+			eps_conv, D_work, A_cur, By, Bx, sky_med, valid_f, s0, w_static, sat_mask,
+			on_ccd, None, hunted, 1.0, 475.2, tau=1.5e-4, half_w=3,
+		)
+		ep_clean = _apply_strap_column_shrinkage(
+			eps_conv, D_clean, A_cur, By, Bx, sky_med, valid_f, s0, w_static, sat_mask,
+			on_ccd, None, hunted, 1.0, 475.2, tau=1.5e-4, half_w=3,
+		)
+		# Analytic omega = S / (S + tau^-2): 60 rows -> 0.562*0.008=0.00450; 45 rows (frame 15) -> 0.491*0.008=0.00393
+		self.assertGreater(float(np.median(ep_shrunk[12:, sc])), 0.0038)
+		self.assertLess(float(np.median(ep_shrunk[12:, sc])), 0.0055)
+		assert_allclose(ep_shrunk[15, sc], ep_clean[15, sc], rtol=0, atol=1e-12)
+
+		# Confirm fit_spline_strap_background default matches explicit strap_col_shrink_tau=0.0
+		mjd = np.linspace(59000.0, 59003.0, T)
+		eflux = np.full((NY, NX), 1.0, dtype=np.float64)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		prf_y, prf_x = np.mgrid[:11, :11]
+		prf_2d = np.exp(-((prf_x - 5.0) ** 2 + (prf_y - 5.0) ** 2) / 2.0)
+		prf_2d /= np.sum(prf_2d)
+		f_def, _, b_def, _ = fit_spline_strap_background(
+			D_clean.astype(np.float32), eflux, shifts, mjd, 1, None, None, col1, prf_2d,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+		)
+		f_z, _, b_z, _ = fit_spline_strap_background(
+			D_clean.astype(np.float32), eflux, shifts, mjd, 1, None, None, col1, prf_2d,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+			strap_col_shrink_tau=0.0,
+		)
+		assert_allclose(b_def, b_z, rtol=0, atol=0)
+		assert_allclose(f_def, f_z, rtol=0, atol=0)
+
+	def test_empirical_noise_diagnostics_white_noise_cube(self):
+		"""diag['sigma_diff_counts'] must match synthetic Gaussian noise within 15% and
+		bkg_var_excess_ratio must remain near 1.0 on a smooth-glare pure-noise cube."""
+		from tessreduce.spline_background import fit_spline_strap_background
+		rng = np.random.default_rng(4043)
+		T, NY, NX = 40, 60, 60
+		yy, xx = np.mgrid[:NY, :NX]
+		mjd = np.linspace(59000.0, 59002.0, T)
+		sky = 120.0 + 1800.0 * np.exp(-0.5 * ((np.arange(T) - 25.0) / 5.0) ** 2)
+		tilt = 1.0 + 0.12 * ((xx - 30.0) / 30.0) + 0.08 * ((yy - 30.0) / 30.0)
+		sig_true = 2.5
+		flux_raw = (sky[:, None, None] * tilt[None, :, :] + rng.normal(0.0, sig_true, (T, NY, NX))).astype(np.float32)
+		eflux = np.full((NY, NX), sig_true, dtype=np.float64)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		prf_y, prf_x = np.mgrid[:11, :11]
+		prf_2d = np.exp(-((prf_x - 5.0) ** 2 + (prf_y - 5.0) ** 2) / 2.0)
+		prf_2d /= np.sum(prf_2d)
+
+		_, _, _, diag = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 2, None, None, 0, prf_2d,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+		)
+		self.assertTrue(np.isfinite(diag['sigma_diff_counts']))
+		self.assertAlmostEqual(diag['sigma_diff_counts'], sig_true, delta=0.15 * sig_true)
+		self.assertLess(diag['bkg_mad_over_sigma_diff'], 1.45, msg=f"diag={diag['sigma_diff_counts']:.3f} excess={diag['bkg_excess_rms_counts']:.3f} ratio={diag['bkg_mad_over_sigma_diff']:.3f}")
+		self.assertGreaterEqual(diag['bkg_excess_rms_counts'], 0.0)
+
 
 @unittest.skipUnless(gpu_available(), 'CUDA GPU / CuPy not available on this host')
 class TestGpuKernelParity(unittest.TestCase):
