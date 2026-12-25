@@ -1,0 +1,313 @@
+import os
+import unittest
+
+import numpy as np
+from numpy.testing import assert_allclose
+
+import tessreduce as tr
+from tessreduce.spline_background import (
+	_apply_one_radon_jackknife,
+	_canon_radon_angle,
+	_fit_strap_row_jackknife_huber,
+	fit_spline_strap_background,
+	fit_stage2_outward_arc_v3,
+	fit_stage2_radon_curv_jackknife,
+	physical_strap_columns,
+)
+
+
+def _gauss_prf9(sigma=0.85):
+	yy, xx = np.mgrid[-4:5, -4:5].astype(np.float64)
+	p = np.exp(-0.5 * (xx * xx + yy * yy) / (sigma ** 2))
+	return p / np.sum(p)
+
+
+def _bare_ann_frac(prf9, tar_ap=3.0, sky_in=5.0, sky_out=9.0):
+	img = np.zeros((25, 25), dtype=np.float64)
+	img[8:17, 8:17] = prf9
+	ry, rx = np.ogrid[:25, :25]
+	rr2 = (ry - 12) ** 2 + (rx - 12) ** 2
+	ap = rr2 <= tar_ap ** 2
+	ann = (rr2 >= sky_in ** 2) & (rr2 <= sky_out ** 2)
+	bg = float(np.median(img[ann]))
+	return float(np.sum(img[ap]) - int(np.sum(ap)) * bg)
+
+
+def _q5_prf_and_ann(R_inj, R_base, prf9, bare_ann, sy, sx, frames, amp, tar_ap=3.0, sky_in=5.0, sky_out=9.0):
+	ny, nx = R_inj.shape[1], R_inj.shape[2]
+	ry, rx = np.ogrid[:ny, :nx]
+	rr2 = (ry - sy) ** 2 + (rx - sx) ** 2
+	ap = rr2 <= tar_ap ** 2
+	ann = (rr2 >= sky_in ** 2) & (rr2 <= sky_out ** 2)
+	p11 = np.zeros((11, 11), dtype=np.float64)
+	p11[1:10, 1:10] = prf9
+	A = np.column_stack([p11.ravel(), np.ones(121, dtype=np.float64)])
+	pinv0 = np.linalg.pinv(A)[0]
+	prfs, anns = [], []
+	for t in frames:
+		diff = R_inj[t] - R_base[t]
+		ann_v = diff[ann]
+		ann_v = ann_v[np.isfinite(ann_v)]
+		sky_bg = float(np.median(ann_v)) if len(ann_v) > 0 else 0.0
+		anns.append((float(np.nansum(diff[ap])) - int(np.sum(ap & np.isfinite(diff))) * sky_bg) / (amp * bare_ann))
+		stamp = diff[sy - 5:sy + 6, sx - 5:sx + 6].ravel()
+		prfs.append(float(pinv0 @ stamp) / amp)
+	return float(np.median(prfs)), float(np.median(anns))
+
+
+def _make_caustic_cube(seed=7123):
+	rng = np.random.default_rng(seed)
+	T, ny, nx = 24, 90, 90
+	yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+	th = np.radians(32.0)
+	v = -(xx - 45.0) * np.sin(th) + (yy - 45.0) * np.cos(th)
+	u = (xx - 45.0) * np.cos(th) + (yy - 45.0) * np.sin(th) + 0.004 * v * v
+	ray = 18.0 * np.exp(-0.5 * ((u - 2.0) / 1.4) ** 2) + 6.0 * np.cos(2.0 * np.pi * u / 7.5)
+	amp_t = 0.6 + 0.04 * np.arange(T, dtype=np.float64)
+	bkg_true = amp_t[:, None, None] * ray[None, :, :]
+	sig = 1.5
+	noise = rng.normal(0.0, sig, (T, ny, nx))
+	R_clean = bkg_true + noise
+
+	prf = _gauss_prf9(0.85)
+	R_st = R_clean.copy()
+	R_st[:, 40:49, 40:49] += 200.0 * prf[None, :, :]
+	R_fl = R_clean.copy()
+	R_fl[10:13, 26:35, 58:67] += 120.0 * prf[None, :, :]
+	R_null = rng.normal(0.0, sig, (T, ny, nx))
+
+	sig2 = np.full((T, ny, nx), sig * sig, dtype=np.float64)
+	bad = np.zeros((T, ny, nx), dtype=bool)
+	ok = np.ones((ny, nx), dtype=bool)
+	ok[:2, :] = False
+	ok[-2:, :] = False
+	ok[:, :2] = False
+	ok[:, -2:] = False
+	frames = np.arange(T, dtype=np.int64)
+	return R_clean, R_st, R_fl, R_null, bkg_true, noise, prf, sig2, bad, ok, frames
+
+
+class TestSplineTwoStage(unittest.TestCase):
+
+	def test_editable_source_import(self):
+		repo_pkg = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'tessreduce'))
+		self.assertTrue(os.path.abspath(tr.__file__).startswith(repo_pkg))
+
+	def test_strap_row_jackknife_huber_recovers_and_preserves_star(self):
+		rng = np.random.default_rng(1201)
+		T, ny, nx = 24, 64, 64
+		sky = np.concatenate([np.full(8, 80.0), np.linspace(300.0, 900.0, 16)])
+		strap_3 = np.array([29, 30, 31, 32, 33], dtype=np.int64)
+		B_base = np.broadcast_to(sky[:, None, None], (T, ny, nx)).copy()
+		true_eps = np.zeros((T, nx), dtype=np.float64)
+		true_eps[8:, 31] = 0.035 * np.linspace(0.7, 1.3, 16)
+		noise = rng.normal(0.0, 1.2, (T, ny, nx))
+		D_work = B_base * (1.0 + true_eps[:, None, :]) + noise
+		prf = _gauss_prf9(0.85)
+		D_inj = D_work.copy()
+		D_inj[:, 28:37, 27:36] += 200.0 * prf[None, :, :]
+
+		on_ccd = np.ones((ny, nx), dtype=bool)
+		sat = np.zeros((ny, nx), dtype=bool)
+		w_st = np.ones((ny, nx), dtype=np.float64)
+		valid_f = np.ones(T, dtype=bool)
+		q_idx = np.arange(8, dtype=np.int64)
+
+		B_jk, d_jk = _fit_strap_row_jackknife_huber(
+			D_work, B_base, sky, q_idx, valid_f, strap_3, w_st, on_ccd, sat, None, 475.2, 1.2, r_h=4
+		)
+		B_jk_i, _ = _fit_strap_row_jackknife_huber(
+			D_inj, B_base, sky, q_idx, valid_f, strap_3, w_st, on_ccd, sat, None, 475.2, 1.2, r_h=4
+		)
+		self.assertNotEqual(d_jk['K_s'], 0)
+		rms0 = float(np.sqrt(np.mean((D_work[8:, :, 31] - B_base[8:, :, 31]) ** 2)))
+		rms1 = float(np.sqrt(np.mean((D_work[8:, :, 31] - B_base[8:, :, 31] - B_jk[8:, :, 31]) ** 2)))
+		self.assertLess(rms1, 0.25 * rms0)
+
+		bare_ann = _bare_ann_frac(prf)
+		qp, _ = _q5_prf_and_ann(D_inj - B_jk_i, D_work - B_jk, prf, bare_ann, 32, 31, np.arange(8, T), 200.0)
+		self.assertGreaterEqual(qp, 0.985)
+		self.assertLessEqual(qp, 1.015)
+
+		D_null = B_base + rng.normal(0.0, 1.2, (T, ny, nx))
+		B_null, d_null = _fit_strap_row_jackknife_huber(
+			D_null, B_base, sky, q_idx, valid_f, strap_3, w_st, on_ccd, sat, None, 475.2, 1.2, r_h=4
+		)
+		self.assertEqual(d_null['K_s'], 0)
+		assert_allclose(B_null, 0.0, atol=0.0)
+
+	def test_stage2_radon_curv_synthetic_and_null(self):
+		R_clean, R_st, R_fl, R_null, bkg_true, noise, prf, sig2, bad, ok, frames = _make_caustic_cube()
+		# Add a second intersecting wave and a 3000-sigma off-edge bleed to verify bounded Tukey immunity.
+		yy, xx = np.mgrid[:90, :90].astype(np.float64)
+		th2 = np.radians(74.0)
+		u2 = (xx - 45.0) * np.cos(th2) + (yy - 45.0) * np.sin(th2)
+		wave2 = 10.0 * np.cos(2.0 * np.pi * u2 / 11.0)
+		amp_t = 0.6 + 0.04 * np.arange(len(frames), dtype=np.float64)
+		w2_3d = amp_t[:, None, None] * wave2[None, :, :]
+		bkg_tot = bkg_true + w2_3d
+		R_clean = R_clean + w2_3d
+		R_st = R_st + w2_3d
+		R_fl = R_fl + w2_3d
+		for arr in (R_clean, R_st, R_fl):
+			arr[:, 72:88, 14:24] += 4500.0
+		eval_ok = ok.copy()
+		eval_ok[70:90, 12:26] = False
+		mjd = 60000.0 + 0.0055 * np.arange(len(frames), dtype=np.float64)
+		bare_ann = _bare_ann_frac(prf)
+
+		B_c, m_c = fit_stage2_radon_curv_jackknife(R_clean, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0)
+		B_st, _ = fit_stage2_radon_curv_jackknife(R_st, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0)
+		B_fl, _ = fit_stage2_radon_curv_jackknife(R_fl, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0)
+		B_nu, m_nu = fit_stage2_radon_curv_jackknife(R_null, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0)
+
+		self.assertGreaterEqual(m_c['min_d2'], 25.0)
+		self.assertGreater(m_c['n_active_frames'], 0)
+		self.assertGreaterEqual(m_c['n_modes_total'], len(frames))
+		rms0 = float(np.sqrt(np.mean(bkg_tot[:, eval_ok] ** 2)))
+		rms1 = float(np.sqrt(np.mean(((R_clean - B_c)[:, eval_ok] - noise[:, eval_ok]) ** 2)))
+		self.assertLess(rms1, 0.55 * rms0)
+
+		qp_st, qa_st = _q5_prf_and_ann(R_st - B_st, R_clean - B_c, prf, bare_ann, 44, 44, frames, 200.0)
+		qp_fl, qa_fl = _q5_prf_and_ann(R_fl - B_fl, R_clean - B_c, prf, bare_ann, 30, 62, [10, 11, 12], 120.0)
+		for v in (qp_st, qa_st, qp_fl, qa_fl):
+			self.assertGreaterEqual(v, 0.985)
+			self.assertLessEqual(v, 1.015)
+
+		self.assertEqual(m_nu['n_active_frames'], 0)
+		assert_allclose(B_nu, 0.0, atol=0.0)
+
+		# Curvature-sign preservation across canonical [0, 180) wrapping
+		dc, kc = _canon_radon_angle(-2.0, 0.012)
+		self.assertAlmostEqual(dc, 178.0, places=9)
+		self.assertAlmostEqual(kc, -0.012, places=9)
+		sf = np.sqrt(sig2[:2])
+		ok2 = np.broadcast_to(ok[None, :, :], R_clean[:2].shape).copy()
+		dw = ok.astype(np.float64)
+		p_neg, _ = _apply_one_radon_jackknife(R_clean[:2], sf, ok2, dw, np.radians(-2.0), 0.012, r_h=5.0, r_max=18.0, min_donors=10)
+		p_can, _ = _apply_one_radon_jackknife(R_clean[:2], sf, ok2, dw, np.radians(dc), kc, r_h=5.0, r_max=18.0, min_donors=10)
+		assert_allclose(p_neg, p_can, atol=1e-10)
+
+	def test_stage2_outward_v3_synthetic_and_null(self):
+		R_clean, R_st, R_fl, R_null, bkg_true, noise, prf, sig2, bad, ok, frames = _make_caustic_cube()
+		bare_ann = _bare_ann_frac(prf)
+		sat = np.zeros_like(ok)
+		ws = ok.astype(np.float64)
+
+		B_c, m_c = fit_stage2_outward_arc_v3(R_clean, sig2, bad, ok, sat, ws, ok, frames, r_h=4, n_jobs=2)
+		B_st, _ = fit_stage2_outward_arc_v3(R_st, sig2, bad, ok, sat, ws, ok, frames, r_h=4, n_jobs=2)
+		B_fl, _ = fit_stage2_outward_arc_v3(R_fl, sig2, bad, ok, sat, ws, ok, frames, r_h=4, n_jobs=2)
+		B_nu, m_nu = fit_stage2_outward_arc_v3(R_null, sig2, bad, ok, sat, ws, ok, frames, r_h=4, n_jobs=2)
+
+		self.assertGreaterEqual(m_c['min_d2'], 16.0)
+		rms0 = float(np.sqrt(np.mean(bkg_true[:, ok] ** 2)))
+		rms1 = float(np.sqrt(np.mean(((R_clean - B_c)[:, ok] - noise[:, ok]) ** 2)))
+		self.assertLess(rms1, 0.45 * rms0)
+
+		qp_st, qa_st = _q5_prf_and_ann(R_st - B_st, R_clean - B_c, prf, bare_ann, 44, 44, frames, 200.0)
+		qp_fl, qa_fl = _q5_prf_and_ann(R_fl - B_fl, R_clean - B_c, prf, bare_ann, 30, 62, [10, 11, 12], 120.0)
+		for v in (qp_st, qa_st, qp_fl, qa_fl):
+			self.assertGreaterEqual(v, 0.985)
+			self.assertLessEqual(v, 1.015)
+
+		self.assertEqual(m_nu['active_halves'], 0)
+		assert_allclose(B_nu, 0.0, atol=0.0)
+
+	def test_prnu_flat_hook_removes_glare_and_nan_safe(self):
+		rng = np.random.default_rng(4242)
+		T, ny, nx = 24, 48, 48
+		sky = np.concatenate([np.full(12, 100.0), np.full(12, 1100.0)])
+		pf_true = rng.uniform(-0.025, 0.025, (ny, nx))
+		pf_in = pf_true.copy()
+		pf_in[5, 5] = np.nan
+		flux_raw = sky[:, None, None] * (1.0 + pf_true[None, :, :]) + rng.normal(0.0, 0.8, (T, ny, nx))
+		prf = _gauss_prf9(0.85)
+		flux_raw[:, 20:29, 20:29] += 200.0 * prf[None, :, :]
+		eflux = np.full((ny, nx), 0.8, dtype=np.float64)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		mjd = np.linspace(60000.0, 60004.0, T)
+
+		diff_no, _, _, d_no = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 2, None, None, 0, None,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+			stage2_refine=False, prnu_flat=None,
+		)
+		diff_pf, _, bkg_pf, d_pf = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 2, None, None, 0, None,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+			stage2_refine=False, prnu_flat=pf_in,
+		)
+		self.assertFalse(d_no['prnu_flat_applied'])
+		self.assertTrue(d_pf['prnu_flat_applied'])
+		self.assertTrue(np.isfinite(bkg_pf[15, 5, 5]))
+		sky_m = np.ones((ny, nx), dtype=bool)
+		sky_m[18:31, 18:31] = False
+		sky_m[5, 5] = False
+		r0 = float(np.sqrt(np.mean(diff_no[12:, sky_m] ** 2)))
+		r1 = float(np.sqrt(np.mean(diff_pf[12:, sky_m] ** 2)))
+		self.assertLess(r1, 0.25 * r0)
+
+	def test_fit_spline_strap_background_twostage_api(self):
+		rng = np.random.default_rng(5151)
+		T, ny, nx = 20, 48, 48
+		flux_raw = 100.0 + rng.normal(0.0, 1.0, (T, ny, nx))
+		flux_raw[:, :, :4] = 0.0
+		raw_nan = np.zeros((T, ny, nx), dtype=bool)
+		raw_nan[6, 20, 22] = True
+		flux_raw[6, 20, 22] = 0.0
+		eflux = np.full((ny, nx), 1.0, dtype=np.float64)
+		eflux[:, :4] = np.nan
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		mjd = np.linspace(60000.0, 60002.0, T)
+		scols = physical_strap_columns(nx, 100, expand=0)
+		if len(scols):
+			flux_raw[:, :, scols] += 2.0
+
+		for diff_flag, mode, exp_en in ((True, 'radon', True), (True, 'radon_v3', True), (True, 'none', False), (False, 'radon', False)):
+			out, _, bkg, diag = fit_spline_strap_background(
+				flux_raw, eflux, shifts, mjd, 1, None, None, 100, None,
+				center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+				diff=diff_flag, stage2_mode=mode, raw_nan_mask=raw_nan,
+			)
+			self.assertIn('strap_jackknife_diag', diag)
+			self.assertIn('stage2_diag', diag)
+			self.assertIn('prnu_flat_applied', diag)
+			self.assertEqual(diag['stage2_diag']['enabled'], exp_en)
+			self.assertTrue(np.all(bkg[:, :, :4] == 0.0))
+			self.assertTrue(np.isnan(out[6, 20, 22]))
+
+		# Default stage2_mode is 'radon' and invalid modes/shapes fail fast
+		_, _, _, d_def = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 1, None, None, 100, None,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+		)
+		self.assertEqual(d_def['stage2_diag']['mode'], 'radon')
+		with self.assertRaises(ValueError):
+			tr.tessreduce(reduce=False, bkg_method='spline', bkg_stage2_mode='invalid')
+		with self.assertRaises(ValueError):
+			fit_spline_strap_background(
+				flux_raw, eflux, shifts, mjd, 1, None, None, 100, None,
+				prnu_flat=np.zeros((10, 10)),
+			)
+
+	def test_stage2_disabled_on_multi_comp(self):
+		rng = np.random.default_rng(6262)
+		T, ny, nx = 20, 64, 64
+		sky = np.linspace(100.0, 600.0, T)
+		flux_raw = np.zeros((T, ny, nx), dtype=np.float64)
+		flux_raw[:, :, 0:24] = sky[:, None, None] + rng.normal(0.0, 1.0, (T, ny, 24))
+		flux_raw[:, :, 34:] = 1.2 * sky[:, None, None] + rng.normal(0.0, 1.0, (T, ny, nx - 34))
+		eflux = np.full((ny, nx), 1.0, dtype=np.float64)
+		eflux[:, 24:34] = np.nan
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		mjd = np.linspace(60000.0, 60003.0, T)
+		_, _, _, diag = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 2, None, None, 0, None,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+		)
+		self.assertGreater(diag['n_imaging_components'], 1)
+		self.assertFalse(diag['stage2_diag']['enabled'])
+
+
+if __name__ == '__main__':
+	unittest.main()

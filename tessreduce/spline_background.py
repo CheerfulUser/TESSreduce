@@ -1,3 +1,4 @@
+from functools import lru_cache
 import os
 import time
 import warnings
@@ -5,6 +6,7 @@ import warnings
 from joblib import Parallel, delayed
 import numpy as np
 import pandas as pd
+from scipy.fft import irfft2 as sp_irfft2, next_fast_len, rfft2 as sp_rfft2
 from scipy.interpolate import BSpline
 from scipy.linalg import cho_factor, cho_solve
 from scipy.ndimage import (
@@ -1595,6 +1597,1037 @@ def _solve_component_splines_batch(
 	return B_out, A_news
 
 
+def _huber_loss(r, c=2.5):
+	"""Elementwise Huber loss."""
+	a = np.abs(r)
+	return np.where(a <= c, 0.5 * a * a, c * (a - 0.5 * c))
+
+
+def _tukey_weights(r_norm, c=4.685):
+	"""Redescending Tukey biweight (exact zero for |r_norm| >= c)."""
+	u = r_norm / c
+	return np.where(np.abs(u) < 1.0, (1.0 - u * u) ** 2, 0.0)
+
+
+def _tukey_loss(r_norm, c=4.685):
+	"""Bounded Tukey biweight loss (saturated at 1.0 for |r_norm| >= c)."""
+	u = np.abs(r_norm) / float(c)
+	return np.where(u < 1.0, 1.0 - (1.0 - u * u) ** 3, 1.0)
+
+
+def _weighted_median_rows(vals, weights):
+	"""Row-wise weighted median along axis=1."""
+	order = np.argsort(vals, axis=1)
+	vs = np.take_along_axis(vals, order, axis=1)
+	ws = np.take_along_axis(weights, order, axis=1)
+	cs = np.cumsum(ws, axis=1)
+	half = 0.5 * cs[:, -1:]
+	idx = np.argmax(cs >= half, axis=1)
+	return vs[np.arange(vals.shape[0]), idx]
+
+
+def _fit_strap_row_jackknife_huber(
+	D_work,
+	B_base,
+	sky_med,
+	q_idx,
+	valid_f,
+	strap_3,
+	w_static,
+	on_ccd_ref,
+	sat_mask,
+	dyn_bad_3d,
+	t_exp_eff,
+	sigma_q,
+	r_h=4,
+	huber_c=2.5,
+	min_donors=8,
+):
+	"""Vectorized O(ny) leave-|y'-y|<r_h-out Huber slope refinement on detector strap columns."""
+	T, ny, nx = B_base.shape
+	B_out = np.zeros((T, ny, nx), dtype=np.float64)
+	if len(strap_3) == 0 or not np.any(valid_f):
+		return B_out, dict(n_strap_cols=int(len(strap_3)), n_active_frames=0, K_s=0)
+
+	sky_q = float(np.nanmedian(sky_med[q_idx])) if len(q_idx) > 0 else float(np.nanmedian(sky_med[valid_f]))
+	if not np.isfinite(sky_q):
+		sky_q = 0.0
+	hi_thresh = max(50.0, 1.5 * max(sky_q, 0.0))
+	frames = np.flatnonzero(valid_f & np.isfinite(sky_med) & (sky_med > hi_thresh))
+	if len(frames) < 3:
+		return B_out, dict(n_strap_cols=int(len(strap_3)), n_active_frames=int(len(frames)), K_s=0)
+
+	sc = np.asarray(strap_3, dtype=np.int64)
+	nt = len(frames)
+	nc = len(sc)
+	inv_texp = 1.0 / max(float(t_exp_eff), 1.0)
+	sig_q2 = float(sigma_q) ** 2
+
+	B_sc = np.maximum(np.nan_to_num(np.asarray(B_base[frames][:, :, sc], dtype=np.float64), nan=0.0), 0.0)
+	D_sc = np.asarray(D_work[frames][:, :, sc], dtype=np.float64)
+	R_sc_raw = D_sc - B_sc
+	bad_dyn = dyn_bad_3d[frames][:, :, sc] if dyn_bad_3d is not None else None
+	base_ok = on_ccd_ref[:, sc] & (~sat_mask[:, sc])
+	ws_c = w_static[:, sc]
+	ok_sc = base_ok[None, :, :] & np.isfinite(R_sc_raw) & (B_sc > 50.0)
+	if bad_dyn is not None:
+		ok_sc &= ~bad_dyn
+	R_sc = np.where(ok_sc, R_sc_raw, 0.0)
+	s2_sc = np.maximum(B_sc * inv_texp + sig_q2, 0.25)
+	sig_sc = np.sqrt(s2_sc)
+	w_sc = np.where(ok_sc & (ws_c[None, :, :] > 0.25), ws_c[None, :, :] / s2_sc, 0.0)
+
+	good_tc = np.sum(w_sc > 0, axis=1, keepdims=True) >= int(min_donors)
+	w_sc = np.where(good_tc, w_sc, 0.0)
+	if not np.any(w_sc > 0):
+		return B_out, dict(n_strap_cols=int(nc), n_active_frames=int(nt), K_s=0)
+
+	yy = np.arange(ny, dtype=np.int64)
+	y_lo = np.maximum(0, yy - int(r_h) + 1)
+	y_hi = np.minimum(ny, yy + int(r_h))
+
+	def _jackknife_slope(wt_arr):
+		num_i = wt_arr * B_sc * R_sc
+		den_i = wt_arr * B_sc * B_sc
+		cnt_i = (wt_arr > 0.0).astype(np.int64)
+		cs_n = np.concatenate([np.zeros((nt, 1, nc), dtype=np.float64), np.cumsum(num_i, axis=1)], axis=1)
+		cs_d = np.concatenate([np.zeros((nt, 1, nc), dtype=np.float64), np.cumsum(den_i, axis=1)], axis=1)
+		cs_c = np.concatenate([np.zeros((nt, 1, nc), dtype=np.int64), np.cumsum(cnt_i, axis=1)], axis=1)
+		num_ex = cs_n[:, -1:, :] - (cs_n[:, y_hi, :] - cs_n[:, y_lo, :])
+		den_ex = cs_d[:, -1:, :] - (cs_d[:, y_hi, :] - cs_d[:, y_lo, :])
+		cnt_ex = cs_c[:, -1:, :] - (cs_c[:, y_hi, :] - cs_c[:, y_lo, :])
+		return np.where((cnt_ex >= int(min_donors)) & (den_ex > 1e-12), num_ex / np.maximum(den_ex, 1e-12), 0.0)
+
+	rb = np.where(ok_sc & (ws_c[None, :, :] > 0.25), R_sc / np.maximum(B_sc, 1.0), np.nan)
+	with warnings.catch_warnings():
+		warnings.simplefilter('ignore', RuntimeWarning)
+		col_med = np.nanmedian(rb, axis=1, keepdims=True)
+	col_med = np.where(np.isfinite(col_med), col_med, 0.0)
+
+	eps_cur = np.broadcast_to(col_med, (nt, ny, nc)).copy()
+	for _ in range(2):
+		hw = np.minimum(1.0, (huber_c * sig_sc) / np.maximum(np.abs(R_sc - eps_cur * B_sc), 1e-6))
+		eps_cur = np.clip(_jackknife_slope(w_sc * hw), -0.25, 0.25)
+	eps_raw = eps_cur
+
+	eval_m = ok_sc & (ws_c[None, :, :] > 0.35) & good_tc
+	if not np.any(eval_m):
+		return B_out, dict(n_strap_cols=int(nc), n_active_frames=int(nt), K_s=0)
+
+	def _hl(e_arr):
+		return float(np.mean(_huber_loss(((R_sc - B_sc * e_arr) / sig_sc)[eval_m], huber_c)))
+
+	l0 = _hl(np.zeros_like(eps_raw))
+	lf = _hl(eps_raw)
+	best_ks, best_loss, best_eps = 0, l0, np.zeros_like(eps_raw)
+	ks_losses = {'0': round(l0, 4), 'full': round(lf, 4)}
+	if lf < best_loss:
+		best_ks, best_loss, best_eps = -1, lf, eps_raw
+
+	col_med_2d = col_med[:, 0, :]
+	col_med_ok = np.sum(ok_sc & (ws_c[None, :, :] > 0.25), axis=1) >= int(min_donors)
+	good_cols = np.sum(col_med_ok, axis=0) >= max(5, nt // 2)
+	if int(np.sum(good_cols)) >= 1 and nt >= 3:
+		M_cm = np.where(col_med_ok[:, good_cols], col_med_2d[:, good_cols], 0.0)
+		U_s, _, _ = np.linalg.svd(M_cm, full_matrices=False)
+		for ks in (1, 2):
+			if ks > U_s.shape[1]:
+				continue
+			Uk = U_s[:, :ks]
+			ep = np.einsum('tk,sk,syc->tyc', Uk, Uk, eps_raw)
+			lk = _hl(ep)
+			ks_losses[str(ks)] = round(lk, 4)
+			if lk < best_loss:
+				best_loss, best_ks, best_eps = lk, ks, ep
+
+	if best_ks != 0 and (l0 - best_loss) / max(l0, 1e-12) < 0.025:
+		best_ks = 0
+		best_eps = np.zeros_like(eps_raw)
+	if best_ks != 0:
+		B_add = np.where(base_ok[None, :, :], B_sc * best_eps, 0.0)
+		B_out[frames[:, None, None], yy[None, :, None], sc[None, None, :]] = B_add
+	return B_out, dict(n_strap_cols=int(nc), n_active_frames=int(nt), K_s=int(best_ks), ks_losses=ks_losses)
+
+
+def _canon_radon_angle(deg, kap):
+	"""Map (theta_deg, kappa) canonically into theta in [0, 180) preserving curve geometry."""
+	d = float(deg) % 360.0
+	k = float(kap)
+	if d >= 180.0:
+		d -= 180.0
+		k = -k
+	return d, k
+
+
+@lru_cache(maxsize=96)
+def _radon_bin_geometry(ny, nx, theta_mdeg, kappa_e6, r_h_m, r_max_m):
+	"""Cached int32 bin-sort geometry for leave-|v'-v|<r_h-out windowed curved-Radon."""
+	N = ny * nx
+	theta_rad = float(np.radians(theta_mdeg * 1e-3))
+	kappa = float(kappa_e6) * 1e-6
+	r_h = float(r_h_m) * 1e-3
+	r_max = np.inf if r_max_m < 0 else (float(r_max_m) * 1e-3)
+
+	cy, cx = 0.5 * (ny - 1.0), 0.5 * (nx - 1.0)
+	yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+	dy = yy - cy
+	dx = xx - cx
+	ct, st = np.cos(theta_rad), np.sin(theta_rad)
+	v = -dx * st + dy * ct
+	u = dx * ct + dy * st + 0.5 * kappa * (v * v)
+
+	u_min = float(np.min(u))
+	u_idx_f = u - u_min
+	u_lo = np.floor(u_idx_f).astype(np.int64).ravel()
+	frac = u_idx_f.ravel() - u_lo
+	v_f = v.ravel()
+	n_bins = int(np.max(u_lo)) + 2
+
+	# Monotonic 1D sort key orders bins and v; lo_out/hi_out clamp strictly to [pix_bs, pix_be].
+	v_min = float(np.min(v_f))
+	v_max = float(np.max(v_f))
+	v_span = (v_max - v_min) + 2.0 * r_h + 10.0
+
+	p_idx = np.arange(N, dtype=np.int64)
+	b_2n = np.concatenate([u_lo, u_lo + 1])
+	c_2n = np.concatenate([1.0 - frac, frac])
+	v_2n = np.concatenate([v_f, v_f])
+	p_2n = np.concatenate([p_idx, p_idx])
+	key = b_2n.astype(np.float64) * v_span + (v_2n - v_min + r_h + 1.0)
+
+	order = np.argsort(key, kind='mergesort')
+	key_s = key[order]
+	b_s = b_2n[order]
+	v_s = v_2n[order]
+	c_s = c_2n[order]
+	p_s = p_2n[order]
+
+	bin_ids = np.arange(n_bins, dtype=np.int64)
+	bs_idx = np.searchsorted(b_s, bin_ids, side='left')
+	be_idx = np.searchsorted(b_s, bin_ids, side='right')
+	pix_bs = bs_idx[b_s]
+	pix_be = be_idx[b_s]
+
+	lo_k = np.searchsorted(key_s, key_s - r_h, side='right')
+	hi_k = np.searchsorted(key_s, key_s + r_h, side='left')
+	if np.isfinite(r_max):
+		lo_out = np.maximum(np.searchsorted(key_s, key_s - r_max, side='left'), pix_bs)
+		hi_out = np.minimum(np.searchsorted(key_s, key_s + r_max, side='right'), pix_be)
+	else:
+		lo_out = pix_bs
+		hi_out = pix_be
+
+	inv = np.empty(2 * N, dtype=np.int64)
+	inv[order] = np.arange(2 * N, dtype=np.int64)
+	c0_pos = inv[:N]
+	c1_pos = inv[N:]
+	c0_w = c_s[c0_pos]
+	c1_w = c_s[c1_pos]
+
+	min_d2 = np.inf
+	has_l = lo_k > lo_out
+	has_r = hi_k < hi_out
+	if np.any(has_l):
+		dl = v_s[has_l] - v_s[lo_k[has_l] - 1]
+		min_d2 = min(min_d2, float(np.min(dl * dl)))
+	if np.any(has_r):
+		dh = v_s[hi_k[has_r]] - v_s[has_r]
+		min_d2 = min(min_d2, float(np.min(dh * dh)))
+
+	return (
+		p_s.astype(np.int32),
+		c_s,
+		lo_k.astype(np.int32),
+		hi_k.astype(np.int32),
+		lo_out.astype(np.int32),
+		hi_out.astype(np.int32),
+		c0_pos.astype(np.int32),
+		c1_pos.astype(np.int32),
+		c0_w,
+		c1_w,
+		float(min_d2) if np.isfinite(min_d2) else 999.0,
+	)
+
+
+def _radon_donor_precomp(R_f, sig_f, ok_f, donor_w_2d, tukey_c=5.0):
+	"""Precompute flattened residuals and frame-MAD-adaptive Tukey donor weights."""
+	nt, ny, nx = R_f.shape
+	N = ny * nx
+	w_base = donor_w_2d.ravel()
+	R_flat = np.nan_to_num(R_f.reshape(nt, N), nan=0.0)
+	sig_flat = np.maximum(np.nan_to_num(sig_f.reshape(nt, N), nan=1.0), 0.25)
+	ok_flat = ok_f.reshape(nt, N)
+	mad_t = np.ones(nt, dtype=np.float64)
+	for ti in range(nt):
+		vals = R_flat[ti][ok_flat[ti]]
+		if len(vals) >= 30:
+			med = float(np.median(vals))
+			mad_t[ti] = max(1.4826 * float(np.median(np.abs(vals - med))), 0.25)
+	sig_d = np.maximum(sig_flat, mad_t[:, None])
+	tw = _tukey_weights(R_flat / sig_d, c=float(tukey_c))
+	w_all = np.where(ok_flat, w_base[None, :] * tw / (sig_flat * sig_flat), 0.0)
+	return R_flat, w_all
+
+
+def _apply_one_radon_jackknife(
+	R_f,
+	sig_f,
+	ok_f,
+	donor_w_2d,
+	theta_rad,
+	kappa,
+	r_h=5.0,
+	r_max=14.0,
+	min_donors=8,
+	tukey_c=5.0,
+	chunk=10,
+	_precomp=None,
+):
+	"""Zero-loop vectorized leave-|v'-v|<r_h-out windowed curved-Radon 1D profile predictor."""
+	nt, ny, nx = R_f.shape
+	N = ny * nx
+	deg_c, kap_c = _canon_radon_angle(float(np.degrees(theta_rad)), float(kappa))
+	theta_mdeg = int(round(deg_c * 1000.0)) % 180000
+	kappa_e6 = int(round(kap_c * 1e6))
+	r_h_m = int(round(float(r_h) * 1000.0))
+	r_max_m = int(round(float(r_max) * 1000.0)) if np.isfinite(r_max) else -1
+	p_s, c_s, lo_k, hi_k, lo_out, hi_out, c0_pos, c1_pos, c0_w, c1_w, min_d2 = _radon_bin_geometry(
+		int(ny), int(nx), theta_mdeg, kappa_e6, r_h_m, r_max_m
+	)
+
+	if _precomp is not None:
+		R_flat, w_all = _precomp
+	else:
+		R_flat, w_all = _radon_donor_precomp(R_f, sig_f, ok_f, donor_w_2d, tukey_c=tukey_c)
+
+	P_out = np.empty((nt, N), dtype=np.float64)
+	c_step = max(int(chunk), 1)
+	z_col_f = np.zeros((1, 1), dtype=np.float64)
+	z_col_i = np.zeros((1, 1), dtype=np.int64)
+
+	for s0 in range(0, nt, c_step):
+		s1 = min(nt, s0 + c_step)
+		cs_n = s1 - s0
+		ws = w_all[s0:s1][:, p_s] * c_s[None, :]
+		ns = ws * R_flat[s0:s1][:, p_s]
+		cnt_s = (ws > 0.0).astype(np.int64)
+
+		cw = np.concatenate([np.broadcast_to(z_col_f, (cs_n, 1)), np.cumsum(ws, axis=1)], axis=1)
+		cn = np.concatenate([np.broadcast_to(z_col_f, (cs_n, 1)), np.cumsum(ns, axis=1)], axis=1)
+		cc = np.concatenate([np.broadcast_to(z_col_i, (cs_n, 1)), np.cumsum(cnt_s, axis=1)], axis=1)
+
+		den = (cw[:, hi_out] - cw[:, lo_out]) - (cw[:, hi_k] - cw[:, lo_k])
+		num = (cn[:, hi_out] - cn[:, lo_out]) - (cn[:, hi_k] - cn[:, lo_k])
+		cnt = (cc[:, hi_out] - cc[:, lo_out]) - (cc[:, hi_k] - cc[:, lo_k])
+
+		valid = (cnt >= int(min_donors)) & (den > 1e-12)
+		est = np.where(valid, num / np.maximum(den, 1e-12), 0.0)
+
+		w0 = np.where(valid[:, c0_pos], c0_w[None, :], 0.0)
+		w1 = np.where(valid[:, c1_pos], c1_w[None, :], 0.0)
+		wt = w0 + w1
+		P_out[s0:s1] = np.where(wt > 1e-8, (w0 * est[:, c0_pos] + w1 * est[:, c1_pos]) / np.maximum(wt, 1e-8), 0.0)
+
+	return P_out.reshape(nt, ny, nx), float(min_d2)
+
+
+def fit_stage2_radon_curv_jackknife(
+	R_in,
+	sig2_3d,
+	bad_3d,
+	donor_ok_2d,
+	eval_mask_2d,
+	frames,
+	mjd=None,
+	r_h=5.0,
+	r_max=18.0,
+	m_max=2,
+	tukey_c=4.685,
+	min_rel_gain=0.010,
+	min_angle_sep=18.0,
+	n_coarse=24,
+	neighbor_dt_days=0.15,
+	apply_chunk=16,
+):
+	"""Leave-t-out neighbor-selected soft-min bounded-Tukey windowed 2D curved-Radon jackknife."""
+	T, ny, nx = R_in.shape
+	frames = np.sort(np.asarray(frames, dtype=np.int64))
+	nt = len(frames)
+	B_out = np.zeros_like(R_in, dtype=np.float64)
+	if nt < 2:
+		return B_out, dict(
+			n_active_frames=0,
+			n_modes_total=0,
+			n_skipped_coarse=0,
+			median_modes_per_active=0.0,
+			min_d2=999.0,
+			sample_frames={},
+		)
+
+	R_f = np.asarray(R_in[frames], dtype=np.float64)
+	sig_f = np.sqrt(np.maximum(np.nan_to_num(sig2_3d[frames], nan=1.0), 0.25))
+	ok_f = (~bad_3d[frames]) & donor_ok_2d[None, :, :] & np.isfinite(R_f)
+	ev_f = (~bad_3d[frames]) & eval_mask_2d[None, :, :] & np.isfinite(R_f)
+	donor_w = donor_ok_2d.astype(np.float64)
+	mjd_f = np.asarray(mjd, dtype=np.float64) if mjd is not None else None
+	if mjd_f is not None and len(mjd_f) != nt:
+		mjd_f = mjd_f[frames] if len(mjd_f) == T else None
+
+	def _frame_sig_d(res_sub, sig_sub, ev_sub):
+		mad_t = np.ones(res_sub.shape[0], dtype=np.float64)
+		for ti in range(res_sub.shape[0]):
+			vals = res_sub[ti][ev_sub[ti]]
+			if len(vals) >= 30:
+				med = float(np.median(vals))
+				mad_t[ti] = max(1.4826 * float(np.median(np.abs(vals - med))), 0.25)
+		return np.maximum(sig_sub, mad_t[:, None, None])
+
+	sd_f = _frame_sig_d(R_f, sig_f, ev_f)
+
+	def _min_donors(rm):
+		return 6 if float(rm) <= 14.0 else 10
+
+	def _loss(res_sub, sd_sub, ev_sub):
+		m = ev_sub & np.isfinite(res_sub)
+		return float(np.mean(_tukey_loss(res_sub[m] / sd_sub[m], c=tukey_c))) if int(np.sum(m)) >= 100 else np.inf
+
+	def _fit_gamma(cur, p, sig_sub, sd_sub, ev_sub):
+		m = ev_sub & (p != 0.0) & np.isfinite(cur)
+		if int(np.sum(m)) < 100:
+			return 0.0
+		yt, pt, st_e, sd_e = cur[m], p[m], sig_sub[m], sd_sub[m]
+		tw = _tukey_weights(yt / sd_e, c=tukey_c) / (st_e * st_e)
+		den = float(np.sum(tw * pt * pt))
+		num = float(np.sum(tw * pt * yt))
+		if den <= 1e-10 or (num / np.sqrt(den)) < 4.0:
+			return 0.0
+		return float(np.clip(num / den, 0.0, 1.0))
+
+	def _ang_far(deg_val, modes):
+		for md in modes:
+			d = abs(deg_val - md['theta_rep']) % 180.0
+			if min(d, 180.0 - d) < float(min_angle_sep):
+				return False
+		return True
+
+	# Precompute per-frame baseline and coarse-angle bounded Tukey loss sums once across all frames.
+	thetas_c = np.linspace(0.0, np.pi, int(n_coarse), endpoint=False)
+	r_max_base = float(r_max)
+	r_max_grid = (18.0, 32.0) if r_max_base >= 18.0 else (r_max_base, 18.0, 32.0)
+	kaps_fine = (-0.012, 0.0, 0.012)
+	md_base = _min_donors(r_max_base)
+	precomp_f = _radon_donor_precomp(R_f, sig_f, ok_f, donor_w, tukey_c=5.0)
+	soft_band_rel = 0.008
+	soft_tau_rel = 0.0015
+	soft_k_max = 8
+
+	n_ev = np.sum(ev_f, axis=(1, 2)).astype(np.int64)
+	l_base = np.zeros(nt, dtype=np.float64)
+	for i in range(nt):
+		if n_ev[i] > 0:
+			l_base[i] = float(np.sum(_tukey_loss((R_f[i] / sd_f[i])[ev_f[i]], c=tukey_c)))
+
+	l_coarse = np.full((nt, int(n_coarse)), np.inf, dtype=np.float64)
+	for ai, th in enumerate(thetas_c):
+		p_all, _ = _apply_one_radon_jackknife(
+			R_f, sig_f, ok_f, donor_w, float(th), 0.0,
+			r_h=r_h, r_max=r_max_base, min_donors=md_base, tukey_c=5.0, chunk=apply_chunk, _precomp=precomp_f,
+		)
+		res_z = (R_f - p_all) / sd_f
+		loss_z = np.where(ev_f & np.isfinite(res_z), _tukey_loss(res_z, c=tukey_c), 0.0)
+		l_coarse[:, ai] = np.sum(loss_z, axis=(1, 2))
+
+	def _neighbors(i):
+		if mjd_f is not None:
+			ti = mjd_f[i]
+			if not np.isfinite(ti):
+				return np.array([], dtype=np.int64)
+			nb = [
+				j for j in (i - 2, i - 1, i + 1, i + 2)
+				if 0 <= j < nt and j != i and np.isfinite(mjd_f[j]) and abs(mjd_f[j] - ti) <= float(neighbor_dt_days)
+			]
+		else:
+			nb = [j for j in (i - 1, i + 1) if 0 <= j < nt and j != i]
+		return np.array(nb, dtype=np.int64)
+
+	def _select_from_nb(nb_idx, pre_scores):
+		cur = R_f[nb_idx].copy()
+		s_n, sd_n, o_n, e_n = sig_f[nb_idx], sd_f[nb_idx], ok_f[nb_idx], ev_f[nb_idx]
+		cur_loss = _loss(cur, sd_n, e_n)
+		modes = []
+		for mi in range(int(m_max)):
+			pre_nb = _radon_donor_precomp(cur, s_n, o_n, donor_w, tukey_c=5.0)
+			if mi == 0:
+				order_c = np.argsort(pre_scores)
+				c0_l = float(pre_scores[order_c[0]])
+				if not np.isfinite(c0_l):
+					break
+				th_seeds = [(float(np.degrees(thetas_c[int(order_c[0])])), (-4, -2, 0, 2, 4))]
+				for idx2 in order_c[1:]:
+					l2 = float(pre_scores[int(idx2)])
+					if (not np.isfinite(l2)) or (l2 - c0_l) > 0.01 * max(c0_l, 1e-12):
+						break
+					deg2 = float(np.degrees(thetas_c[int(idx2)]))
+					d12 = abs(deg2 - th_seeds[0][0]) % 180.0
+					if min(d12, 180.0 - d12) >= 12.0:
+						th_seeds.append((deg2, (-2, 0, 2)))
+						break
+			else:
+				c_scores = []
+				for th in thetas_c:
+					deg_c = float(np.degrees(th))
+					if not _ang_far(deg_c, modes):
+						continue
+					p_c, _ = _apply_one_radon_jackknife(
+						cur, s_n, o_n, donor_w, float(th), 0.0,
+						r_h=r_h, r_max=r_max_base, min_donors=md_base, tukey_c=5.0,
+						chunk=len(nb_idx), _precomp=pre_nb,
+					)
+					c_scores.append((_loss(cur - p_c, sd_n, e_n), deg_c))
+				if not c_scores:
+					break
+				c_scores.sort(key=lambda t: t[0])
+				if c_scores[0][0] >= cur_loss:
+					break
+				th_seeds = [(c_scores[0][1], (-4, -2, 0, 2, 4))]
+
+			seen = set()
+			cands = []
+			for deg0, dds in th_seeds:
+				for dd in dds:
+					for kap in kaps_fine:
+						deg_c, kap_c = _canon_radon_angle(deg0 + dd, kap)
+						key_c = (round(deg_c, 3), round(kap_c, 6), round(r_max_base, 3))
+						if key_c in seen or (not _ang_far(deg_c, modes)):
+							continue
+						seen.add(key_c)
+						p_f, _ = _apply_one_radon_jackknife(
+							cur, s_n, o_n, donor_w, float(np.radians(deg_c)), kap_c,
+							r_h=r_h, r_max=r_max_base, min_donors=md_base, tukey_c=5.0,
+							chunk=len(nb_idx), _precomp=pre_nb,
+						)
+						lv = _loss(cur - p_f, sd_n, e_n)
+						if np.isfinite(lv) and lv < cur_loss:
+							cands.append((lv, deg_c, kap_c, r_max_base, p_f))
+
+			if not cands:
+				break
+			cands.sort(key=lambda t: t[0])
+			l_min = cands[0][0]
+			keep_base = [
+				c for c in cands
+				if (c[0] - l_min) / max(l_min, 1e-12) <= soft_band_rel
+			][:soft_k_max]
+
+			pool = list(cands)
+			for _, deg_c, kap_c, _, _ in keep_base:
+				for rm in r_max_grid:
+					if rm == r_max_base:
+						continue
+					key_r = (round(deg_c, 3), round(kap_c, 6), round(float(rm), 3))
+					if key_r in seen:
+						continue
+					seen.add(key_r)
+					p_r, _ = _apply_one_radon_jackknife(
+						cur, s_n, o_n, donor_w, float(np.radians(deg_c)), kap_c,
+						r_h=r_h, r_max=float(rm), min_donors=_min_donors(rm), tukey_c=5.0,
+						chunk=len(nb_idx), _precomp=pre_nb,
+					)
+					lv_r = _loss(cur - p_r, sd_n, e_n)
+					if np.isfinite(lv_r) and lv_r < cur_loss:
+						pool.append((lv_r, deg_c, kap_c, float(rm), p_r))
+
+			pool.sort(key=lambda t: t[0])
+			l_min = pool[0][0]
+			band_abs = max(soft_band_rel * l_min, 1e-9)
+			tau_abs = max(soft_tau_rel * l_min, 1e-6)
+			kept = [c for c in pool if (c[0] - l_min) < band_abs][:soft_k_max]
+			if not kept:
+				break
+
+			# C0-smooth soft-min weights eliminate discontinuous hard-argmin angle flips.
+			dl = np.array([c[0] - l_min for c in kept], dtype=np.float64)
+			w_k = np.exp(-dl / tau_abs) * np.maximum(0.0, 1.0 - dl / band_abs)
+			w_sum = float(np.sum(w_k))
+			if w_sum <= 1e-12:
+				w_k = np.zeros(len(kept), dtype=np.float64)
+				w_k[0] = 1.0
+			else:
+				w_k /= w_sum
+
+			p_ens = np.zeros_like(cur)
+			comps = []
+			s2t = 0.0
+			c2t = 0.0
+			for wk, (_, deg_k, kap_k, rm_k, p_k) in zip(w_k, kept):
+				if wk <= 1e-8:
+					continue
+				p_ens += wk * p_k
+				comps.append((float(wk), float(deg_k), float(kap_k), float(rm_k)))
+				a2 = 2.0 * np.radians(deg_k)
+				s2t += float(wk) * np.sin(a2)
+				c2t += float(wk) * np.cos(a2)
+			if not comps:
+				break
+			w_tot = sum(c[0] for c in comps)
+			comps = [(w / w_tot, d, k, r) for w, d, k, r in comps]
+			theta_rep = float((0.5 * np.degrees(np.arctan2(s2t, c2t))) % 180.0)
+
+			gam = _fit_gamma(cur, p_ens, s_n, sd_n, e_n)
+			l_gam = _loss(cur - gam * p_ens, sd_n, e_n)
+			rel_gain = (cur_loss - l_gam) / max(cur_loss, 1e-12)
+			if gam <= 0.0 or rel_gain < float(min_rel_gain):
+				break
+			modes.append(dict(components=comps, theta_rep=theta_rep, gam_sel=round(gam, 3)))
+			cur = cur - gam * p_ens
+			cur_loss = l_gam
+		return modes
+
+	n_active = 0
+	n_modes_tot = 0
+	n_skipped = 0
+	modes_per_active = []
+	min_d2 = 999.0
+	sample_frames = {}
+
+	for i in range(nt):
+		nb_idx = _neighbors(i)
+		if len(nb_idx) == 0:
+			n_skipped += 1
+			continue
+		n_nb = int(np.sum(n_ev[nb_idx]))
+		if n_nb < 100:
+			n_skipped += 1
+			continue
+		l0_nb = float(np.sum(l_base[nb_idx])) / float(n_nb)
+		scores_nb = np.sum(l_coarse[nb_idx], axis=0) / float(n_nb)
+		best_c_nb = float(np.min(scores_nb))
+		if (l0_nb - best_c_nb) / max(l0_nb, 1e-12) < 0.5 * float(min_rel_gain):
+			n_skipped += 1
+			continue
+
+		modes = _select_from_nb(nb_idx, scores_nb)
+		if not modes:
+			continue
+
+		cur_t = R_f[i:i + 1].copy()
+		b_t = np.zeros_like(cur_t)
+		s_t, sd_t, o_t, e_t = sig_f[i:i + 1], sd_f[i:i + 1], ok_f[i:i + 1], ev_f[i:i + 1]
+		applied = []
+		for md in modes:
+			pre_t = _radon_donor_precomp(cur_t, s_t, o_t, donor_w, tukey_c=5.0)
+			p_t = np.zeros_like(cur_t)
+			for wk, deg_k, kap_k, rm_k in md['components']:
+				p_k, d2_k = _apply_one_radon_jackknife(
+					cur_t, s_t, o_t, donor_w, float(np.radians(deg_k)), kap_k,
+					r_h=r_h, r_max=rm_k, min_donors=_min_donors(rm_k), tukey_c=5.0,
+					chunk=1, _precomp=pre_t,
+				)
+				if wk > 0.0:
+					min_d2 = min(min_d2, d2_k)
+				p_t += wk * p_k
+			gam = _fit_gamma(cur_t, p_t, s_t, sd_t, e_t)
+			if gam > 0.0:
+				step = gam * p_t
+				cur_t -= step
+				b_t += step
+				applied.append((round(md['theta_rep'], 1), len(md['components']), round(gam, 3)))
+		if applied:
+			B_out[frames[i]] = b_t[0]
+			n_active += 1
+			n_modes_tot += len(applied)
+			modes_per_active.append(len(applied))
+			if len(sample_frames) < 6 or i == nt // 2:
+				sample_frames[int(frames[i])] = applied
+
+	return B_out, dict(
+		n_active_frames=int(n_active),
+		n_modes_total=int(n_modes_tot),
+		n_skipped_coarse=int(n_skipped),
+		median_modes_per_active=round(float(np.median(modes_per_active)), 2) if modes_per_active else 0.0,
+		min_d2=round(float(min_d2), 2),
+		sample_frames=sample_frames,
+	)
+
+
+_V3_N_TH = 16
+_V3_N_PHI = 32
+_V3_KAPPAS = (-0.05, -0.025, 0.0, 0.025, 0.05)
+_V3_N_KAP = len(_V3_KAPPAS)
+_V3_N_DIR = _V3_N_PHI * _V3_N_KAP
+_V3_N_UND = _V3_N_TH * _V3_N_KAP
+_V3_S_RINGS = np.arange(4, 13, dtype=np.int64)
+_V3_L_GRID = (2.5, 4.0, 6.0, 10.0, 20.0)
+
+
+def _embed_corr_fft_f32(kern, rad, pad_n):
+	"""Embed centered kernel for exact correlation via float32 rfft2/irfft2."""
+	k_pad = np.zeros((pad_n, pad_n), dtype=np.float32)
+	side = 2 * rad + 1
+	for oy in range(side):
+		py_k = (-(oy - rad)) % pad_n
+		row = kern[oy]
+		nz = np.flatnonzero(row != 0.0)
+		for ox in nz:
+			px_k = (-(ox - rad)) % pad_n
+			k_pad[py_k, px_k] += float(row[ox])
+	return sp_rfft2(k_pad).astype(np.complex64)
+
+
+@lru_cache(maxsize=4)
+def _build_outward_v3_bank(pad_n, r_h=4, arc_sigma=6.0, rho=5.0):
+	"""Cached complex64 outward one-sided V3 kernel bank with zero-self-touch assertion."""
+	phis = np.arange(_V3_N_PHI, dtype=np.float64) * (2.0 * np.pi / _V3_N_PHI)
+	s_out = _V3_S_RINGS.astype(np.float64)
+	g_out = np.exp(-0.5 * ((s_out - float(r_h)) / float(arc_sigma)) ** 2)
+	r_h2 = float(r_h * r_h)
+	rad = 14
+	side = 2 * rad + 1
+
+	k_fft = np.zeros((_V3_N_DIR, pad_n, pad_n // 2 + 1), dtype=np.complex64)
+	k_nz_offsets = []
+	for m in range(_V3_N_PHI):
+		cp, sp = np.cos(phis[m]), np.sin(phis[m])
+		for j, kap in enumerate(_V3_KAPPAS):
+			did = m * _V3_N_KAP + j
+			dy = s_out * sp + 0.5 * kap * (s_out ** 2) * cp
+			dx = s_out * cp - 0.5 * kap * (s_out ** 2) * sp
+			kern = np.zeros((side, side), dtype=np.float64)
+			for p_i in range(len(s_out)):
+				fy_a, fx_a = rad + dy[p_i], rad + dx[p_i]
+				iy0, ix0 = int(np.floor(fy_a)), int(np.floor(fx_a))
+				fy, fx = fy_a - iy0, fx_a - ix0
+				for oy, wy in ((iy0, 1.0 - fy), (iy0 + 1, fy)):
+					for ox, wx in ((ix0, 1.0 - fx), (ix0 + 1, fx)):
+						ddy, ddx = oy - rad, ox - rad
+						if 0 <= oy < side and 0 <= ox < side and (ddy * ddy + ddx * ddx) >= r_h2:
+							kern[oy, ox] += g_out[p_i] * wy * wx
+			ks = float(np.sum(kern))
+			if ks > 0.0:
+				kern /= ks
+			ny_i, nx_i = np.where(kern > 0.0)
+			k_nz_offsets.append((ny_i - rad, nx_i - rad))
+			k_fft[did] = _embed_corr_fft_f32(kern, rad, pad_n)
+
+	rad_h = int(np.ceil(2.6 * float(rho)))
+	yy_h, xx_h = np.mgrid[-rad_h:rad_h + 1, -rad_h:rad_h + 1]
+	r2_h = yy_h * yy_h + xx_h * xx_h
+	gauss_h = np.exp(-0.5 * r2_h / (float(rho) ** 2)) * (r2_h >= 36.0)
+	h_fft = np.zeros((_V3_N_PHI, pad_n, pad_n // 2 + 1), dtype=np.complex64)
+	h_nz_offsets = []
+	for m in range(_V3_N_PHI):
+		cp, sp = np.cos(phis[m]), np.sin(phis[m])
+		fwd = yy_h * sp + xx_h * cp
+		hm = gauss_h * (fwd >= 2.0)
+		hs = float(np.sum(hm))
+		if hs > 0.0:
+			hm /= hs
+		hy_i, hx_i = np.where(hm > 0.0)
+		h_nz_offsets.append((hy_i - rad_h, hx_i - rad_h))
+		h_fft[m] = _embed_corr_fft_f32(hm, rad_h, pad_n)
+
+	min_d2_hann = np.inf
+	for m in range(_V3_N_PHI):
+		hy, hx = h_nz_offsets[m]
+		for j in range(_V3_N_KAP):
+			ky, kx = k_nz_offsets[m * _V3_N_KAP + j]
+			d2 = (hy[:, None] + ky[None, :]) ** 2 + (hx[:, None] + kx[None, :]) ** 2
+			m2 = float(np.min(d2))
+			if m2 < min_d2_hann:
+				min_d2_hann = m2
+	if min_d2_hann < r_h2:
+		raise AssertionError(f'V3 zero-self-touch violation: min_d2={min_d2_hann} < {r_h2}')
+
+	ring_dy = np.zeros((_V3_N_UND, 2 * len(s_out)), dtype=np.float64)
+	ring_dx = np.zeros((_V3_N_UND, 2 * len(s_out)), dtype=np.float64)
+	n_s = len(s_out)
+	for i in range(_V3_N_TH):
+		phi_p, phi_m = phis[i], phis[i + _V3_N_TH]
+		cp_p, sp_p = np.cos(phi_p), np.sin(phi_p)
+		cp_m, sp_m = np.cos(phi_m), np.sin(phi_m)
+		for j, kp in enumerate(_V3_KAPPAS):
+			uid = i * _V3_N_KAP + j
+			km = -kp
+			ring_dy[uid, :n_s] = s_out * sp_p + 0.5 * kp * (s_out ** 2) * cp_p
+			ring_dx[uid, :n_s] = s_out * cp_p - 0.5 * kp * (s_out ** 2) * sp_p
+			ring_dy[uid, n_s:] = s_out * sp_m + 0.5 * km * (s_out ** 2) * cp_m
+			ring_dx[uid, n_s:] = s_out * cp_m - 0.5 * km * (s_out ** 2) * sp_m
+
+	return dict(
+		pad_n=int(pad_n),
+		k_fft=k_fft,
+		h_fft=h_fft,
+		ring_dy=ring_dy,
+		ring_dx=ring_dx,
+		min_d2_hann=float(min_d2_hann),
+	)
+
+
+def fit_stage2_outward_arc_v3(
+	R_in,
+	sig2_3d,
+	bad_3d,
+	on_ccd_2d,
+	sat_mask_2d,
+	w_static_2d,
+	sky_mask_2d,
+	frames,
+	r_h=4,
+	huber_c=2.5,
+	tukey_c=4.685,
+	clip_sigma=6.0,
+	min_rel_gain=0.005,
+	n_sel_max=16,
+	apply_chunk=16,
+	n_jobs=1,
+):
+	"""Streaming low-RAM cross-fitted outward-arc V3 with Tukey-biweight rings and global null gate."""
+	T, ny, nx = R_in.shape
+	frames = np.asarray(frames, dtype=np.int64)
+	nt = len(frames)
+	B_out = np.zeros_like(R_in, dtype=np.float64)
+	eval_mask = on_ccd_2d & (~sat_mask_2d)
+	donor_static = eval_mask & (w_static_2d > 0.25)
+	py, px = np.where(eval_mask)
+	sky_col = sky_mask_2d[py, px]
+	if len(py) < 30 or int(np.sum(sky_col)) < 20 or nt < 4:
+		return B_out, dict(gamma_med=0.0, gamma_p95=0.0, L_star=0.0, active_halves=0, min_d2=999.0)
+
+	pad_n = next_fast_len(max(ny, nx) + 30)
+	bank = _build_outward_v3_bank(pad_n, r_h=int(r_h))
+	k_fft = bank['k_fft']
+	h_fft = bank['h_fft']
+	n_workers = max(1, min(int(n_jobs or 1), 4))
+
+	ev_all = frames[::2]
+	od_all = frames[1::2]
+
+	def _pick_sel(f_arr):
+		if len(f_arr) <= int(n_sel_max):
+			return f_arr
+		sv = np.nanmedian(sig2_3d[f_arr], axis=(1, 2))
+		return f_arr[np.sort(np.argsort(sv)[::-1][:int(n_sel_max)])]
+
+	ev_sel = _pick_sel(ev_all)
+	od_sel = _pick_sel(od_all)
+
+	s2_med = np.median(np.maximum(np.nan_to_num(sig2_3d[frames], nan=1.0), 1e-4), axis=0)
+	W_2d = np.where(donor_static, w_static_2d / np.maximum(s2_med, 1e-4), 0.0)
+	w_d_vals = W_2d[donor_static]
+	W_2d /= max(float(np.median(w_d_vals)) if len(w_d_vals) > 0 else 1.0, 1e-8)
+	W_pad = np.zeros((pad_n, pad_n), dtype=np.float32)
+	W_pad[:ny, :nx] = W_2d.astype(np.float32)
+	FW = sp_rfft2(W_pad).astype(np.complex64)
+
+	def _prep_half(f_h):
+		Rh = np.asarray(R_in[f_h], dtype=np.float64)
+		s2h = np.maximum(np.nan_to_num(sig2_3d[f_h], nan=1.0), 1e-4)
+		okh = (~bad_3d[f_h]) & donor_static[None, :, :] & np.isfinite(Rh)
+		sigh = np.sqrt(s2h)
+		z_raw = np.where(okh, np.nan_to_num(Rh / sigh, nan=0.0), 0.0)
+		# Hard donor rejection for bright excursions prevents wing moats around stars/transients.
+		ok_in = okh & (np.abs(z_raw) <= float(clip_sigma))
+		z_in = np.where(ok_in, z_raw, 0.0).astype(np.float32)
+		wz = np.zeros((len(f_h), pad_n, pad_n), dtype=np.float32)
+		wz[:, :ny, :nx] = z_in * W_2d[None, :, :].astype(np.float32)
+		FWZ = sp_rfft2(wz, axes=(1, 2), workers=n_workers).astype(np.complex64)
+		return z_in, ok_in, okh, s2h, FWZ
+
+	def _select_uid_stream(z_in, ok_in, FWZ):
+		nt_h = z_in.shape[0]
+		z_cnt = np.maximum(np.sum(ok_in, axis=0), 1).astype(np.float32)
+		ok_min = np.sum(ok_in, axis=0) >= max(2, nt_h // 4)
+		best_E = np.full(len(py), np.inf, dtype=np.float64)
+		best_uid = np.zeros(len(py), dtype=np.int64)
+		ep_buf = np.zeros((pad_n, pad_n), dtype=np.float32)
+		ok_buf = np.zeros((pad_n, pad_n), dtype=np.float32)
+
+		def _pool_dir(did, m):
+			kf = k_fft[did]
+			hf = h_fft[m]
+			den = sp_irfft2(FW * kf, s=(pad_n, pad_n))[:ny, :nx]
+			gd = den > 1e-3
+			bz = sp_irfft2(FWZ * kf[None, :, :], s=(pad_n, pad_n), axes=(1, 2), workers=n_workers)[:, :ny, :nx]
+			bz = np.where(gd[None, :, :], bz / np.maximum(den[None, :, :], 1e-3), 0.0)
+			err = np.where(ok_in & gd[None, :, :], _huber_loss(z_in - bz, huber_c), 0.0)
+			e_map = np.sum(err, axis=0) / z_cnt
+			om = (gd & ok_min).astype(np.float32)
+			ep_buf[:ny, :nx] = e_map * om
+			ok_buf[:ny, :nx] = om
+			num_p = sp_irfft2(sp_rfft2(ep_buf) * hf, s=(pad_n, pad_n))[:ny, :nx]
+			den_p = sp_irfft2(sp_rfft2(ok_buf) * hf, s=(pad_n, pad_n))[:ny, :nx]
+			return np.where(den_p > 0.25, num_p / np.maximum(den_p, 0.25), np.inf)[py, px]
+
+		for i in range(_V3_N_TH):
+			for j in range(_V3_N_KAP):
+				uid = i * _V3_N_KAP + j
+				d_p = i * _V3_N_KAP + j
+				d_m = (i + _V3_N_TH) * _V3_N_KAP + (_V3_N_KAP - 1 - j)
+				ep = _pool_dir(d_p, i)
+				em = _pool_dir(d_m, i + _V3_N_TH)
+				fp, fm = np.isfinite(ep), np.isfinite(em)
+				score = np.where(fp & fm, 0.5 * (ep + em), np.where(fp, ep, np.where(fm, em, np.inf)))
+				imp = score < best_E
+				best_E = np.where(imp, score, best_E)
+				best_uid = np.where(imp, uid, best_uid)
+		return best_uid
+
+	def _geom_for_uid(best_uid):
+		N_pix = len(py)
+		r_h2 = float(r_h * r_h)
+		ys_a = py.astype(np.float64)[:, None] + bank['ring_dy'][best_uid]
+		xs_a = px.astype(np.float64)[:, None] + bank['ring_dx'][best_uid]
+		inb_a = (ys_a >= 0.0) & (ys_a <= ny - 1.0) & (xs_a >= 0.0) & (xs_a <= nx - 1.0)
+		yc_a = np.clip(ys_a, 0.0, ny - 1.0001)
+		xc_a = np.clip(xs_a, 0.0, nx - 1.0001)
+		iy0_a = np.floor(yc_a).astype(np.int64)
+		ix0_a = np.floor(xc_a).astype(np.int64)
+		fy_a, fx_a = yc_a - iy0_a, xc_a - ix0_a
+		qys = np.stack([iy0_a, iy0_a, iy0_a + 1, iy0_a + 1], axis=2)
+		qxs = np.stack([ix0_a, ix0_a + 1, ix0_a, ix0_a + 1], axis=2)
+		bw_q = np.stack([
+			(1.0 - fy_a) * (1.0 - fx_a),
+			(1.0 - fy_a) * fx_a,
+			fy_a * (1.0 - fx_a),
+			fy_a * fx_a,
+		], axis=2)
+		d2_q = (qys - py[:, None, None]) ** 2 + (qxs - px[:, None, None]) ** 2
+		bw_q = np.where(inb_a[:, :, None] & (d2_q >= r_h2), bw_q, 0.0)
+		return qys.reshape(N_pix, -1), qxs.reshape(N_pix, -1), bw_q.reshape(N_pix, -1)
+
+	def _ring_features(R_h, s2_h, ok_h, qys_f, qxs_f, bw_f):
+		nt_h = R_h.shape[0]
+		N_pix = len(py)
+		n_rings = len(_V3_S_RINGS)
+		F_rings = np.zeros((nt_h, N_pix, n_rings), dtype=np.float64)
+		F_ok = np.zeros((nt_h, N_pix, n_rings), dtype=bool)
+		for ti in range(nt_h):
+			Rt = np.nan_to_num(R_h[ti], nan=0.0)
+			s2t = s2_h[ti]
+			okt = ok_h[ti]
+			vals_f = Rt[qys_f, qxs_f]
+			w_f = bw_f * np.where(okt[qys_f, qxs_f], w_static_2d[qys_f, qxs_f] / s2t[qys_f, qxs_f], 0.0)
+			w_den_all = np.sum(w_f, axis=1)
+			med_l = np.where(w_den_all > 1e-12, _weighted_median_rows(vals_f, w_f), 0.0)
+			sig_q = np.sqrt(s2t[qys_f, qxs_f])
+			# Redescending Tukey biweight removes star-wing moat bias.
+			tw_f = _tukey_weights((vals_f - med_l[:, None]) / np.maximum(sig_q, 1e-6), c=tukey_c)
+			wh_r = (w_f * tw_f).reshape(N_pix, 2 * n_rings, 4)
+			vr = vals_f.reshape(N_pix, 2 * n_rings, 4)
+			wp = np.concatenate([wh_r[:, :n_rings, :], wh_r[:, n_rings:, :]], axis=2)
+			vp = np.concatenate([vr[:, :n_rings, :], vr[:, n_rings:, :]], axis=2)
+			den = np.sum(wp, axis=2)
+			F_ok[ti] = den > 1e-12
+			F_rings[ti] = np.where(den > 1e-12, np.sum(wp * vp, axis=2) / np.maximum(den, 1e-12), 0.0)
+		return F_rings, F_ok
+
+	def _eval_and_apply(f_sel_eval, f_app_all, best_uid):
+		z_ev, ok_in_ev, ok_ev, s2_ev, FWZ_ev = _prep_half(f_sel_eval)
+		qys_f, qxs_f, bw_f = _geom_for_uid(best_uid)
+		R_ev = np.asarray(R_in[f_sel_eval], dtype=np.float64)
+		Fr_s, Fo_s = _ring_features(R_ev, s2_ev, ok_ev, qys_f, qxs_f, bw_f)
+
+		# 1-parameter along-arc decay length L* on sky pixels.
+		R_sky = np.nan_to_num(R_ev[:, py[sky_col], px[sky_col]], nan=0.0)
+		sig_sky = np.sqrt(s2_ev[:, py[sky_col], px[sky_col]])
+		ok_sky = (~bad_3d[f_sel_eval][:, py[sky_col], px[sky_col]]) & np.isfinite(R_ev[:, py[sky_col], px[sky_col]])
+		if not np.any(ok_sky):
+			return 0.0, 0.0, 0.0, False
+		l0_sky = float(np.mean(_huber_loss((R_sky / sig_sky)[ok_sky], huber_c)))
+		Fr_sky = Fr_s[:, sky_col, :]
+		Fo_sky = Fo_s[:, sky_col, :]
+		best_L, best_L_loss = _V3_L_GRID[0], np.inf
+		for Lv in _V3_L_GRID:
+			c_l = np.exp(-(_V3_S_RINGS.astype(np.float64) - float(r_h)) / Lv)
+			cw = np.where(Fo_sky, c_l[None, None, :], 0.0)
+			cd = np.sum(cw, axis=2)
+			pred = np.where(cd > 1e-12, np.sum(cw * Fr_sky, axis=2) / np.maximum(cd, 1e-12), 0.0)
+			lk = float(np.mean(_huber_loss(((R_sky - pred) / sig_sky)[ok_sky], huber_c)))
+			if lk < best_L_loss:
+				best_L_loss = lk
+				best_L = Lv
+		c_best = np.exp(-(_V3_S_RINGS.astype(np.float64) - float(r_h)) / best_L)
+
+		# Streaming zero-3D-buffer computation of target-only Huber outward gain gamma(p).
+		i_u = best_uid // _V3_N_KAP
+		j_u = best_uid % _V3_N_KAP
+		d_p_arr = i_u * _V3_N_KAP + j_u
+		d_m_arr = (i_u + _V3_N_TH) * _V3_N_KAP + (_V3_N_KAP - 1 - j_u)
+		needed_dids = np.unique(np.concatenate([d_p_arr, d_m_arr]))
+		hw_z = np.where(ok_in_ev, np.minimum(1.0, huber_c / np.maximum(np.abs(z_ev), 1e-6)), 0.0)
+		num_p = np.zeros(len(py), dtype=np.float64)
+		den_p = np.zeros(len(py), dtype=np.float64)
+		w_num = np.zeros((pad_n, pad_n), dtype=np.float32)
+		w_den = np.zeros((pad_n, pad_n), dtype=np.float32)
+		for did in needed_dids:
+			did_i = int(did)
+			m = did_i // _V3_N_KAP
+			kf = k_fft[did_i]
+			hf = h_fft[m]
+			den_k = sp_irfft2(FW * kf, s=(pad_n, pad_n))[:ny, :nx]
+			gd = den_k > 1e-3
+			bz = sp_irfft2(FWZ_ev * kf[None, :, :], s=(pad_n, pad_n), axes=(1, 2), workers=n_workers)[:, :ny, :nx]
+			bz = np.where(gd[None, :, :], bz / np.maximum(den_k[None, :, :], 1e-3), 0.0)
+			w_num[:ny, :nx] = np.sum(hw_z * z_ev * bz, axis=0)
+			w_den[:ny, :nx] = np.sum(hw_z * bz * bz, axis=0)
+			np_loc = sp_irfft2(sp_rfft2(w_num) * hf, s=(pad_n, pad_n))[:ny, :nx]
+			dp_loc = sp_irfft2(sp_rfft2(w_den) * hf, s=(pad_n, pad_n))[:ny, :nx]
+			sel = (d_p_arr == did_i) | (d_m_arr == did_i)
+			num_p[sel] += np_loc[py[sel], px[sel]]
+			den_p[sel] += dp_loc[py[sel], px[sel]]
+		gamma_p = np.clip(num_p / np.maximum(den_p, 1e-12), 0.0, 1.0)
+
+		# Global cross-fitted sky Huber gate: exact zero no-op on white noise.
+		cw_sky = np.where(Fo_sky, c_best[None, None, :], 0.0)
+		cd_sky = np.sum(cw_sky, axis=2)
+		b_sky_1 = np.where(cd_sky > 1e-12, np.sum(cw_sky * Fr_sky, axis=2) / np.maximum(cd_sky, 1e-12), 0.0)
+		b_sky = b_sky_1 * gamma_p[sky_col][None, :]
+		l1_sky = float(np.mean(_huber_loss(((R_sky - b_sky) / sig_sky)[ok_sky], huber_c)))
+		rel_gain = (l0_sky - l1_sky) / max(l0_sky, 1e-12)
+		if rel_gain < float(min_rel_gain):
+			return 0.0, 0.0, float(best_L), False
+
+		# Zero-FFT application to all frames in this half.
+		for s0 in range(0, len(f_app_all), int(apply_chunk)):
+			s1 = min(len(f_app_all), s0 + int(apply_chunk))
+			f_sub = f_app_all[s0:s1]
+			R_sub = np.asarray(R_in[f_sub], dtype=np.float64)
+			s2_sub = np.maximum(np.nan_to_num(sig2_3d[f_sub], nan=1.0), 1e-4)
+			ok_sub = (~bad_3d[f_sub]) & donor_static[None, :, :] & np.isfinite(R_sub)
+			Fr_a, Fo_a = _ring_features(R_sub, s2_sub, ok_sub, qys_f, qxs_f, bw_f)
+			cw_a = np.where(Fo_a, c_best[None, None, :], 0.0)
+			cd_a = np.sum(cw_a, axis=2)
+			b_a = np.where(cd_a > 1e-12, np.sum(cw_a * Fr_a, axis=2) / np.maximum(cd_a, 1e-12), 0.0)
+			B_out[f_sub[:, None], py[None, :], px[None, :]] = b_a * gamma_p[None, :]
+
+		gs = gamma_p[sky_col]
+		return float(np.median(gs)), float(np.percentile(gs, 95)), float(best_L), True
+
+	z_ev_s, ok_in_ev_s, _, _, FWZ_ev_s = _prep_half(ev_sel)
+	uid_ev = _select_uid_stream(z_ev_s, ok_in_ev_s, FWZ_ev_s)
+	del z_ev_s, ok_in_ev_s, FWZ_ev_s
+
+	z_od_s, ok_in_od_s, _, _, FWZ_od_s = _prep_half(od_sel)
+	uid_od = _select_uid_stream(z_od_s, ok_in_od_s, FWZ_od_s)
+	del z_od_s, ok_in_od_s, FWZ_od_s
+
+	gm_od, gp_od, L_od, act_od = _eval_and_apply(od_sel, od_all, uid_ev)
+	gm_ev, gp_ev, L_ev, act_ev = _eval_and_apply(ev_sel, ev_all, uid_od)
+	if not (act_od and act_ev):
+		B_out[:] = 0.0
+		gm_od = gm_ev = gp_od = gp_ev = 0.0
+		act_od = act_ev = False
+	return B_out, dict(
+		gamma_med=round(0.5 * (gm_od + gm_ev), 4),
+		gamma_p95=round(0.5 * (gp_od + gp_ev), 4),
+		L_star=round(0.5 * (L_od + L_ev), 2),
+		active_halves=int(act_od) + int(act_ev),
+		min_d2=round(float(r_h * r_h), 2),
+		min_d2_sel=round(float(bank['min_d2_hann']), 2),
+		min_d2_pred=round(float(r_h * r_h), 2),
+	)
+
+
 def fit_spline_strap_background(
 	flux_raw,
 	eflux,
@@ -1633,11 +2666,20 @@ def fit_spline_strap_background(
 	glare_flat_include_straps=True,
 	strap_resid_frac=2.5e-4,
 	strap_col_shrink_tau=0.0,
+	strap_jackknife=True,
+	stage2_refine=True,
+	stage2_mode='radon',
+	prnu_flat=None,
 ):
 	"""Fit raw-detector-coordinate penalized cubic tensor B-spline + physical `tess_straps.csv`
 	additive sky strap background, subtract in raw coordinates, and shift to aligned reference."""
 	t0 = time.perf_counter()
 	T, ny, nx = flux_raw.shape
+	_s2_mode = str(stage2_mode).lower()
+	if _s2_mode not in ('radon', 'v3', 'radon_v3', 'none'):
+		raise ValueError(f"stage2_mode must be 'radon', 'v3', 'radon_v3', or 'none', got {stage2_mode!r}")
+	if prnu_flat is not None and np.asarray(prnu_flat).shape != (ny, nx):
+		raise ValueError(f'prnu_flat shape {np.asarray(prnu_flat).shape} does not match frame shape {(ny, nx)}')
 	sh_arr = np.asarray(shift_arr, dtype=np.float64)
 
 	if use_gpu:
@@ -1996,7 +3038,7 @@ def fit_spline_strap_background(
 			flat_diag = dict(skipped_reason='multi_comp')
 
 		hunted_pix = hunted_3d.sum(axis=(1, 2))
-		del D_work, hunted_3d
+		del hunted_3d
 		D_strap_orig = None
 		B_final = np.empty((T, ny, nx), dtype=bkg_dtype)
 		for s0 in range(0, T, c_step):
@@ -2499,7 +3541,7 @@ def fit_spline_strap_background(
 			)
 
 		hunted_pix = hunted_3d.sum(axis=(1, 2))
-		del D_work, hunted_3d
+		del hunted_3d
 		D_strap_orig = None
 		B_final = np.empty((T, ny, nx), dtype=bkg_dtype)
 
@@ -2692,6 +3734,51 @@ def fit_spline_strap_background(
 	if not conv_strap:
 		del D_work, D_strap_orig
 
+	# 6b. Detector-coordinate residual strap row-jackknife (K1 Huber) and optional PRNU flat hook
+	strap_jk_diag = dict(enabled=False, n_strap_cols=0, n_active_frames=0, K_s=0)
+	if conv_strap:
+		if strap_jackknife and len(strap_3) > 0:
+			B_jk, strap_jk_diag = _fit_strap_row_jackknife_huber(
+				D_work, B_final, sky_med, q_idx, valid_f, strap_3, w_static,
+				on_ccd_ref, sat_mask, dyn_bad_3d, t_exp_eff, sigma_q, r_h=4, huber_c=2.5,
+			)
+			strap_jk_diag['enabled'] = True
+			if strap_jk_diag.get('K_s', 0) != 0:
+				s3_ok = on_ccd_ref & (~non_imaging_2d)
+				for s0 in range(0, T, c_step):
+					s1 = min(T, s0 + c_step)
+					bf_s = np.asarray(B_final[s0:s1], dtype=np.float64)
+					bf_s[:, s3_ok] += B_jk[s0:s1][:, s3_ok]
+					if has_off_ccd:
+						raw_az_c = np.nan_to_num(np.asarray(flux_raw[s0:s1], dtype=np.float64)[:, always_zero_2d], nan=0.0)
+						bf_s[:, always_zero_2d] = raw_az_c
+					B_final[s0:s1] = bf_s.astype(bkg_dtype, copy=False)
+			del B_jk
+		del D_work
+
+	prnu_flat_applied = False
+	if prnu_flat is not None:
+		pf_2d = np.asarray(prnu_flat, dtype=np.float64)
+		if pf_2d.shape != (ny, nx):
+			raise ValueError(f'prnu_flat shape {pf_2d.shape} does not match frame shape {(ny, nx)}')
+		pf_2d = np.nan_to_num(pf_2d, nan=0.0)
+		pf_ok = on_ccd_ref & (~non_imaging_2d)
+		pf_2d = np.where(pf_ok, pf_2d, 0.0)
+		if np.any(pf_2d != 0.0) and np.any(valid_f):
+			with warnings.catch_warnings():
+				warnings.simplefilter('ignore', RuntimeWarning)
+				b_ref_2d = np.nanmedian(np.asarray(B_final[q_idx], dtype=np.float64), axis=0) if len(q_idx) > 0 else np.zeros((ny, nx), dtype=np.float64)
+			b_ref_2d = np.nan_to_num(b_ref_2d, nan=0.0)
+			for s0 in range(0, T, c_step):
+				s1 = min(T, s0 + c_step)
+				bf_s = np.asarray(B_final[s0:s1], dtype=np.float64)
+				bf_s[:, pf_ok] += pf_2d[None, pf_ok] * (bf_s[:, pf_ok] - b_ref_2d[None, pf_ok])
+				if has_off_ccd:
+					raw_az_c = np.nan_to_num(np.asarray(flux_raw[s0:s1], dtype=np.float64)[:, always_zero_2d], nan=0.0)
+					bf_s[:, always_zero_2d] = raw_az_c
+				B_final[s0:s1] = bf_s.astype(bkg_dtype, copy=False)
+			prnu_flat_applied = True
+
 	# 7. Subtract background + straps in raw detector coordinates prior to order-5 shifting
 	flux_for_shift = _MaskedRawCubeView(flux_raw, trans_nan_3d) if trans_nan_3d is not None else flux_raw
 	if use_gpu:
@@ -2727,6 +3814,90 @@ def fit_spline_strap_background(
 		non_img_non_zero = non_imaging_2d & (~always_zero_2d)
 		if np.any(non_img_non_zero):
 			aligned_clean[:, non_img_non_zero] = np.nan
+
+	# 7b. Stage-2 zero-leak blind-spot refinement on elevated-sky aligned difference frames
+	stage2_diag = dict(mode=_s2_mode, enabled=bool(diff and stage2_refine and _s2_mode != 'none' and (not multi_comp)), n_active_frames=0)
+	if diff and stage2_refine and _s2_mode != 'none' and (not multi_comp) and ny >= 25 and nx >= 25 and np.any(valid_f):
+		sky_q = float(np.nanmedian(sky_med[q_idx])) if len(q_idx) > 0 else float(np.nanmedian(sky_med[valid_f]))
+		if not np.isfinite(sky_q):
+			sky_q = 0.0
+		with warnings.catch_warnings():
+			warnings.simplefilter('ignore', RuntimeWarning)
+			mad_q = float(1.4826 * np.nanmedian(np.abs(sky_med[q_idx] - sky_q))) if len(q_idx) > 0 else 0.0
+		if not np.isfinite(mad_q):
+			mad_q = 0.0
+		hi_thresh = max(sky_q + 5.0 * max(mad_q, float(sigma_q)), 150.0)
+		hi_frames = np.flatnonzero(valid_f & np.isfinite(sky_med) & (sky_med > hi_thresh))
+		stage2_diag['n_active_frames'] = int(len(hi_frames))
+		if len(hi_frames) >= 4:
+			R_hi = np.asarray(aligned_clean[hi_frames], dtype=np.float64).copy()
+			B_hi_al = _cpu_shift_star_only_and_nan(
+				np.maximum(np.asarray(B_final[hi_frames], dtype=np.float64), 0.0),
+				np.zeros((len(hi_frames), ny, nx), dtype=np.float64),
+				sh_arr[hi_frames], bad_frames[hi_frames], n_jobs=n_jobs, out_dtype=np.float64,
+			)
+			b_med_fill = float(np.nanmedian(B_final[hi_frames]))
+			if not np.isfinite(b_med_fill):
+				b_med_fill = 0.0
+			B_hi_al = np.maximum(np.nan_to_num(B_hi_al, nan=b_med_fill), 0.0)
+			sig2_hi = B_hi_al / max(float(t_exp_eff), 1.0) + float(sigma_q) ** 2
+
+			border = np.zeros((ny, nx), dtype=bool)
+			border[:2, :] = True
+			border[-2:, :] = True
+			border[:, :2] = True
+			border[:, -2:] = True
+			bad_hi = (~np.isfinite(R_hi)) | border[None, :, :] | non_imaging_2d[None, :, :]
+			if dyn_bad_3d is not None and np.any(dyn_bad_3d[hi_frames]):
+				for li, gi in enumerate(hi_frames):
+					db_i = dyn_bad_3d[gi]
+					if np.any(db_i):
+						bad_hi[li] |= nd_shift(db_i.astype(np.float64), [float(sh_arr[gi, 0]), float(sh_arr[gi, 1])], mode='nearest', order=1) > 0.15
+			on_ccd_al = (~np.all(bad_hi, axis=0)) & on_ccd_ref & (~border) & (~non_imaging_2d)
+
+			max_dx = int(np.ceil(np.nanmax(np.abs(sh_arr[:, 1])))) if np.isfinite(sh_arr).any() else 1
+			s_eval_cols = physical_strap_columns(nx, col_1, expand=max(3, 1 + max_dx)) if col_1 > 0 else np.array([], dtype=int)
+			s_eval_2d = np.zeros((ny, nx), dtype=bool)
+			if len(s_eval_cols) > 0:
+				s_eval_2d[:, s_eval_cols] = True
+			elif len(strap_3) > 0:
+				s_eval_2d[:, strap_3] = True
+
+			sky_al = on_ccd_al & (~s_eval_2d) & (~sat_mask) & (w_static > 0.55)
+			if int(np.sum(sky_al)) < 200:
+				sky_al = on_ccd_al & (~sat_mask) & (w_static > 0.30)
+			donor_ok = on_ccd_al & (~sat_mask) & (~s_eval_2d) & (w_static > 0.25)
+			if int(np.sum(donor_ok)) < 200:
+				donor_ok = on_ccd_al & (~sat_mask) & (w_static > 0.15)
+			ws_v3 = np.where(on_ccd_al & (~sat_mask) & (~s_eval_2d) & (w_static > 0.10), np.maximum(w_static, 0.30), 0.0)
+			if int(np.sum(ws_v3 > 0.25)) < 200:
+				ws_v3 = np.where(on_ccd_al & (~sat_mask) & (w_static > 0.10), np.maximum(w_static, 0.30), 0.0)
+
+			local_f = np.arange(len(hi_frames), dtype=np.int64)
+			B_s2_tot = np.zeros_like(R_hi)
+			if _s2_mode in ('radon', 'radon_v3'):
+				mjd_hi = np.asarray(mjd, dtype=np.float64)[hi_frames] if mjd is not None else None
+				B_rad, rad_diag = fit_stage2_radon_curv_jackknife(
+					R_hi, sig2_hi, bad_hi, donor_ok, sky_al, local_f, mjd=mjd_hi, r_h=5.0,
+				)
+				B_s2_tot += B_rad
+				stage2_diag['radon'] = rad_diag
+				del B_rad
+			if _s2_mode in ('v3', 'radon_v3'):
+				B_v3, v3_diag = fit_stage2_outward_arc_v3(
+					R_hi - B_s2_tot, sig2_hi, bad_hi, on_ccd_al, sat_mask, ws_v3, sky_al,
+					local_f, r_h=4, n_jobs=n_jobs,
+				)
+				B_s2_tot += B_v3
+				stage2_diag['v3'] = v3_diag
+				del B_v3
+
+			if np.any(B_s2_tot != 0.0):
+				upd_mask = (~bad_hi) & np.isfinite(aligned_clean[hi_frames])
+				ac_hi = aligned_clean[hi_frames]
+				ac_hi[upd_mask] -= B_s2_tot[upd_mask].astype(out_dtype, copy=False)
+				aligned_clean[hi_frames] = ac_hi
+			del R_hi, B_hi_al, sig2_hi, bad_hi, B_s2_tot
 
 	# Lightweight streaming empirical white-noise & residual-excess diagnostics (<= 30 peak frames)
 	sigma_diff_counts = np.nan
@@ -2799,6 +3970,9 @@ def fit_spline_strap_background(
 		strap_rank=int(strap_diag.get('rank_used', 0)),
 		strap_fallback_static=bool(strap_diag.get('fallback_static', False)),
 		strap_diag=strap_diag,
+		strap_jackknife_diag=strap_jk_diag,
+		stage2_diag=stage2_diag,
+		prnu_flat_applied=bool(prnu_flat_applied),
 		flat_tier=flat_tier,
 		flat_diag=flat_diag,
 		hunted_frame_frac=float(np.mean(hunted_pix > 0)),
@@ -3109,6 +4283,10 @@ def run_spline_background_reduce(tess, mask_scale=1, ref_start=None, ref_stop=No
 		texp_seconds=getattr(tess, '_texp_seconds', None),
 		conv_strap=bool(getattr(tess, '_bkg_conv_strap', True)),
 		glare_flat=bool(getattr(tess, '_bkg_glare_flat', False)),
+		strap_jackknife=bool(getattr(tess, '_bkg_strap_jackknife', True)),
+		stage2_refine=bool(getattr(tess, '_bkg_stage2', True)),
+		stage2_mode=str(getattr(tess, '_bkg_stage2_mode', 'radon')),
+		prnu_flat=getattr(tess, '_bkg_prnu_flat', None),
 	)
 	if test_seed is not None:
 		flux_out = flux_out + test_seed

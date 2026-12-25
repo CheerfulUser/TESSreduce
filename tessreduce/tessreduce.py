@@ -151,7 +151,8 @@ class tessreduce():
 				 bkg_temporal_window=501,ref_ind=None,ref_type='stack',ref_time_window=2,ref_image=None,vector_path=None,refine_shifts=True,
 				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=True,align_max_sources=200,create_lc=True,center_mask=True,timing=False,event_time=None,gpu=False,
 				 bkg_method='default',bkg_knot_step=10.0,bkg_lam=25.0,bkg_min_sky_frac=0.50,
-				 bkg_conv_strap=True,bkg_glare_flat=False):
+				 bkg_conv_strap=True,bkg_glare_flat=False,bkg_strap_jackknife=True,
+				 bkg_stage2=True,bkg_stage2_mode='radon',bkg_prnu_flat=None):
 
 		"""
 		Class for extracting reduced TESS photometry around a target coordinate or event. 
@@ -274,6 +275,13 @@ class tessreduce():
 		self._bkg_min_sky_frac = float(bkg_min_sky_frac)
 		self._bkg_conv_strap = bool(bkg_conv_strap)
 		self._bkg_glare_flat = bool(bkg_glare_flat)
+		self._bkg_strap_jackknife = bool(bkg_strap_jackknife)
+		self._bkg_stage2 = bool(bkg_stage2)
+		_s2m = str(bkg_stage2_mode).lower()
+		if _s2m not in ('radon', 'v3', 'radon_v3', 'none'):
+			raise ValueError(f"bkg_stage2_mode must be 'radon', 'v3', 'radon_v3', or 'none', got {bkg_stage2_mode!r}")
+		self._bkg_stage2_mode = _s2m
+		self._bkg_prnu_flat = bkg_prnu_flat
 		self._bkg_gauss_sigma = bkg_gauss_sigma
 		# Gaussian smoothing (px) of the pass-2 background in high scattered-light frames (Earth/Moon angle < 30 deg or
 		# background > 300 counts); None (default) = bkg_gauss_sigma. The former 2 px made the background under masked
