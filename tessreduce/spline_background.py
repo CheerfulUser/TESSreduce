@@ -2816,31 +2816,43 @@ def _streamline_linear_pred_2d(R_2d, sd_2d, ok_2d, ty, tx, coh,
 	if not s_vals:
 		return np.zeros((ny, nx), dtype=np.float64)
 	S = np.stack(s_vals, axis=0)
+	M = S.shape[0]
 	sp = np.array(s_pos, dtype=np.float64)
 	fin = np.isfinite(S)
 	cnt = np.sum(fin, axis=0)
-	with warnings.catch_warnings():
-		warnings.simplefilter('ignore', RuntimeWarning)
-		med = np.nanmedian(S, axis=0)
-	sd_b = np.maximum(sd_2d, 0.25)[None, :, :]
-	tw = np.where(fin, _tukey_weights(np.where(fin, (S - med[None, :, :]) / sd_b, 0.0), c=tukey_c), 0.0)
-	ws = np.exp(-0.5 * (sp / float(s_scale)) ** 2)[:, None, None]
+	act = np.flatnonzero(cnt >= int(min_donors))
+	if act.size == 0:
+		return np.zeros((ny, nx), dtype=np.float64)
+	# Exact masked median via +inf sort restricted strictly to eligible pixels
+	Sa = S.reshape(M, -1)[:, act]
+	fa = fin.reshape(M, -1)[:, act]
+	ca = cnt.ravel()[act]
+	idx_a = np.arange(act.size)
+	lo_a = (ca - 1) // 2
+	hi_a = ca // 2
+	s_inf = np.where(fa, Sa, np.inf)
+	s_inf.sort(axis=0)
+	med_ok = 0.5 * (s_inf[lo_a, idx_a] + s_inf[hi_a, idx_a])
+	sd_a = np.maximum(sd_2d.ravel()[act], 0.25)
+	tw = np.where(fa, _tukey_weights(np.where(fa, (Sa - med_ok[None, :]) / sd_a[None, :], 0.0), c=tukey_c), 0.0)
+	ws = np.exp(-0.5 * (sp / float(s_scale)) ** 2)[:, None]
 	w = tw * ws
-	sz = np.where(fin, S, 0.0)
-	sn = (sp / float(r_max))[:, None, None]
+	sz = np.where(fa, Sa, 0.0)
+	sn = (sp / float(r_max))[:, None]
 	a00 = np.sum(w, axis=0)
 	a01 = np.sum(w * sn, axis=0)
 	a11 = np.sum(w * sn * sn, axis=0) + float(slope_ridge)
 	b0 = np.sum(w * sz, axis=0)
 	b1 = np.sum(w * sn * sz, axis=0)
 	det = a00 * a11 - a01 * a01
-	c0 = np.where((cnt >= min_donors) & (det > 1e-10) & (a00 > 1e-10), (a11 * b0 - a01 * b1) / np.maximum(det, 1e-12), 0.0)
-	med_ok = np.where(np.isfinite(med), med, 0.0)
-	with warnings.catch_warnings():
-		warnings.simplefilter('ignore', RuntimeWarning)
-		mad_s = np.maximum(1.4826 * np.nanmedian(np.abs(np.where(fin, S - med_ok[None, :, :], np.nan)), axis=0), sd_2d)
+	c0 = np.where((det > 1e-10) & (a00 > 1e-10), (a11 * b0 - a01 * b1) / np.maximum(det, 1e-12), 0.0)
+	d_inf = np.where(fa, np.abs(Sa - med_ok[None, :]), np.inf)
+	d_inf.sort(axis=0)
+	mad_s = np.maximum(1.4826 * 0.5 * (d_inf[lo_a, idx_a] + d_inf[hi_a, idx_a]), sd_2d.ravel()[act])
 	c0 = np.where(np.isfinite(c0) & (np.abs(c0 - med_ok) <= 2.5 * np.nan_to_num(mad_s, nan=1e6)), c0, med_ok)
-	return np.where((cnt >= min_donors) & np.isfinite(c0), c0, 0.0)
+	out = np.zeros(ny * nx, dtype=np.float64)
+	out[act] = np.where(np.isfinite(c0), c0, 0.0)
+	return out.reshape(ny, nx)
 
 
 def fit_stage2_donut_streamline(
@@ -2918,14 +2930,17 @@ def fit_stage2_donut_streamline(
 				return (int(fi), g * p, g)
 		return None
 
+	active_frames = frames
 	for _ in range(int(n_passes)):
-		if nw > 1 and len(frames) > 1:
-			p_res = Parallel(n_jobs=min(nw, len(frames)), backend='threading')(
-				delayed(_sl_one)(fi) for fi in frames
+		if len(active_frames) == 0:
+			break
+		if nw > 1 and len(active_frames) > 1:
+			p_res = Parallel(n_jobs=min(nw, len(active_frames)), backend='threading')(
+				delayed(_sl_one)(fi) for fi in active_frames
 			)
 		else:
-			p_res = [_sl_one(fi) for fi in frames]
-		any_p = False
+			p_res = [_sl_one(fi) for fi in active_frames]
+		next_active = []
 		for item in p_res:
 			if item is None:
 				continue
@@ -2935,9 +2950,10 @@ def fit_stage2_donut_streamline(
 			work[fi] = np.where(np.isfinite(y), y - sub, np.nan)
 			touched.add(fi)
 			gammas.append(g)
-			any_p = True
-		if not any_p:
+			next_active.append(fi)
+		if not next_active:
 			break
+		active_frames = np.asarray(next_active, dtype=np.int64)
 	return B_out, dict(
 		n_active_frames=len(touched),
 		med_gamma=round(float(np.median(gammas)), 3) if gammas else 0.0,
