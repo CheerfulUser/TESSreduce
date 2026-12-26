@@ -1323,7 +1323,7 @@ class TestGpuKernelParity(unittest.TestCase):
 		from tessreduce.spline_background import fit_spline_strap_background, physical_strap_columns
 
 		rng = np.random.default_rng(2029)
-		n_ep = 14
+		n_ep = 24
 		T, NY, NX = 2 * n_ep, 64, 64
 		col1 = 100
 		strap_cols = physical_strap_columns(NX, col1, expand=0)
@@ -1356,20 +1356,25 @@ class TestGpuKernelParity(unittest.TestCase):
 
 		th = np.radians(30.0)
 		u = (xx - 32.0) * np.cos(th) + (yy - 32.0) * np.sin(th)
-		ridge = 28.0 * np.exp(-0.5 * ((u - 1.5) / 1.8) ** 2) + 12.0 * np.cos(2.0 * np.pi * u / 10.0)
-		sky_e = np.concatenate([np.full(5, 110.0), np.linspace(1200.0, 2600.0, n_ep - 5)])
+		ridge = (
+			36.0 * np.exp(-0.5 * ((u - 1.5) / 1.8) ** 2)
+			+ 16.0 * np.cos(2.0 * np.pi * u / 10.0)
+			+ 18.0 * np.sin(2.0 * np.pi * xx / 17.0) * np.cos(2.0 * np.pi * yy / 19.0)
+		)
+		# 15 quiet + 9 bright frames per orbit so median sky stays quiet (~110 e-/s)
+		sky_e = np.concatenate([np.full(15, 110.0), np.linspace(1200.0, 4200.0, n_ep - 15)])
 		sky = np.concatenate([sky_e, sky_e])
 
 		flux_raw = np.empty((T, NY, NX), dtype=np.float64)
 		for t in range(T):
-			amp_r = max(0.0, (sky[t] - 110.0) / 2490.0)
+			amp_r = max(0.0, (sky[t] - 110.0) / 4090.0)
 			b_t = sky[t] * (1.0 + 0.12 * (xx - 32.0) / 32.0) + amp_r * ridge
 			b_t[:, sc] *= 1.04
 			flux_raw[t] = star_scene + b_t + rng.normal(0.0, 0.7, (NY, NX))
 
 		# Dynamic column bleed on one bright frame so bleed isolation executes (>0)
-		flux_raw[8, 22:34, 32] = 8.8e4
-		flux_raw[8, 18:38, 32] += 1.5e4
+		flux_raw[18, 22:34, 32] = 8.8e4
+		flux_raw[18, 18:38, 32] += 1.5e4
 
 		eflux = np.full((T, NY, NX), 0.7, dtype=np.float32)
 		wcs = WCS(naxis=2)
