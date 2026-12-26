@@ -86,6 +86,7 @@ def _run_reduce(tpf_path, gaia_csv, bkg_method, n_jobs=4, use_gpu=False):
 			num_cores=n_jobs,
 			backend='threading',
 			sourcehunt=True,
+			create_lc=False,
 			bkg_method=bkg_method,
 			ref_type='stack',
 			gpu=bool(use_gpu),
@@ -123,14 +124,30 @@ def main():
 	print(f"  stage2_diag: n_hi={s2d.get('n_hi_frames', 0)} t_radon={s2d.get('t_radon_s', 0)}s t_sl={s2d.get('t_streamline_s', 0)}s t_orb={s2d.get('t_orbit_s', 0)}s sh_fix={diag.get('shift_outliers_fixed', 0)}", flush=True)
 	print(f"  orbit_svd: {s2d.get('orbit_svd', {})}", flush=True)
 
+	R_spl = np.asarray(r_spl.flux, dtype=np.float64)
+	B_spl = np.asarray(r_spl.bkg, dtype=np.float64)
+	rc = np.asarray(r_spl.ref, dtype=np.float64)
+	wcs_spl = r_spl.wcs
+	del r_spl
+	import gc
+	gc.collect()
+
+	# Save spline-only checkpoint metrics immediately before running default 2-stage
+	p_part = os.path.join(bench_out, f'full_sector_{lbl}_spline_ckpt.json')
+	with open(p_part, 'w') as f:
+		json.dump(dict(
+			field=lbl, T=int(T), dt_spline_s=round(dt_spl, 1),
+			shift_outliers_fixed=int(diag.get('shift_outliers_fixed', 0)),
+			stage2_diag={k: v for k, v in s2d.items() if k in ('mode', 'enabled', 'n_hi_frames', 't_radon_s', 't_streamline_s', 't_orbit_s', 'orbit_svd')},
+		), f, indent=2)
+
 	# Run default 2-stage for apples-to-apples full-sector comparison
 	r_def, dt_def = _run_reduce(tpf_path, gaia_csv, 'default', n_jobs=n_jobs, use_gpu=use_gpu)
 	print(f"  default done in {dt_def:.1f}s", flush=True)
 
-	R_spl = np.asarray(r_spl.flux, dtype=np.float64)
-	B_spl = np.asarray(r_spl.bkg, dtype=np.float64)
 	R_def = np.asarray(r_def.flux, dtype=np.float64)
-	rc = np.asarray(r_spl.ref, dtype=np.float64)
+	del r_def
+	gc.collect()
 	ny, nx = rc.shape
 
 	sky_1d = np.nanmedian(B_spl, axis=(1, 2))
@@ -166,7 +183,7 @@ def main():
 	# Build Gaia DataFrame with pixel coords for isolated star selection
 	import pandas as pd
 	gdf = pd.read_csv(gaia_csv)
-	gx, gy = r_spl.wcs.all_world2pix(gdf['ra'], gdf['dec'], 0)
+	gx, gy = wcs_spl.all_world2pix(gdf['ra'], gdf['dec'], 0)
 	gdf['x'], gdf['y'] = gx, gy
 	star = _pick_isolated_gaia_star(gdf, on_ccd, rc)
 	if star is not None:
