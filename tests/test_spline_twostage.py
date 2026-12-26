@@ -598,6 +598,29 @@ class TestSplineTwoStage(unittest.TestCase):
 		assert_allclose(S4, S1, rtol=1e-12, atol=1e-12)
 		self.assertEqual(ds4['n_active_frames'], ds1['n_active_frames'])
 
+	def test_partial_zero_cliff_frame_and_zodiacal_hi_thresh(self):
+		rng = np.random.default_rng(9201)
+		T, ny, nx = 40, 48, 48
+		# Ecliptic-like zodiacal drift (145..176 e-/s) + 5 genuine Earthshine peaks (2500 e-/s)
+		sky = np.linspace(145.0, 176.0, T)
+		sky[30:35] = 2500.0
+		flux_raw = sky[:, None, None] + rng.normal(0.0, 0.8, (T, ny, nx))
+		# Inject one partial-zero corrupted cliff frame (67% zero, 33% 46000 e-/s)
+		flux_raw[0, :, :32] = 0.0
+		flux_raw[0, :, 32:] = 46000.0
+		eflux = np.full((ny, nx), 0.8, dtype=np.float64)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		mjd = 60000.0 + np.arange(T, dtype=np.float64) * (600.0 / 86400.0)
+		out, _, _, diag = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 5, None, None, 0, None,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+		)
+		self.assertEqual(diag['partial_zero_frames'], 1)
+		self.assertTrue(np.all(np.isnan(out[0])))
+		self.assertTrue(np.all(np.isfinite(out[5])), msg=f"nan_cnt={int(np.sum(~np.isfinite(out[5])))} hi_thresh={diag['stage2_diag']['hi_thresh']} n_hi={diag['stage2_diag']['n_hi_frames']} dyn={diag['dynamic_bleed_frames']} off={diag['off_ccd_ref_pixels']} n_comp={diag['n_imaging_components']}")
+		self.assertGreater(diag['stage2_diag']['hi_thresh'], 180.0)
+		self.assertLessEqual(diag['stage2_diag']['n_hi_frames'], 8)
+
 
 if __name__ == '__main__':
 	unittest.main()

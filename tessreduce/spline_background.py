@@ -3336,6 +3336,23 @@ def fit_spline_strap_background(
 	always_zero_2d, trans_nan_3d = _detect_off_ccd_and_raw_nans(
 		flux_raw, eflux, valid_f, raw_nan_mask=raw_nan_mask, use_gpu=use_gpu, chunk=c_step
 	)
+	# Reject partial-zero corrupted frames (e.g. QUALITY=18432 cliff frames where >25% of CCD is zeroed)
+	# before imaging component classification so cliff edges cannot split the CCD.
+	n_partial_zero = 0
+	on_any_2d = ~always_zero_2d
+	if int(np.sum(on_any_2d)) >= 100 and np.any(valid_f):
+		fz_t = np.zeros(T, dtype=np.float64)
+		im_flat_idx = np.flatnonzero(on_any_2d.ravel())
+		for s0 in range(0, T, c_step):
+			s1 = min(T, s0 + c_step)
+			sub_im = np.asarray(flux_raw[s0:s1]).reshape(s1 - s0, ny * nx)[:, im_flat_idx]
+			fz_t[s0:s1] = np.mean((sub_im == 0.0) | (~np.isfinite(sub_im)), axis=1)
+		if float(np.median(fz_t[valid_f])) < 0.10:
+			partial_zero_f = valid_f & (fz_t > 0.25)
+			n_partial_zero = int(np.sum(partial_zero_f))
+			if n_partial_zero > 0:
+				bad_frames = bad_frames | partial_zero_f
+				valid_f = ~bad_frames
 	imaging_mask_2d, comps = _classify_imaging_components(flux_raw, valid_f, always_zero_2d)
 	non_imaging_2d = ~imaging_mask_2d
 	has_non_imaging = bool(np.any(non_imaging_2d))
@@ -3372,6 +3389,12 @@ def fit_spline_strap_background(
 		flux_raw, mjd, ref_ind, time_window=0.85, max_frames=300,
 		ref_start=ref_start, ref_stop=ref_stop, use_gpu=use_gpu
 	)
+	if n_partial_zero > 0 and len(q_idx) > 0:
+		q_keep = q_idx[valid_f[q_idx]]
+		if len(q_keep) > 0:
+			q_idx = q_keep
+		elif np.any(valid_f):
+			q_idx = np.flatnonzero(valid_f)[:min(30, int(np.sum(valid_f)))]
 	if has_non_imaging or has_off_ccd or (trans_nan_3d is not None and np.any(trans_nan_3d[q_idx])):
 		q_sh = []
 		for i in q_idx:
@@ -4488,10 +4511,21 @@ def fit_spline_strap_background(
 			mad_q = float(1.4826 * np.nanmedian(np.abs(sky_med[q_idx] - sky_q))) if len(q_idx) > 0 else 0.0
 		if not np.isfinite(mad_q):
 			mad_q = 0.0
-		hi_thresh = max(sky_q + 5.0 * max(mad_q, float(sigma_q)), 150.0)
+		sky_q_hi, mad_q_hi = sky_q, mad_q
+		sky_v = sky_med[valid_f & np.isfinite(sky_med)]
+		if len(sky_v) >= 20:
+			q60_sub = sky_v[sky_v <= float(np.percentile(sky_v, 60.0))]
+			if len(q60_sub) >= 10:
+				q60_med = float(np.median(q60_sub))
+				if q60_med <= 1.5 * max(sky_q, 1.0):
+					q60_mad = float(1.4826 * np.median(np.abs(q60_sub - q60_med)))
+					sky_q_hi = max(sky_q_hi, q60_med)
+					mad_q_hi = max(mad_q_hi, q60_mad)
+		hi_thresh = max(sky_q_hi + 5.0 * max(mad_q_hi, float(sigma_q)), 150.0)
 		hi_frames = np.flatnonzero(valid_f & np.isfinite(sky_med) & (sky_med > hi_thresh))
 		stage2_diag['n_active_frames'] = int(len(hi_frames))
 		stage2_diag['n_hi_frames'] = int(len(hi_frames))
+		stage2_diag['hi_thresh'] = round(float(hi_thresh), 2)
 		if len(hi_frames) >= 4:
 			R_hi = np.asarray(aligned_clean[hi_frames], dtype=np.float64).copy()
 			if use_gpu:
@@ -4663,6 +4697,7 @@ def fit_spline_strap_background(
 		n_imaging_components=int(len(comps)),
 		t_exp_eff_seconds=float(t_exp_eff),
 		off_ccd_ref_pixels=int(np.sum(~on_ccd_ref)),
+		partial_zero_frames=int(n_partial_zero),
 		dynamic_bleed_frames=n_dyn_bleed_frames,
 		shift_outliers_fixed=len(shift_outlier_frames),
 		shift_outlier_frames=shift_outlier_frames,

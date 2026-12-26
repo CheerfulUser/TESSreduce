@@ -121,7 +121,7 @@ def main():
 	T = len(mjd)
 	dm_min = np.diff(np.sort(mjd[np.isfinite(mjd)])) * 1440.0
 	print(f"  spline done in {dt_spl:.1f}s | T={T} span={np.nanmax(mjd)-np.nanmin(mjd):.2f}d med_dt={np.median(dm_min):.2f}m max_gap={np.max(dm_min)/1440:.2f}d", flush=True)
-	print(f"  stage2_diag: n_hi={s2d.get('n_hi_frames', 0)} t_radon={s2d.get('t_radon_s', 0)}s t_sl={s2d.get('t_streamline_s', 0)}s t_orb={s2d.get('t_orbit_s', 0)}s sh_fix={diag.get('shift_outliers_fixed', 0)}", flush=True)
+	print(f"  stage2_diag: n_hi={s2d.get('n_hi_frames', 0)} hi_thresh={s2d.get('hi_thresh', None)} t_radon={s2d.get('t_radon_s', 0)}s t_sl={s2d.get('t_streamline_s', 0)}s t_orb={s2d.get('t_orbit_s', 0)}s sh_fix={diag.get('shift_outliers_fixed', 0)} part_z={diag.get('partial_zero_frames', 0)}", flush=True)
 	print(f"  orbit_svd: {s2d.get('orbit_svd', {})}", flush=True)
 
 	R_spl = np.asarray(r_spl.flux, dtype=np.float64)
@@ -137,8 +137,9 @@ def main():
 	with open(p_part, 'w') as f:
 		json.dump(dict(
 			field=lbl, T=int(T), dt_spline_s=round(dt_spl, 1),
+			partial_zero_frames=int(diag.get('partial_zero_frames', 0)),
 			shift_outliers_fixed=int(diag.get('shift_outliers_fixed', 0)),
-			stage2_diag={k: v for k, v in s2d.items() if k in ('mode', 'enabled', 'n_hi_frames', 't_radon_s', 't_streamline_s', 't_orbit_s', 'orbit_svd')},
+			stage2_diag={k: v for k, v in s2d.items() if k in ('mode', 'enabled', 'n_hi_frames', 'hi_thresh', 't_radon_s', 't_streamline_s', 't_orbit_s', 'orbit_svd')},
 		), f, indent=2)
 
 	# Run default 2-stage for apples-to-apples full-sector comparison
@@ -209,8 +210,9 @@ def main():
 		pk_sky=round(float(sky_1d[pk_t]), 1),
 		dt_default_s=round(dt_def, 1),
 		dt_spline_s=round(dt_spl, 1),
+		partial_zero_frames=int(diag.get('partial_zero_frames', 0)),
 		shift_outliers_fixed=int(diag.get('shift_outliers_fixed', 0)),
-		stage2_diag={k: v for k, v in s2d.items() if k in ('mode', 'enabled', 'n_hi_frames', 't_radon_s', 't_streamline_s', 't_orbit_s', 'orbit_svd')},
+		stage2_diag={k: v for k, v in s2d.items() if k in ('mode', 'enabled', 'n_hi_frames', 'hi_thresh', 't_radon_s', 't_streamline_s', 't_orbit_s', 'orbit_svd')},
 		empty_sky=dict(
 			spot=[int(sx), int(sy)],
 			all_rms_def=round(_rms_mad(lc_sky_d), 2),
@@ -246,11 +248,24 @@ def main():
 	t_d = mjd - float(np.nanmin(mjd))
 	fig, axes = plt.subplots(3, 2, figsize=(12.6, 8.8), gridspec_kw={'wspace': 0.25, 'hspace': 0.44, 'top': 0.90, 'bottom': 0.07, 'left': 0.07, 'right': 0.95})
 
+	# Helper to prevent rare unmasked default-pipeline cliff outliers from flattening display scale
+	def _robust_ylim(ax, *arrs):
+		vals = np.concatenate([np.asarray(a, dtype=np.float64).ravel() for a in arrs if a is not None])
+		vals = vals[np.isfinite(vals)]
+		if len(vals) < 10:
+			return
+		lo, hi = np.percentile(vals, [0.3, 99.7])
+		v_min, v_max = float(np.min(vals)), float(np.max(vals))
+		span = max(hi - lo, 20.0)
+		if (v_max - v_min) > 4.0 * span:
+			ax.set_ylim(lo - 0.15 * span, hi + 0.15 * span)
+
 	# Row 1: Empty-sky aperture LC (full sector + +/- 90 min peak zoom)
 	ax = axes[0, 0]
 	ax.plot(t_d, lc_sky_d, 'o', color='royalblue', ms=1.2, mew=0, alpha=0.55, label=f"Default 2-stage (RMS {_rms_mad(lc_sky_d):.1f}, hi {_rms_mad(lc_sky_d, elev):.1f})")
 	ax.plot(t_d, lc_sky_s, 'o', color='black', ms=1.2, mew=0, alpha=0.75, label=f"Spline+2c (RMS {_rms_mad(lc_sky_s):.1f}, hi {_rms_mad(lc_sky_s, elev):.1f})")
 	ax.axhline(0.0, color='gray', lw=0.6, ls=':')
+	_robust_ylim(ax, lc_sky_s, lc_sky_d)
 	ax.set_title(f"{TITLES[lbl]} empty sky $(x={sx}, y={sy})$ — Full sector ($T={T}$)", fontsize=8.8, pad=3.0)
 	ax.set_ylabel(r'Aperture flux (e$^-$/s)', fontsize=9.0)
 	ax.set_xlabel('Time from sector start (d)', fontsize=9.0)
@@ -260,6 +275,7 @@ def main():
 	ax.plot(dt_pk_m[zm], lc_sky_d[zm], 'o-', color='royalblue', ms=1.8, lw=0.6, alpha=0.8, label=f"Default (RMS {_rms_mad(lc_sky_d, zm):.1f})")
 	ax.plot(dt_pk_m[zm], lc_sky_s[zm], 'o', color='black', ms=2.0, mew=0, label=f"Spline+2c (RMS {_rms_mad(lc_sky_s, zm):.1f})")
 	ax.axhline(0.0, color='gray', lw=0.6, ls=':')
+	_robust_ylim(ax, lc_sky_s[zm], lc_sky_d[zm])
 	ax.set_title(f"Peak Earthshine zoom ($t={pk_t}$, sky={sky_1d[pk_t]:.0f}\\,e$^-$\\!/s)", fontsize=8.8, pad=3.0)
 	ax.set_xlabel('Time from peak sky (min)', fontsize=9.0)
 	ax.legend(fontsize=6.6, frameon=True, loc='best')
@@ -270,6 +286,7 @@ def main():
 		ax.plot(t_d, lc_st_d, 'o', color='royalblue', ms=1.2, mew=0, alpha=0.55, label=f"Default (RMS {_rms_mad(lc_st_d):.1f}, hi {_rms_mad(lc_st_d, elev):.1f})")
 		ax.plot(t_d, lc_st_s, 'o', color='black', ms=1.2, mew=0, alpha=0.75, label=f"Spline+2c (RMS {_rms_mad(lc_st_s):.1f}, hi {_rms_mad(lc_st_s, elev):.1f})")
 		ax.axhline(0.0, color='gray', lw=0.6, ls=':')
+		_robust_ylim(ax, lc_st_s, lc_st_d)
 		ax.set_title(f"{TITLES[lbl]} real Gaia star ($G={smag:.1f}$, $x={ssx}, y={ssy}$)", fontsize=8.8, pad=3.0)
 		ax.set_ylabel(r'Diff. flux (e$^-$/s)', fontsize=9.0)
 		ax.set_xlabel('Time from sector start (d)', fontsize=9.0)
@@ -278,6 +295,7 @@ def main():
 		ax.plot(dt_pk_m[zm], lc_st_d[zm], 'o-', color='royalblue', ms=1.8, lw=0.6, alpha=0.8, label=f"Default (RMS {_rms_mad(lc_st_d, zm):.1f})")
 		ax.plot(dt_pk_m[zm], lc_st_s[zm], 'o', color='black', ms=2.0, mew=0, label=f"Spline+2c (RMS {_rms_mad(lc_st_s, zm):.1f})")
 		ax.axhline(0.0, color='gray', lw=0.6, ls=':')
+		_robust_ylim(ax, lc_st_s[zm], lc_st_d[zm])
 		ax.set_title(f"Real Gaia star — peak Earthshine zoom", fontsize=8.8, pad=3.0)
 		ax.set_xlabel('Time from peak sky (min)', fontsize=9.0)
 		ax.legend(fontsize=6.6, frameon=True, loc='best')
