@@ -12,6 +12,7 @@ from tessreduce.spline_background import (
 	_fit_strap_row_jackknife_huber,
 	fit_spline_strap_background,
 	fit_stage2_donut_streamline,
+	fit_stage2_orbit_svd,
 	fit_stage2_outward_arc_v3,
 	fit_stage2_radon_curv_jackknife,
 	physical_strap_columns,
@@ -47,13 +48,14 @@ def _q5_prf_and_ann(R_inj, R_base, prf9, bare_ann, sy, sx, frames, amp, tar_ap=3
 	pinv0 = np.linalg.pinv(A)[0]
 	prfs, anns = [], []
 	for t in frames:
+		a_t = float(amp[t]) if np.ndim(amp) > 0 else float(amp)
 		diff = R_inj[t] - R_base[t]
 		ann_v = diff[ann]
 		ann_v = ann_v[np.isfinite(ann_v)]
 		sky_bg = float(np.median(ann_v)) if len(ann_v) > 0 else 0.0
-		anns.append((float(np.nansum(diff[ap])) - int(np.sum(ap & np.isfinite(diff))) * sky_bg) / (amp * bare_ann))
+		anns.append((float(np.nansum(diff[ap])) - int(np.sum(ap & np.isfinite(diff))) * sky_bg) / (a_t * bare_ann))
 		stamp = diff[sy - 5:sy + 6, sx - 5:sx + 6].ravel()
-		prfs.append(float(pinv0 @ stamp) / amp)
+		prfs.append(float(pinv0 @ stamp) / a_t)
 	return float(np.median(prfs)), float(np.median(anns))
 
 
@@ -459,6 +461,66 @@ class TestSplineTwoStage(unittest.TestCase):
 		self.assertLess(rms1, 0.50 * rms0)
 		self.assertEqual(d_null['n_active_frames'], 0)
 		assert_allclose(B_null, 0.0, atol=0.0)
+
+	def test_stage2_orbit_svd_repeating_ridge_and_null(self):
+		rng = np.random.default_rng(2468)
+		ny, nx, n_ep = 64, 64, 18
+		T = 2 * n_ep
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		# Sky-dependent repeating ridge + PRNU-like pattern at exact same detector pixels
+		pat = 14.0 * np.exp(-0.5 * ((yy - 0.65 * xx - 10.0) / 2.3) ** 2) - 9.0 * np.exp(-0.5 * ((yy - 0.65 * xx - 16.0) / 2.5) ** 2)
+		sky_e = np.linspace(40000.0, 12000.0, n_ep)
+		sky = np.concatenate([sky_e, sky_e])
+		amp = (sky - 12000.0) / 28000.0
+		mjd = np.concatenate([np.linspace(0.0, 0.05, n_ep), np.linspace(13.0, 13.05, n_ep)])
+		mjd_1orb = np.concatenate([np.linspace(0.0, 0.05, n_ep), np.linspace(0.5, 0.55, n_ep)])
+		noise = rng.normal(0.0, 1.0, (T, ny, nx))
+		ridge = amp[:, None, None] * pat[None, :, :]
+		R_clean = noise + ridge
+		sig2 = np.ones_like(R_clean)
+		bad = np.zeros_like(R_clean, dtype=bool)
+		ok = np.ones((ny, nx), dtype=bool)
+		frames = np.arange(T, dtype=np.int64)
+
+		# 1. White-noise null and single-orbit early return
+		B_null, d_null = fit_stage2_orbit_svd(noise, sig2, bad, ok, mjd, sky, frames)
+		self.assertEqual(d_null['n_active_frames'], 0)
+		assert_allclose(B_null, 0.0, atol=0.0)
+		B_1orb, d_1orb = fit_stage2_orbit_svd(R_clean, sig2, bad, ok, mjd_1orb, sky, frames)
+		self.assertEqual(d_1orb['n_active_frames'], 0)
+		assert_allclose(B_1orb, 0.0, atol=0.0)
+
+		# 2. Strong suppression on repeating 2-orbit ridge (amp=0 at the 2 quietest frames)
+		B_c, d_c = fit_stage2_orbit_svd(R_clean, sig2, bad, ok, mjd, sky, frames)
+		self.assertGreaterEqual(d_c['n_active_frames'], T - 2)
+		rms0 = float(np.sqrt(np.mean(ridge ** 2)))
+		rms1 = float(np.sqrt(np.mean(((R_clean - B_c) - noise) ** 2)))
+		self.assertLess(rms1, 0.35 * rms0)
+
+		# 3. Zero leak on constant >13 d static transient, decaying SN, and 3-frame flare
+		prf = _gauss_prf9(0.85)
+		bare_ann = _bare_ann_frac(prf)
+		R_st = R_clean.copy()
+		R_st[:, 16:25, 42:51] += 200.0 * prf[None, :, :]
+		B_st, _ = fit_stage2_orbit_svd(R_st, sig2, bad, ok, mjd, sky, frames)
+		qp_st, _ = _q5_prf_and_ann(R_st - B_st, R_clean - B_c, prf, bare_ann, 20, 46, frames, 200.0)
+		self.assertGreaterEqual(qp_st, 0.995)
+		self.assertLessEqual(qp_st, 1.005)
+
+		dec_amp = 200.0 * (10.0 ** (-0.4 * 0.15 * mjd))
+		R_dec = R_clean.copy()
+		R_dec[:, 16:25, 42:51] += dec_amp[:, None, None] * prf[None, :, :]
+		B_dec, _ = fit_stage2_orbit_svd(R_dec, sig2, bad, ok, mjd, sky, frames)
+		qp_dec, _ = _q5_prf_and_ann(R_dec - B_dec, R_clean - B_c, prf, bare_ann, 20, 46, frames, dec_amp)
+		self.assertGreaterEqual(qp_dec, 0.990)
+		self.assertLessEqual(qp_dec, 1.010)
+
+		R_fl = R_clean.copy()
+		R_fl[22:25, 16:25, 42:51] += 120.0 * prf[None, :, :]
+		B_fl, _ = fit_stage2_orbit_svd(R_fl, sig2, bad, ok, mjd, sky, frames)
+		qp_fl, _ = _q5_prf_and_ann(R_fl - B_fl, R_clean - B_c, prf, bare_ann, 20, 46, [22, 23, 24], 120.0)
+		self.assertGreaterEqual(qp_fl, 0.995)
+		self.assertLessEqual(qp_fl, 1.005)
 
 
 if __name__ == '__main__':

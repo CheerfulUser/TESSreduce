@@ -2896,6 +2896,189 @@ def fit_stage2_donut_streamline(
 	)
 
 
+def _split_episodes_mjd(frames, mjd, max_gap_min=30.0):
+	"""Group sorted frame indices into contiguous episodes separated by > max_gap_min."""
+	idx = np.sort(np.asarray(frames, dtype=np.int64))
+	if len(idx) == 0:
+		return []
+	eps = [[int(idx[0])]]
+	for k in range(1, len(idx)):
+		dt_m = (float(mjd[idx[k]]) - float(mjd[idx[k - 1]])) * 1440.0
+		if not np.isfinite(dt_m) or dt_m > float(max_gap_min):
+			eps.append([int(idx[k])])
+		else:
+			eps[-1].append(int(idx[k]))
+	return [np.asarray(e, dtype=np.int64) for e in eps]
+
+
+def _fit_tukey_irls_basis(y, T_mat, sd, c=4.685, n_iter=5, ridge=1e-3,
+						  min_snr=4.0, min_gain=0.004, max_norm=50.0):
+	"""Noise-whitened Tukey-IRLS basis fit y ~= T_mat @ beta gated by Wald SNR and loss gain."""
+	K = T_mat.shape[1]
+	inv_s = 1.0 / np.maximum(sd, 1e-6)
+	Tw = T_mat * inv_s[:, None]
+	yw = y * inv_s
+	Ht0 = Tw.T @ Tw + float(ridge) * np.eye(K)
+	try:
+		beta = np.linalg.solve(Ht0, Tw.T @ yw)
+	except np.linalg.LinAlgError:
+		return np.zeros(K, dtype=np.float64), False, 0.0, 0.0
+	for _ in range(int(n_iter)):
+		r = yw - Tw @ beta
+		w = _tukey_weights(r, c=c)
+		H = (Tw.T * w[None, :]) @ Tw + float(ridge) * np.eye(K)
+		rhs = Tw.T @ (w * yw)
+		try:
+			beta = np.linalg.solve(H, rhs)
+		except np.linalg.LinAlgError:
+			return np.zeros(K, dtype=np.float64), False, 0.0, 0.0
+	bn = float(np.linalg.norm(beta))
+	if not np.isfinite(bn):
+		return np.zeros(K, dtype=np.float64), False, 0.0, 0.0
+	if bn > float(max_norm):
+		beta = beta * (float(max_norm) / bn)
+	r1 = yw - Tw @ beta
+	w_f = _tukey_weights(r1, c=c)
+	Hf = (Tw.T * w_f[None, :]) @ Tw
+	snr = float(np.sqrt(max(float(beta @ (Hf @ beta)), 0.0)))
+	l0 = float(np.mean(_tukey_loss(yw, c=c)))
+	l1 = float(np.mean(_tukey_loss(r1, c=c)))
+	gain = (l0 - l1) / max(l0, 1e-12)
+	ok = (snr >= float(min_snr)) and (gain >= float(min_gain))
+	return (beta if ok else np.zeros(K, dtype=np.float64)), ok, snr, gain
+
+
+def fit_stage2_orbit_svd(
+	R_in,
+	sig2_3d,
+	bad_3d,
+	eval_mask_2d,
+	mjd,
+	sky_1d,
+	frames,
+	svd_k=6,
+	min_dmjd=6.0,
+	max_gap_min=30.0,
+	min_ep_frames=6,
+	tukey_c=4.685,
+	min_snr=4.0,
+	min_gain=0.004,
+	ridge=1e-3,
+	max_norm=50.0,
+):
+	"""Single-pass zero-meaned other-orbit SVD Stage-2c cleaner.
+
+	Matches contiguous elevated-sky episodes separated by >= `min_dmjd` days with
+	the same sign of dB/dt and closest median sky level. Subtracting each donor
+	episode's per-pixel temporal median removes constant and slowly varying
+	astrophysical flux from the basis before rank-limited SVD projection.
+	"""
+	frames = np.sort(np.asarray(frames, dtype=np.int64))
+	B_out = np.zeros_like(R_in, dtype=np.float64)
+	empty_d = dict(n_active_frames=0, n_episodes=0, med_gain=0.0, med_snr=0.0, matched_pairs=[])
+	if mjd is None or sky_1d is None or len(frames) < (2 * int(min_ep_frames)):
+		return B_out, empty_d
+	mjd_a = np.asarray(mjd, dtype=np.float64)
+	sky_a = np.asarray(sky_1d, dtype=np.float64)
+	eps = _split_episodes_mjd(frames, mjd_a, max_gap_min=max_gap_min)
+	if len(eps) < 2:
+		return B_out, dict(empty_d, n_episodes=len(eps))
+
+	ep_meta = []
+	for eid, e in enumerate(eps):
+		mv = np.isfinite(mjd_a[e]) & np.isfinite(sky_a[e])
+		if int(np.sum(mv)) < 2:
+			continue
+		em_mjd = float(np.median(mjd_a[e[mv]]))
+		sky_e = sky_a[e[mv]]
+		if len(sky_e) >= 4:
+			dt_h = (mjd_a[e[mv]] - mjd_a[e[mv]][0]) * 24.0
+			slope = float(np.polyfit(dt_h, sky_e, 1)[0]) if np.ptp(dt_h) > 1e-6 else 0.0
+		else:
+			slope = 0.0
+		ep_meta.append(dict(
+			ep_id=eid, frames=e, mjd_med=em_mjd,
+			sign=1 if slope >= 0.0 else -1,
+			sky_med=float(np.median(sky_e)),
+		))
+
+	if len(ep_meta) < 2:
+		return B_out, dict(empty_d, n_episodes=len(ep_meta))
+	has_pair = any(
+		abs(a['mjd_med'] - b['mjd_med']) >= float(min_dmjd)
+		for a in ep_meta for b in ep_meta
+	)
+	if not has_pair:
+		return B_out, dict(empty_d, n_episodes=len(ep_meta))
+
+	ny, nx = R_in.shape[1:]
+	bad_a = np.asarray(bad_3d, dtype=bool)
+	ev_base = np.asarray(eval_mask_2d, dtype=bool)
+	sig_all = np.sqrt(np.maximum(np.nan_to_num(sig2_3d, nan=1.0), 0.25))
+
+	ep_cache = {}
+	for em in ep_meta:
+		e = em['frames']
+		if len(e) < int(min_ep_frames):
+			continue
+		R_e = np.where((~bad_a[e]) & np.isfinite(R_in[e]), R_in[e], np.nan)
+		with warnings.catch_warnings():
+			warnings.simplefilter('ignore', RuntimeWarning)
+			ctr = np.nanmedian(R_e, axis=0)
+		ctr = np.nan_to_num(ctr, nan=0.0)
+		R_zm = R_e - ctr[None, :, :]
+		X = np.nan_to_num(R_zm, nan=0.0).reshape(len(e), ny * nx)
+		norms = np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-6)
+		try:
+			_, _, vt = np.linalg.svd(X / norms, full_matrices=False)
+		except np.linalg.LinAlgError:
+			continue
+		r_k = min(int(svd_k), max(1, len(e) - 3), vt.shape[0])
+		if r_k >= 1:
+			ep_cache[em['ep_id']] = vt[:r_k].T.copy()
+
+	n_act = 0
+	gains, snrs, pairs = [], [], []
+	for em in ep_meta:
+		cands = [d for d in ep_meta if abs(d['mjd_med'] - em['mjd_med']) >= float(min_dmjd) and d['ep_id'] in ep_cache]
+		if not cands:
+			continue
+		same_sign = [d for d in cands if d['sign'] == em['sign']]
+		pool = same_sign if same_sign else cands
+		best_ep = min(pool, key=lambda d: abs(d['sky_med'] - em['sky_med']))
+		U = ep_cache[best_ep['ep_id']]
+		pairs.append((int(em['ep_id']), int(best_ep['ep_id'])))
+		for fi in em['frames']:
+			y2d = R_in[fi]
+			sd2d = sig_all[fi]
+			ev = (~bad_a[fi]) & ev_base & np.isfinite(y2d) & np.isfinite(sd2d)
+			n_ev = int(np.sum(ev))
+			if n_ev < 150:
+				continue
+			y = y2d[ev]
+			sd = sd2d[ev]
+			scale_f = float(np.median(sd)) * np.sqrt(float(n_ev))
+			T_flux = U[ev.ravel(), :] * scale_f
+			beta, active, snr, gain = _fit_tukey_irls_basis(
+				y, T_flux, sd, c=tukey_c, ridge=ridge,
+				min_snr=min_snr, min_gain=min_gain, max_norm=max_norm,
+			)
+			if active:
+				pred_2d = (U @ (beta * scale_f)).reshape(ny, nx)
+				B_out[fi] = np.where((~bad_a[fi]) & np.isfinite(y2d), pred_2d, 0.0)
+				n_act += 1
+				gains.append(gain)
+				snrs.append(snr)
+
+	return B_out, dict(
+		n_active_frames=n_act,
+		n_episodes=len(ep_meta),
+		med_gain=round(float(np.median(gains)), 4) if gains else 0.0,
+		med_snr=round(float(np.median(snrs)), 2) if snrs else 0.0,
+		matched_pairs=pairs,
+	)
+
+
 def fit_spline_strap_background(
 	flux_raw,
 	eflux,
@@ -2938,6 +3121,7 @@ def fit_spline_strap_background(
 	stage2_refine=True,
 	stage2_mode='radon',
 	stage2_streamline=True,
+	stage2_orbit_template=True,
 	prnu_flat=None,
 ):
 	"""Fit raw-detector-coordinate penalized cubic tensor B-spline + physical `tess_straps.csv`
@@ -4185,6 +4369,15 @@ def fit_spline_strap_background(
 				B_s2_tot += B_sl
 				stage2_diag['streamline'] = sl_diag
 				del B_sl
+			if stage2_orbit_template and _s2_mode != 'none' and mjd is not None:
+				mjd_hi = np.asarray(mjd, dtype=np.float64)[hi_frames]
+				sky_hi_1d = np.nanmedian(B_hi_al, axis=(1, 2))
+				B_orb, orb_diag = fit_stage2_orbit_svd(
+					R_hi - B_s2_tot, sig2_hi, bad_hi, rad_sky_al, mjd_hi, sky_hi_1d, local_f,
+				)
+				B_s2_tot += B_orb
+				stage2_diag['orbit_svd'] = orb_diag
+				del B_orb
 
 			if np.any(B_s2_tot != 0.0):
 				upd_mask = (~bad_hi) & np.isfinite(aligned_clean[hi_frames])
@@ -4580,6 +4773,7 @@ def run_spline_background_reduce(tess, mask_scale=1, ref_start=None, ref_stop=No
 		strap_jackknife=bool(getattr(tess, '_bkg_strap_jackknife', True)),
 		stage2_refine=bool(getattr(tess, '_bkg_stage2', True)),
 		stage2_mode=str(getattr(tess, '_bkg_stage2_mode', 'radon')),
+		stage2_orbit_template=bool(getattr(tess, '_bkg_stage2_orbit_template', True)),
 		prnu_flat=getattr(tess, '_bkg_prnu_flat', None),
 	)
 	if test_seed is not None:
