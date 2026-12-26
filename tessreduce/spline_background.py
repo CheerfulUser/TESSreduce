@@ -1771,7 +1771,7 @@ def _canon_radon_angle(deg, kap):
 	return d, k
 
 
-@lru_cache(maxsize=96)
+@lru_cache(maxsize=256)
 def _radon_bin_geometry(ny, nx, theta_mdeg, kappa_e6, r_h_m, r_max_m):
 	"""Cached int32 bin-sort geometry for leave-|v'-v|<r_h-out windowed curved-Radon."""
 	N = ny * nx
@@ -1968,6 +1968,7 @@ def fit_stage2_radon_curv_jackknife(
 	n_coarse=24,
 	neighbor_dt_days=0.15,
 	apply_chunk=16,
+	n_jobs=1,
 ):
 	"""Leave-t-out neighbor-selected soft-min bounded-Tukey windowed 2D curved-Radon jackknife."""
 	T, ny, nx = R_in.shape
@@ -2085,15 +2086,33 @@ def fit_stage2_radon_curv_jackknife(
 		if n_ev[i] > 0:
 			l_base[i] = float(np.sum(_tukey_loss((R_f[i] / sd_f[i])[ev_f[i]], c=tukey_c)))
 
+	nw = max(1, int(n_jobs or 1))
+	c_step_r = max(1, int(apply_chunk))
+	def _coarse_angle(ai):
+		th = float(thetas_c[ai])
+		col = np.zeros(nt, dtype=np.float64)
+		for s0 in range(0, nt, c_step_r):
+			s1 = min(nt, s0 + c_step_r)
+			pre_s = tuple(arr[s0:s1] for arr in precomp_f)
+			p_s, _ = _apply_one_radon_jackknife(
+				R_f[s0:s1], sig_f[s0:s1], ok_f[s0:s1], donor_w, th, 0.0,
+				r_h=r_h, r_max=r_max_base, min_donors=md_base, tukey_c=5.0,
+				chunk=(s1 - s0), _precomp=pre_s,
+			)
+			res_z = (R_f[s0:s1] - p_s) / sd_f[s0:s1]
+			loss_z = np.where(ev_f[s0:s1] & np.isfinite(res_z), _tukey_loss(res_z, c=tukey_c), 0.0)
+			col[s0:s1] = np.sum(loss_z, axis=(1, 2))
+		return col
+
 	l_coarse = np.full((nt, int(n_coarse)), np.inf, dtype=np.float64)
-	for ai, th in enumerate(thetas_c):
-		p_all, _ = _apply_one_radon_jackknife(
-			R_f, sig_f, ok_f, donor_w, float(th), 0.0,
-			r_h=r_h, r_max=r_max_base, min_donors=md_base, tukey_c=5.0, chunk=apply_chunk, _precomp=precomp_f,
+	if nw > 1 and int(n_coarse) > 1:
+		cols = Parallel(n_jobs=min(nw, int(n_coarse)), backend='threading')(
+			delayed(_coarse_angle)(ai) for ai in range(int(n_coarse))
 		)
-		res_z = (R_f - p_all) / sd_f
-		loss_z = np.where(ev_f & np.isfinite(res_z), _tukey_loss(res_z, c=tukey_c), 0.0)
-		l_coarse[:, ai] = np.sum(loss_z, axis=(1, 2))
+	else:
+		cols = [_coarse_angle(ai) for ai in range(int(n_coarse))]
+	for ai, col in enumerate(cols):
+		l_coarse[:, ai] = col
 
 	def _neighbors(i):
 		if mjd_f is not None:
@@ -2264,31 +2283,29 @@ def fit_stage2_radon_curv_jackknife(
 	min_d2 = 999.0
 	sample_frames = {}
 
-	for i in range(nt):
+	def _process_frame(i):
 		nb_idx, w_nb = _neighbors(i)
 		if len(nb_idx) == 0:
-			n_skipped += 1
-			continue
+			return ('skip', i, None, None, 999.0)
 		n_nb = int(np.sum(n_ev[nb_idx]))
 		den_nb = float(np.sum(w_nb * n_ev[nb_idx]))
 		if n_nb < 100 or den_nb <= 1e-12:
-			n_skipped += 1
-			continue
+			return ('skip', i, None, None, 999.0)
 		l0_nb = float(np.sum(w_nb * l_base[nb_idx])) / den_nb
 		scores_nb = np.sum(w_nb[:, None] * l_coarse[nb_idx], axis=0) / den_nb
 		best_c_nb = float(np.min(scores_nb))
 		if (l0_nb - best_c_nb) / max(l0_nb, 1e-12) < 0.5 * float(min_rel_gain):
-			n_skipped += 1
-			continue
+			return ('skip', i, None, None, 999.0)
 
 		modes = _select_from_nb(nb_idx, scores_nb, w_nb)
 		if not modes:
-			continue
+			return ('none', i, None, None, 999.0)
 
 		cur_t = R_f[i:i + 1].copy()
 		b_t = np.zeros_like(cur_t)
 		s_t, sd_t, o_t, e_t = sig_f[i:i + 1], sd_f[i:i + 1], ok_f[i:i + 1], ev_f[i:i + 1]
 		applied = []
+		d2_loc = 999.0
 		for md in modes:
 			pre_t = _radon_donor_precomp(cur_t, s_t, o_t, donor_w, tukey_c=5.0)
 			p_t = np.zeros_like(cur_t)
@@ -2299,7 +2316,7 @@ def fit_stage2_radon_curv_jackknife(
 					chunk=1, _precomp=pre_t,
 				)
 				if wk > 0.0:
-					min_d2 = min(min_d2, d2_k)
+					d2_loc = min(d2_loc, d2_k)
 				p_t += wk * p_k
 			gam = _fit_gamma(cur_t, p_t, s_t, sd_t, e_t)
 			if gam > 0.0:
@@ -2308,7 +2325,22 @@ def fit_stage2_radon_curv_jackknife(
 				b_t += step
 				applied.append((round(md['theta_rep'], 1), len(md['components']), round(gam, 3)))
 		if applied:
-			B_out[frames[i]] = b_t[0]
+			return ('active', i, b_t[0], applied, d2_loc)
+		return ('none', i, None, None, d2_loc)
+
+	if nw > 1 and nt > 1:
+		f_res = Parallel(n_jobs=min(nw, nt), backend='threading')(
+			delayed(_process_frame)(i) for i in range(nt)
+		)
+	else:
+		f_res = [_process_frame(i) for i in range(nt)]
+
+	for status, i, b_arr, applied, d2_loc in f_res:
+		min_d2 = min(min_d2, d2_loc)
+		if status == 'skip':
+			n_skipped += 1
+		elif status == 'active':
+			B_out[frames[i]] = b_arr
 			n_active += 1
 			n_modes_tot += len(applied)
 			modes_per_active.append(len(applied))
@@ -2834,6 +2866,7 @@ def fit_stage2_donut_streamline(
 	s_scale=12.0,
 	n_passes=3,
 	min_rel_gain=0.004,
+	n_jobs=1,
 ):
 	"""Coherence-weighted hollow-donut blind-spot RK2 streamline Stage-2b arc cleaner."""
 	frames = np.sort(np.asarray(frames, dtype=np.int64))
@@ -2844,50 +2877,65 @@ def fit_stage2_donut_streamline(
 	work = np.asarray(R_in, dtype=np.float64).copy()
 	touched = set()
 	gammas = []
+	nw = max(1, int(n_jobs or 1))
+
+	def _sl_one(fi):
+		y = work[fi]
+		ok = (~bad_3d[fi]) & donor_ok_2d & np.isfinite(y)
+		ev = (~bad_3d[fi]) & eval_mask_2d & np.isfinite(y)
+		if int(np.sum(ev)) < 150:
+			return None
+		sig = sig_all[fi]
+		vals = y[ev]
+		mad = max(1.4826 * float(np.median(np.abs(vals - np.median(vals)))), 0.25)
+		sd = np.maximum(sig, mad)
+		ty, tx, coh = _hollow_structure_tensor_2d(
+			y / sig, ok, r_h_t=r_h_t, sigma_g=sigma_g, sigma_t=sigma_t, clip_val=clip_val,
+		)
+		p_raw = _streamline_linear_pred_2d(
+			y, sd, ok, ty, tx, coh, r_h=r_h, r_max=r_max, step=step, min_coh=wc0,
+			max_turn_deg=max_turn_deg, min_donors=min_donors, tukey_c=tukey_c,
+			slope_ridge=slope_ridge, s_scale=s_scale,
+		)
+		wc = np.clip((coh - float(wc0)) / max(float(wc1) - float(wc0), 1e-6), 0.0, 1.0)
+		p = p_raw * wc
+		ye, pe, se, sde = y[ev], p[ev], sig[ev], sd[ev]
+		l0 = float(np.mean(_tukey_loss(ye / sde, c=tukey_c)))
+		iv = 1.0 / np.maximum(se * se, 0.0625)
+		g = 0.8
+		num, den = 0.0, 0.0
+		for _ in range(3):
+			tw = iv * _tukey_weights((ye - g * pe) / sde, c=tukey_c)
+			den = float(np.sum(tw * pe * pe))
+			num = float(np.sum(tw * pe * ye))
+			if den <= 1e-10:
+				g = 0.0
+				break
+			g = float(np.clip(num / den, 0.0, 1.0))
+		if g > 0.0 and den > 1e-10 and (num / np.sqrt(den)) >= 4.0:
+			l1 = float(np.mean(_tukey_loss((ye - g * pe) / sde, c=tukey_c)))
+			if (l0 - l1) / max(l0, 1e-12) >= float(min_rel_gain):
+				return (int(fi), g * p, g)
+		return None
+
 	for _ in range(int(n_passes)):
+		if nw > 1 and len(frames) > 1:
+			p_res = Parallel(n_jobs=min(nw, len(frames)), backend='threading')(
+				delayed(_sl_one)(fi) for fi in frames
+			)
+		else:
+			p_res = [_sl_one(fi) for fi in frames]
 		any_p = False
-		for fi in frames:
-			y = work[fi]
-			ok = (~bad_3d[fi]) & donor_ok_2d & np.isfinite(y)
-			ev = (~bad_3d[fi]) & eval_mask_2d & np.isfinite(y)
-			if int(np.sum(ev)) < 150:
+		for item in p_res:
+			if item is None:
 				continue
-			sig = sig_all[fi]
-			vals = y[ev]
-			mad = max(1.4826 * float(np.median(np.abs(vals - np.median(vals)))), 0.25)
-			sd = np.maximum(sig, mad)
-			ty, tx, coh = _hollow_structure_tensor_2d(
-				y / sig, ok, r_h_t=r_h_t, sigma_g=sigma_g, sigma_t=sigma_t, clip_val=clip_val,
-			)
-			p_raw = _streamline_linear_pred_2d(
-				y, sd, ok, ty, tx, coh, r_h=r_h, r_max=r_max, step=step, min_coh=wc0,
-				max_turn_deg=max_turn_deg, min_donors=min_donors, tukey_c=tukey_c,
-				slope_ridge=slope_ridge, s_scale=s_scale,
-			)
-			wc = np.clip((coh - float(wc0)) / max(float(wc1) - float(wc0), 1e-6), 0.0, 1.0)
-			p = p_raw * wc
-			ye, pe, se, sde = y[ev], p[ev], sig[ev], sd[ev]
-			l0 = float(np.mean(_tukey_loss(ye / sde, c=tukey_c)))
-			iv = 1.0 / np.maximum(se * se, 0.0625)
-			g = 0.8
-			num, den = 0.0, 0.0
-			for _ in range(3):
-				tw = iv * _tukey_weights((ye - g * pe) / sde, c=tukey_c)
-				den = float(np.sum(tw * pe * pe))
-				num = float(np.sum(tw * pe * ye))
-				if den <= 1e-10:
-					g = 0.0
-					break
-				g = float(np.clip(num / den, 0.0, 1.0))
-			if g > 0.0 and den > 1e-10 and (num / np.sqrt(den)) >= 4.0:
-				l1 = float(np.mean(_tukey_loss((ye - g * pe) / sde, c=tukey_c)))
-				if (l0 - l1) / max(l0, 1e-12) >= float(min_rel_gain):
-					sub = g * p
-					B_out[fi] = np.where(np.isfinite(y), B_out[fi] + sub, 0.0)
-					work[fi] = np.where(np.isfinite(y), y - sub, np.nan)
-					touched.add(int(fi))
-					gammas.append(g)
-					any_p = True
+			fi, sub, g = item
+			y = work[fi]
+			B_out[fi] = np.where(np.isfinite(y), B_out[fi] + sub, 0.0)
+			work[fi] = np.where(np.isfinite(y), y - sub, np.nan)
+			touched.add(fi)
+			gammas.append(g)
+			any_p = True
 		if not any_p:
 			break
 	return B_out, dict(
@@ -4496,7 +4544,7 @@ def fit_spline_strap_background(
 				_ts = time.perf_counter()
 				mjd_hi = np.asarray(mjd, dtype=np.float64)[hi_frames] if mjd is not None else None
 				B_rad, rad_diag = fit_stage2_radon_curv_jackknife(
-					R_hi, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f, mjd=mjd_hi, r_h=5.0,
+					R_hi, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f, mjd=mjd_hi, r_h=5.0, n_jobs=n_jobs,
 				)
 				B_s2_tot += B_rad
 				stage2_diag['t_radon_s'] = round(time.perf_counter() - _ts, 2)
@@ -4513,7 +4561,7 @@ def fit_spline_strap_background(
 			if stage2_streamline and _s2_mode != 'none':
 				_ts = time.perf_counter()
 				B_sl, sl_diag = fit_stage2_donut_streamline(
-					R_hi - B_s2_tot, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f,
+					R_hi - B_s2_tot, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f, n_jobs=n_jobs,
 				)
 				B_s2_tot += B_sl
 				stage2_diag['t_streamline_s'] = round(time.perf_counter() - _ts, 2)

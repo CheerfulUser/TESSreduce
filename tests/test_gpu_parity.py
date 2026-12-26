@@ -1315,6 +1315,103 @@ class TestGpuKernelParity(unittest.TestCase):
 			assert_allclose(tr_gpu.bkg, tr_cpu.bkg, rtol=2e-3, atol=0.15)
 			assert_allclose(tr_gpu.flux, tr_cpu.flux, rtol=5e-3, atol=0.35)
 
+	def test_gpu_spline_active_stage2_orbit_bleed_and_shift_repair_matches_cpu(self):
+		"""CPU vs GPU parity when Stage-2 Radon, Stage-2c orbit SVD, bleed isolation,
+		and Stage-1b shift-outlier repair all actively trigger."""
+		import pandas as pd
+		from astropy.wcs import WCS
+		from tessreduce.spline_background import fit_spline_strap_background, physical_strap_columns
+
+		rng = np.random.default_rng(2029)
+		n_ep = 14
+		T, NY, NX = 2 * n_ep, 64, 64
+		col1 = 100
+		strap_cols = physical_strap_columns(NX, col1, expand=0)
+		sc = int(strap_cols[0]) if len(strap_cols) else 20
+
+		yy, xx = np.mgrid[:NY, :NX].astype(np.float64)
+		py, px = np.mgrid[:11, :11]
+		prf_2d = np.exp(-((px - 5.0) ** 2 + (py - 5.0) ** 2) / (2.0 * 1.05 ** 2))
+		prf_2d /= np.sum(prf_2d)
+
+		# Two orbits separated by 12.95 d with fine 10-min spacing (<= neighbor_dt_days=0.15 d)
+		mjd = np.concatenate([
+			59000.0 + np.arange(n_ep, dtype=np.float64) * (600.0 / 86400.0),
+			59012.95 + np.arange(n_ep, dtype=np.float64) * (600.0 / 86400.0),
+		])
+		ref_ind = 3
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		# Inject one bogus shift outlier on frame 10 (stars did NOT move)
+		shifts[10] = [1.4, -1.6]
+
+		stars_xyf = [
+			(16.2, 20.4, 4200.0, 10.5),
+			(46.8, 18.2, 3600.0, 10.7),
+			(22.5, 46.1, 3900.0, 10.6),
+			(48.3, 45.7, 3200.0, 10.8),
+		]
+		star_scene = np.zeros((NY, NX), dtype=np.float64)
+		for sx, sy, flux0, _ in stars_xyf:
+			star_scene += flux0 * np.exp(-((xx - sx) ** 2 + (yy - sy) ** 2) / (2.0 * 1.05 ** 2)) / (2.0 * np.pi * 1.05 ** 2)
+
+		th = np.radians(30.0)
+		u = (xx - 32.0) * np.cos(th) + (yy - 32.0) * np.sin(th)
+		ridge = 28.0 * np.exp(-0.5 * ((u - 1.5) / 1.8) ** 2) + 12.0 * np.cos(2.0 * np.pi * u / 10.0)
+		sky_e = np.concatenate([np.full(5, 110.0), np.linspace(1200.0, 2600.0, n_ep - 5)])
+		sky = np.concatenate([sky_e, sky_e])
+
+		flux_raw = np.empty((T, NY, NX), dtype=np.float64)
+		for t in range(T):
+			amp_r = max(0.0, (sky[t] - 110.0) / 2490.0)
+			b_t = sky[t] * (1.0 + 0.12 * (xx - 32.0) / 32.0) + amp_r * ridge
+			b_t[:, sc] *= 1.04
+			flux_raw[t] = star_scene + b_t + rng.normal(0.0, 0.7, (NY, NX))
+
+		# Dynamic column bleed on one bright frame so bleed isolation executes (>0)
+		flux_raw[8, 22:34, 32] = 8.8e4
+		flux_raw[8, 18:38, 32] += 1.5e4
+
+		eflux = np.full((T, NY, NX), 0.7, dtype=np.float32)
+		wcs = WCS(naxis=2)
+		wcs.wcs.crpix = [32.0, 32.0]
+		wcs.wcs.cdelt = [-0.0058, 0.0058]
+		wcs.wcs.crval = [100.0, -70.0]
+		wcs.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+		gaia_df = pd.DataFrame({
+			'x': [s[0] for s in stars_xyf],
+			'y': [s[1] for s in stars_xyf],
+			'mag': [s[3] for s in stars_xyf],
+		})
+
+		kw = dict(
+			center_xy=None, center_half=0, enable_hunt=True, n_jobs=2,
+			texp_seconds=475.2, stage2_refine=True, stage2_mode='radon',
+			stage2_streamline=True, stage2_orbit_template=True,
+			refine_shift_outliers=True,
+		)
+		d_cpu, r_cpu, b_cpu, diag_cpu = fit_spline_strap_background(
+			flux_raw.copy(), eflux, shifts.copy(), mjd, ref_ind, gaia_df, wcs, col1, prf_2d, use_gpu=False, **kw,
+		)
+		d_gpu, r_gpu, b_gpu, diag_gpu = fit_spline_strap_background(
+			flux_raw.copy(), eflux, shifts.copy(), mjd, ref_ind, gaia_df, wcs, col1, prf_2d, use_gpu=True, **kw,
+		)
+
+		self.assertGreater(diag_cpu['dynamic_bleed_frames'], 0)
+		self.assertGreater(diag_cpu['shift_outliers_fixed'], 0)
+		self.assertTrue(diag_cpu['stage2_diag']['enabled'])
+		self.assertGreater(diag_cpu['stage2_diag']['n_hi_frames'], 0)
+		self.assertGreater(diag_cpu['stage2_diag'].get('radon', {}).get('n_active_frames', 0), 0)
+		self.assertGreater(diag_cpu['stage2_diag'].get('orbit_svd', {}).get('n_active_frames', 0), 0)
+
+		self.assertEqual(diag_gpu['dynamic_bleed_frames'], diag_cpu['dynamic_bleed_frames'])
+		self.assertEqual(diag_gpu['shift_outliers_fixed'], diag_cpu['shift_outliers_fixed'])
+		assert_allclose(diag_gpu['shifts'], diag_cpu['shifts'], atol=1e-4)
+		assert_allclose(b_gpu, b_cpu, rtol=5e-5, atol=2e-3)
+		assert_allclose(r_gpu, r_cpu, rtol=5e-5, atol=2e-3)
+		self.assertTrue(np.array_equal(np.isnan(d_gpu), np.isnan(d_cpu)))
+		fin = np.isfinite(d_cpu)
+		assert_allclose(d_gpu[fin], d_cpu[fin], rtol=5e-3, atol=0.35)
+
 
 if __name__ == '__main__':
 	unittest.main()

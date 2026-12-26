@@ -574,6 +574,30 @@ class TestSplineTwoStage(unittest.TestCase):
 		self.assertEqual(pair0[0][1], 2)
 		self.assertAlmostEqual(pair0[0][2], 12.95, places=1)
 
+	def test_stage2_radon_and_streamline_njobs_parity(self):
+		R_clean, _, _, _, _, _, _, sig2, bad, ok, frames = _make_caustic_cube(seed=9101)
+		mjd = 60000.0 + 0.0055 * np.arange(len(frames), dtype=np.float64)
+		B1, d1 = fit_stage2_radon_curv_jackknife(R_clean, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0, n_jobs=1)
+		B4, d4 = fit_stage2_radon_curv_jackknife(R_clean, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0, n_jobs=4)
+		assert_allclose(B4, B1, rtol=1e-12, atol=1e-12)
+		self.assertEqual(d4['n_active_frames'], d1['n_active_frames'])
+		self.assertEqual(d4['n_modes_total'], d1['n_modes_total'])
+
+		rng = np.random.default_rng(9102)
+		T, ny, nx = 6, 80, 80
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		rr = np.sqrt((yy + 10.0) ** 2 + (xx + 10.0) ** 2)
+		arc = 18.0 * np.exp(-0.5 * ((rr - 62.0) / 2.2) ** 2) - 18.0 * np.exp(-0.5 * ((rr - 68.0) / 2.2) ** 2)
+		R_arc = rng.normal(0.0, 1.0, (T, ny, nx)) + arc[None, :, :]
+		s2 = np.ones_like(R_arc)
+		b2 = np.zeros_like(R_arc, dtype=bool)
+		o2 = np.ones((ny, nx), dtype=bool)
+		fr2 = np.arange(T)
+		S1, ds1 = fit_stage2_donut_streamline(R_arc, s2, b2, o2, o2, fr2, n_jobs=1)
+		S4, ds4 = fit_stage2_donut_streamline(R_arc, s2, b2, o2, o2, fr2, n_jobs=4)
+		assert_allclose(S4, S1, rtol=1e-12, atol=1e-12)
+		self.assertEqual(ds4['n_active_frames'], ds1['n_active_frames'])
+
 
 if __name__ == '__main__':
 	unittest.main()
