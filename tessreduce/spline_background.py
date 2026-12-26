@@ -3079,6 +3079,111 @@ def fit_stage2_orbit_svd(
 	)
 
 
+def _refine_shift_outliers_from_s1(
+	flux_raw,
+	B_final,
+	ref_clean,
+	sh_arr,
+	valid_f,
+	q_idx,
+	mjd,
+	thr_px=0.25,
+	max_shift=5,
+	min_corr_gain=0.05,
+	min_corr=0.12,
+):
+	"""Detect pointing-shift outliers relative to quiet/local median shift and re-measure
+	`(dy, dx)` from high-pass Stage-1 subtracted star images only when correlation improves."""
+	from scipy.ndimage import gaussian_filter
+	T, ny, nx = flux_raw.shape
+	sh_out = np.asarray(sh_arr, dtype=np.float64).copy()
+	q_ok = np.asarray(q_idx, dtype=np.int64)
+	q_ok = q_ok[(q_ok >= 0) & (q_ok < T) & np.all(np.isfinite(sh_out[q_ok]), axis=1)]
+	if len(q_ok) < 3:
+		v_ok = np.flatnonzero(valid_f & np.all(np.isfinite(sh_out), axis=1))
+		if len(v_ok) < 3:
+			return sh_out, []
+		sh_q = np.median(sh_out[v_ok], axis=0)
+	else:
+		sh_q = np.median(sh_out[q_ok], axis=0)
+
+	mjd_a = np.asarray(mjd, dtype=np.float64) if mjd is not None else None
+	cands = []
+	for t in np.flatnonzero(valid_f):
+		if not np.all(np.isfinite(sh_out[t])):
+			continue
+		d_q = float(np.hypot(sh_out[t, 0] - sh_q[0], sh_out[t, 1] - sh_q[1]))
+		if d_q <= float(thr_px):
+			continue
+		# Also allow slow real drift by comparing against closest 11 valid frames within 0.5 d
+		if mjd_a is not None and np.isfinite(mjd_a[t]):
+			dt = np.abs(mjd_a - mjd_a[t])
+			nbr = np.flatnonzero(valid_f & (dt <= 0.5) & (np.arange(T) != t) & np.all(np.isfinite(sh_out), axis=1))
+			if len(nbr) >= 5:
+				nbr = nbr[np.argsort(dt[nbr])[:11]]
+				sh_loc = np.median(sh_out[nbr], axis=0)
+				if float(np.hypot(sh_out[t, 0] - sh_loc[0], sh_out[t, 1] - sh_loc[1])) <= float(thr_px):
+					continue
+		cands.append(int(t))
+
+	if not cands:
+		return sh_out, []
+
+	mask = np.zeros((ny, nx), dtype=bool)
+	b_px = 3
+	mask[b_px:ny - b_px, b_px:nx - b_px] = True
+	ref_f = np.nan_to_num(np.asarray(ref_clean, dtype=np.float64), nan=0.0)
+	ref_hp = np.clip(ref_f - gaussian_filter(ref_f, 4.0), 0.0, 50000.0)
+	rm = ref_hp[mask]
+	if float(np.std(rm)) < 1e-6:
+		return sh_out, []
+	py, px = ny + 2 * int(max_shift), nx + 2 * int(max_shift)
+	ref_fft = np.fft.rfft2(np.where(mask, ref_hp, 0.0), s=(py, px))
+	nr = float(np.sqrt(np.sum(np.where(mask, ref_hp, 0.0) ** 2)))
+	if nr < 1e-6:
+		return sh_out, []
+
+	fixed = []
+	for t in cands:
+		star_t = np.nan_to_num(np.asarray(flux_raw[t], dtype=np.float64) - np.asarray(B_final[t], dtype=np.float64), nan=0.0)
+		star_hp = np.clip(star_t - gaussian_filter(star_t, 4.0), 0.0, 50000.0)
+		sa = np.where(mask, star_hp, 0.0)
+		ns = float(np.sqrt(np.sum(sa * sa)))
+		if ns < 1e-6:
+			continue
+		# Correlation at original shift
+		s_old = nd_shift(star_hp, [float(sh_out[t, 0]), float(sh_out[t, 1])], order=1, mode='constant', cval=0.0)
+		so = s_old[mask]
+		if float(np.std(so)) < 1e-8:
+			r_old = 0.0
+		else:
+			r_old = float(np.corrcoef(so, rm)[0, 1])
+			if not np.isfinite(r_old):
+				r_old = 0.0
+		# Sub-pixel FFT cross-correlation
+		cc = np.fft.irfft2(ref_fft * np.conj(np.fft.rfft2(sa, s=(py, px))), s=(py, px))
+		sub = np.roll(np.roll(cc, max_shift, axis=0), max_shift, axis=1)[:2 * max_shift + 1, :2 * max_shift + 1] / (nr * ns)
+		iy, ix = np.unravel_index(int(np.argmax(sub)), sub.shape)
+		dy_s, dx_s = float(iy - max_shift), float(ix - max_shift)
+		if 0 < iy < sub.shape[0] - 1:
+			den = sub[iy - 1, ix] - 2.0 * sub[iy, ix] + sub[iy + 1, ix]
+			if abs(den) > 1e-12:
+				dy_s += float(np.clip(0.5 * (sub[iy - 1, ix] - sub[iy + 1, ix]) / den, -0.5, 0.5))
+		if 0 < ix < sub.shape[1] - 1:
+			den = sub[iy, ix - 1] - 2.0 * sub[iy, ix] + sub[iy, ix + 1]
+			if abs(den) > 1e-12:
+				dx_s += float(np.clip(0.5 * (sub[iy, ix - 1] - sub[iy, ix + 1]) / den, -0.5, 0.5))
+		s_new = nd_shift(star_hp, [dy_s, dx_s], order=1, mode='constant', cval=0.0)
+		sn = s_new[mask]
+		r_new = float(np.corrcoef(sn, rm)[0, 1]) if float(np.std(sn)) > 1e-8 else 0.0
+		if not np.isfinite(r_new):
+			r_new = 0.0
+		if r_new >= float(min_corr) and (r_new - r_old) >= float(min_corr_gain):
+			sh_out[t] = [dy_s, dx_s]
+			fixed.append(int(t))
+	return sh_out, fixed
+
+
 def fit_spline_strap_background(
 	flux_raw,
 	eflux,
@@ -3122,6 +3227,7 @@ def fit_spline_strap_background(
 	stage2_mode='radon',
 	stage2_streamline=True,
 	stage2_orbit_template=True,
+	refine_shift_outliers=True,
 	prnu_flat=None,
 ):
 	"""Fit raw-detector-coordinate penalized cubic tensor B-spline + physical `tess_straps.csv`
@@ -3133,7 +3239,7 @@ def fit_spline_strap_background(
 		raise ValueError(f"stage2_mode must be 'radon', 'v3', 'radon_v3', or 'none', got {stage2_mode!r}")
 	if prnu_flat is not None and np.asarray(prnu_flat).shape != (ny, nx):
 		raise ValueError(f'prnu_flat shape {np.asarray(prnu_flat).shape} does not match frame shape {(ny, nx)}')
-	sh_arr = np.asarray(shift_arr, dtype=np.float64)
+	sh_arr = np.asarray(shift_arr, dtype=np.float64).copy()
 
 	if use_gpu:
 		from .gpu_backend import (
@@ -4267,6 +4373,29 @@ def fit_spline_strap_background(
 				warnings.simplefilter('ignore', RuntimeWarning)
 				ref_clean = np.nanmedian(aligned_clean[q_idx], axis=0).astype(np.float64)
 
+	# 7a. Re-measure Earthshine-corrupted pointing-shift outliers strictly when star correlation improves
+	shift_outlier_frames = []
+	if refine_shift_outliers and ny >= 16 and nx >= 16 and np.any(valid_f):
+		sh_arr, shift_outlier_frames = _refine_shift_outliers_from_s1(
+			flux_for_shift, B_final, ref_clean, sh_arr, valid_f, q_idx, mjd,
+			thr_px=0.25, max_shift=5, min_corr_gain=0.05, min_corr=0.12,
+		)
+		if shift_outlier_frames:
+			fi_arr = np.asarray(shift_outlier_frames, dtype=np.int64)
+			iso_sub = shift_isolate_3d[fi_arr] if shift_isolate_3d is not None else None
+			if use_gpu:
+				al_fix = gpu_shift_star_only_and_nan(
+					flux_for_shift[fi_arr], B_final[fi_arr], sh_arr[fi_arr], bad_frames[fi_arr],
+					out_dtype=out_dtype, chunk=c_step, isolate_mask_3d=iso_sub,
+				)
+			else:
+				al_fix = _cpu_shift_star_only_and_nan(
+					flux_for_shift[fi_arr], B_final[fi_arr], sh_arr[fi_arr], bad_frames[fi_arr],
+					n_jobs=n_jobs, out_dtype=out_dtype, isolate_mask_3d=iso_sub,
+				)
+			aligned_clean[fi_arr] = al_fix
+			aligned_clean[bad_frames] = np.nan
+
 	if diff:
 		aligned_clean -= ref_clean.astype(out_dtype)[None, :, :]
 		aligned_clean[bad_frames] = np.nan
@@ -4448,6 +4577,8 @@ def fit_spline_strap_background(
 		t_exp_eff_seconds=float(t_exp_eff),
 		off_ccd_ref_pixels=int(np.sum(~on_ccd_ref)),
 		dynamic_bleed_frames=n_dyn_bleed_frames,
+		shift_outliers_fixed=len(shift_outlier_frames),
+		shift_outlier_frames=shift_outlier_frames,
 		positive_weight_sky_frac=float(np.mean(w_static > 0)),
 		n_physical_strap_cols=int(len(strap_0 if conv_strap else strap_cols)),
 		strap_cols=(strap_0 if conv_strap else strap_cols).tolist(),

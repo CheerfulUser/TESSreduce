@@ -10,6 +10,7 @@ from tessreduce.spline_background import (
 	_canon_radon_angle,
 	_cpu_shift_star_only_and_nan,
 	_fit_strap_row_jackknife_huber,
+	_refine_shift_outliers_from_s1,
 	fit_spline_strap_background,
 	fit_stage2_donut_streamline,
 	fit_stage2_orbit_svd,
@@ -521,6 +522,31 @@ class TestSplineTwoStage(unittest.TestCase):
 		qp_fl, _ = _q5_prf_and_ann(R_fl - B_fl, R_clean - B_c, prf, bare_ann, 20, 46, [22, 23, 24], 120.0)
 		self.assertGreaterEqual(qp_fl, 0.995)
 		self.assertLessEqual(qp_fl, 1.005)
+
+	def test_refine_shift_outliers_fixes_bogus_and_keeps_real_jump(self):
+		from scipy.ndimage import shift as nd_shift
+		rng = np.random.default_rng(7788)
+		T, ny, nx = 14, 60, 60
+		base = np.zeros((ny, nx), dtype=np.float64)
+		for sy, sx, amp in [(15, 18, 800.0), (28, 42, 1200.0), (44, 22, 600.0), (42, 46, 900.0)]:
+			yy, xx = np.mgrid[:ny, :nx]
+			base += amp * np.exp(-0.5 * ((yy - sy) ** 2 + (xx - sx) ** 2) / 1.1 ** 2)
+		flux = np.broadcast_to(base[None, :, :], (T, ny, nx)).copy()
+		# Frame 10 has a real 1.5 px pointing jump (stars actually moved -1.5 px)
+		flux[10] = nd_shift(base, [-1.5, 0.5], order=3, mode='constant', cval=0.0)
+		flux += rng.normal(0.0, 2.0, flux.shape)
+		bkg = np.zeros_like(flux)
+		sh = np.zeros((T, 2), dtype=np.float64)
+		sh[3] = [1.2, -1.7]  # bogus outlier on unshifted frame
+		sh[10] = [1.5, -0.5]  # accurate shift for real jump
+		valid = np.ones(T, dtype=bool)
+		q_idx = np.array([0, 1, 2, 4, 5, 6, 7, 8, 9], dtype=np.int64)
+		mjd = np.linspace(60000.0, 60000.2, T)
+
+		sh_fix, fixed = _refine_shift_outliers_from_s1(flux, bkg, base, sh, valid, q_idx, mjd)
+		self.assertEqual(fixed, [3])
+		self.assertLess(float(np.hypot(sh_fix[3, 0], sh_fix[3, 1])), 0.05)
+		assert_allclose(sh_fix[10], sh[10], atol=0.0)
 
 
 if __name__ == '__main__':
