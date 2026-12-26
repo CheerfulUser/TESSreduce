@@ -548,6 +548,32 @@ class TestSplineTwoStage(unittest.TestCase):
 		self.assertLess(float(np.hypot(sh_fix[3, 0], sh_fix[3, 1])), 0.05)
 		assert_allclose(sh_fix[10], sh[10], atol=0.0)
 
+	def test_stage2_orbit_svd_phase_window_and_episode_cap(self):
+		from tessreduce.spline_background import _split_episodes_mjd
+		# 6-hour continuous stretch splits cleanly at max_ep_min=150 min
+		mjd_long = np.linspace(60000.0, 60000.25, 108)  # 360 min at 3.33 min
+		eps = _split_episodes_mjd(np.arange(len(mjd_long)), mjd_long, max_gap_min=30.0, max_ep_min=150.0)
+		self.assertGreaterEqual(len(eps), 3)
+		for e in eps:
+			self.assertLessEqual((mjd_long[e[-1]] - mjd_long[e[0]]) * 1440.0, 150.0 + 1e-6)
+		# Prefer 12.95 d orbit repeat over 7.0 d same-orbit episode
+		rng = np.random.default_rng(3141)
+		n_ep = 12
+		ny, nx = 48, 48
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		pat = 12.0 * np.exp(-0.5 * ((yy - 24.0) / 2.2) ** 2)
+		sky_e = np.linspace(40000.0, 12000.0, n_ep)
+		amp = (sky_e - 12000.0) / 28000.0
+		mjd3 = np.concatenate([np.linspace(0.0, 0.04, n_ep), np.linspace(7.0, 7.04, n_ep), np.linspace(12.95, 12.99, n_ep)])
+		sky3 = np.concatenate([sky_e, sky_e, sky_e])
+		R3 = rng.normal(0.0, 1.0, (3 * n_ep, ny, nx)) + np.concatenate([amp, -0.5 * amp, amp])[:, None, None] * pat[None, :, :]
+		_, d3 = fit_stage2_orbit_svd(R3, np.ones_like(R3), np.zeros_like(R3, dtype=bool), np.ones((ny, nx), dtype=bool), mjd3, sky3, np.arange(3 * n_ep))
+		# Episode 0 must pair with episode 2 (dmjd=12.95 d), not episode 1 (7.0 d)
+		pair0 = [p for p in d3['matched_pairs'] if p[0] == 0]
+		self.assertEqual(len(pair0), 1)
+		self.assertEqual(pair0[0][1], 2)
+		self.assertAlmostEqual(pair0[0][2], 12.95, places=1)
+
 
 if __name__ == '__main__':
 	unittest.main()

@@ -2896,15 +2896,17 @@ def fit_stage2_donut_streamline(
 	)
 
 
-def _split_episodes_mjd(frames, mjd, max_gap_min=30.0):
-	"""Group sorted frame indices into contiguous episodes separated by > max_gap_min."""
+def _split_episodes_mjd(frames, mjd, max_gap_min=30.0, max_ep_min=150.0):
+	"""Group sorted frame indices into contiguous episodes separated by > max_gap_min,
+	also splitting stretches longer than max_ep_min so episode medians stay local."""
 	idx = np.sort(np.asarray(frames, dtype=np.int64))
 	if len(idx) == 0:
 		return []
 	eps = [[int(idx[0])]]
 	for k in range(1, len(idx)):
 		dt_m = (float(mjd[idx[k]]) - float(mjd[idx[k - 1]])) * 1440.0
-		if not np.isfinite(dt_m) or dt_m > float(max_gap_min):
+		dur_m = (float(mjd[idx[k]]) - float(mjd[eps[-1][0]])) * 1440.0
+		if not np.isfinite(dt_m) or dt_m > float(max_gap_min) or (max_ep_min is not None and dur_m > float(max_ep_min)):
 			eps.append([int(idx[k])])
 		else:
 			eps[-1].append(int(idx[k]))
@@ -2958,7 +2960,10 @@ def fit_stage2_orbit_svd(
 	frames,
 	svd_k=6,
 	min_dmjd=6.0,
+	orb_dmjd_lo=11.5,
+	orb_dmjd_hi=15.0,
 	max_gap_min=30.0,
+	max_ep_min=150.0,
 	min_ep_frames=6,
 	tukey_c=4.685,
 	min_snr=4.0,
@@ -2980,7 +2985,7 @@ def fit_stage2_orbit_svd(
 		return B_out, empty_d
 	mjd_a = np.asarray(mjd, dtype=np.float64)
 	sky_a = np.asarray(sky_1d, dtype=np.float64)
-	eps = _split_episodes_mjd(frames, mjd_a, max_gap_min=max_gap_min)
+	eps = _split_episodes_mjd(frames, mjd_a, max_gap_min=max_gap_min, max_ep_min=max_ep_min)
 	if len(eps) < 2:
 		return B_out, dict(empty_d, n_episodes=len(eps))
 
@@ -3043,11 +3048,14 @@ def fit_stage2_orbit_svd(
 		cands = [d for d in ep_meta if abs(d['mjd_med'] - em['mjd_med']) >= float(min_dmjd) and d['ep_id'] in ep_cache]
 		if not cands:
 			continue
-		same_sign = [d for d in cands if d['sign'] == em['sign']]
-		pool = same_sign if same_sign else cands
+		orb_cands = [d for d in cands if float(orb_dmjd_lo) <= abs(d['mjd_med'] - em['mjd_med']) <= float(orb_dmjd_hi)]
+		c_pool = orb_cands if orb_cands else cands
+		same_sign = [d for d in c_pool if d['sign'] == em['sign']]
+		pool = same_sign if same_sign else c_pool
 		best_ep = min(pool, key=lambda d: abs(d['sky_med'] - em['sky_med']))
 		U = ep_cache[best_ep['ep_id']]
-		pairs.append((int(em['ep_id']), int(best_ep['ep_id'])))
+		dmjd_pair = abs(best_ep['mjd_med'] - em['mjd_med'])
+		pairs.append((int(em['ep_id']), int(best_ep['ep_id']), round(float(dmjd_pair), 2)))
 		for fi in em['frames']:
 			y2d = R_in[fi]
 			sd2d = sig_all[fi]
@@ -3056,7 +3064,8 @@ def fit_stage2_orbit_svd(
 			if n_ev < 150:
 				continue
 			y = y2d[ev]
-			sd = sd2d[ev]
+			mad_f = max(1.4826 * float(np.median(np.abs(y - np.median(y)))), 0.25)
+			sd = np.maximum(sd2d[ev], mad_f)
 			scale_f = float(np.median(sd)) * np.sqrt(float(n_ev))
 			T_flux = U[ev.ravel(), :] * scale_f
 			beta, active, snr, gain = _fit_tukey_irls_basis(
@@ -4418,13 +4427,21 @@ def fit_spline_strap_background(
 		hi_thresh = max(sky_q + 5.0 * max(mad_q, float(sigma_q)), 150.0)
 		hi_frames = np.flatnonzero(valid_f & np.isfinite(sky_med) & (sky_med > hi_thresh))
 		stage2_diag['n_active_frames'] = int(len(hi_frames))
+		stage2_diag['n_hi_frames'] = int(len(hi_frames))
 		if len(hi_frames) >= 4:
 			R_hi = np.asarray(aligned_clean[hi_frames], dtype=np.float64).copy()
-			B_hi_al = _cpu_shift_star_only_and_nan(
-				np.maximum(np.asarray(B_final[hi_frames], dtype=np.float64), 0.0),
-				np.zeros((len(hi_frames), ny, nx), dtype=np.float64),
-				sh_arr[hi_frames], bad_frames[hi_frames], n_jobs=n_jobs, out_dtype=np.float64,
-			)
+			if use_gpu:
+				B_hi_al = gpu_shift_star_only_and_nan(
+					np.maximum(np.asarray(B_final[hi_frames], dtype=np.float64), 0.0),
+					np.zeros((len(hi_frames), ny, nx), dtype=np.float64),
+					sh_arr[hi_frames], bad_frames[hi_frames], out_dtype=np.float64, chunk=c_step,
+				)
+			else:
+				B_hi_al = _cpu_shift_star_only_and_nan(
+					np.maximum(np.asarray(B_final[hi_frames], dtype=np.float64), 0.0),
+					np.zeros((len(hi_frames), ny, nx), dtype=np.float64),
+					sh_arr[hi_frames], bad_frames[hi_frames], n_jobs=n_jobs, out_dtype=np.float64,
+				)
 			b_med_fill = float(np.nanmedian(B_final[hi_frames]))
 			if not np.isfinite(b_med_fill):
 				b_med_fill = 0.0
@@ -4476,11 +4493,13 @@ def fit_spline_strap_background(
 			local_f = np.arange(len(hi_frames), dtype=np.int64)
 			B_s2_tot = np.zeros_like(R_hi)
 			if _s2_mode in ('radon', 'radon_v3'):
+				_ts = time.perf_counter()
 				mjd_hi = np.asarray(mjd, dtype=np.float64)[hi_frames] if mjd is not None else None
 				B_rad, rad_diag = fit_stage2_radon_curv_jackknife(
 					R_hi, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f, mjd=mjd_hi, r_h=5.0,
 				)
 				B_s2_tot += B_rad
+				stage2_diag['t_radon_s'] = round(time.perf_counter() - _ts, 2)
 				stage2_diag['radon'] = rad_diag
 				del B_rad
 			if _s2_mode in ('v3', 'radon_v3'):
@@ -4492,19 +4511,23 @@ def fit_spline_strap_background(
 				stage2_diag['v3'] = v3_diag
 				del B_v3
 			if stage2_streamline and _s2_mode != 'none':
+				_ts = time.perf_counter()
 				B_sl, sl_diag = fit_stage2_donut_streamline(
 					R_hi - B_s2_tot, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f,
 				)
 				B_s2_tot += B_sl
+				stage2_diag['t_streamline_s'] = round(time.perf_counter() - _ts, 2)
 				stage2_diag['streamline'] = sl_diag
 				del B_sl
 			if stage2_orbit_template and _s2_mode != 'none' and mjd is not None:
+				_ts = time.perf_counter()
 				mjd_hi = np.asarray(mjd, dtype=np.float64)[hi_frames]
 				sky_hi_1d = np.nanmedian(B_hi_al, axis=(1, 2))
 				B_orb, orb_diag = fit_stage2_orbit_svd(
 					R_hi - B_s2_tot, sig2_hi, bad_hi, rad_sky_al, mjd_hi, sky_hi_1d, local_f,
 				)
 				B_s2_tot += B_orb
+				stage2_diag['t_orbit_s'] = round(time.perf_counter() - _ts, 2)
 				stage2_diag['orbit_svd'] = orb_diag
 				del B_orb
 
@@ -4579,6 +4602,7 @@ def fit_spline_strap_background(
 		dynamic_bleed_frames=n_dyn_bleed_frames,
 		shift_outliers_fixed=len(shift_outlier_frames),
 		shift_outlier_frames=shift_outlier_frames,
+		shifts=sh_arr,
 		positive_weight_sky_frac=float(np.mean(w_static > 0)),
 		n_physical_strap_cols=int(len(strap_0 if conv_strap else strap_cols)),
 		strap_cols=(strap_0 if conv_strap else strap_cols).tolist(),
@@ -4904,7 +4928,9 @@ def run_spline_background_reduce(tess, mask_scale=1, ref_start=None, ref_stop=No
 		strap_jackknife=bool(getattr(tess, '_bkg_strap_jackknife', True)),
 		stage2_refine=bool(getattr(tess, '_bkg_stage2', True)),
 		stage2_mode=str(getattr(tess, '_bkg_stage2_mode', 'radon')),
+		stage2_streamline=bool(getattr(tess, '_bkg_stage2_streamline', True)),
 		stage2_orbit_template=bool(getattr(tess, '_bkg_stage2_orbit_template', True)),
+		refine_shift_outliers=bool(getattr(tess, '_bkg_refine_shift_outliers', True)),
 		prnu_flat=getattr(tess, '_bkg_prnu_flat', None),
 	)
 	if test_seed is not None:
@@ -4913,6 +4939,8 @@ def run_spline_background_reduce(tess, mask_scale=1, ref_start=None, ref_stop=No
 	tess.flux = flux_out
 	tess.ref = ref_clean
 	tess.bkg = bkg_final
+	if tess.align and diag.get('shift_outliers_fixed', 0) > 0 and 'shifts' in diag:
+		tess.shift = np.asarray(diag['shifts'], dtype=np.float32)
 	tess.qe = None
 	tess._raw_nan_mask = None
 	tess._spline_bkg_diagnostics = diag
