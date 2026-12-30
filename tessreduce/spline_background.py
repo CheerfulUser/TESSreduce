@@ -1861,12 +1861,21 @@ def _radon_bin_geometry(ny, nx, theta_mdeg, kappa_e6, r_h_m, r_max_m):
 	)
 
 
+def _smooth_step_ramp(val, lo, hi):
+	"""C1 cubic Hermite ramp in [0, 1] across [lo, hi] for Lipschitz threshold transitions."""
+	t = np.clip((val - lo) / max(float(hi) - float(lo), 1e-12), 0.0, 1.0)
+	res = t * t * (3.0 - 2.0 * t)
+	return float(res) if np.ndim(t) == 0 else res
+
+
 def _radon_donor_precomp(R_f, sig_f, ok_f, donor_w_2d, tukey_c=5.0):
-	"""Precompute flattened residuals and frame-MAD-adaptive Tukey donor weights."""
+	"""Precompute flattened residuals, ridge-preserving point-source-blind Tukey weights,
+	and continuous effective donor counts (`min_d2 >= 32 px^2`)."""
 	nt, ny, nx = R_f.shape
 	N = ny * nx
 	w_base = donor_w_2d.ravel()
-	R_flat = np.nan_to_num(R_f.reshape(nt, N), nan=0.0)
+	R_clean = np.nan_to_num(R_f, nan=0.0)
+	R_flat = R_clean.reshape(nt, N)
 	sig_flat = np.maximum(np.nan_to_num(sig_f.reshape(nt, N), nan=1.0), 0.25)
 	ok_flat = ok_f.reshape(nt, N)
 	mad_t = np.ones(nt, dtype=np.float64)
@@ -1875,10 +1884,32 @@ def _radon_donor_precomp(R_f, sig_f, ok_f, donor_w_2d, tukey_c=5.0):
 		if len(vals) >= 30:
 			med = float(np.median(vals))
 			mad_t[ti] = max(1.4826 * float(np.median(np.abs(vals - med))), 0.25)
-	sig_d = np.maximum(sig_flat, mad_t[:, None])
-	tw = _tukey_weights(R_flat / sig_d, c=float(tukey_c))
+	sig_d_3d = np.maximum(np.nan_to_num(sig_f, nan=1.0), mad_t[:, None, None])
+	sig_d_3d = np.maximum(sig_d_3d, 0.25)
+
+	z_raw = np.abs(R_clean) / sig_d_3d
+	z_min_dir = z_raw.copy()
+	for (dy, dx) in ((0, 6), (6, 0), (4, 4), (4, -4)):
+		ya0, ya1 = abs(dy), ny - abs(dy)
+		xa0, xa1 = abs(dx), nx - abs(dx)
+		if ya1 <= ya0 or xa1 <= xa0:
+			continue
+		ok_p = ok_f[:, ya0 + dy:ya1 + dy, xa0 + dx:xa1 + dx]
+		ok_m = ok_f[:, ya0 - dy:ya1 - dy, xa0 - dx:xa1 - dx]
+		rp = R_clean[:, ya0 + dy:ya1 + dy, xa0 + dx:xa1 + dx]
+		rm = R_clean[:, ya0 - dy:ya1 - dy, xa0 - dx:xa1 - dx]
+		both = ok_p & ok_m
+		diff_p = np.abs(R_clean[:, ya0:ya1, xa0:xa1] - rp)
+		diff_m = np.abs(R_clean[:, ya0:ya1, xa0:xa1] - rm)
+		diff_d = np.maximum(diff_p, diff_m) / sig_d_3d[:, ya0:ya1, xa0:xa1]
+		cur_s = z_min_dir[:, ya0:ya1, xa0:xa1]
+		z_min_dir[:, ya0:ya1, xa0:xa1] = np.where(both, np.minimum(cur_s, diff_d), cur_s)
+
+	z_eff = np.maximum(z_min_dir, 0.22 * z_raw).reshape(nt, N)
+	tw = _tukey_weights(z_eff, c=float(tukey_c))
+	ceff_all = np.where(ok_flat & (w_base[None, :] > 0.0), tw, 0.0)
 	w_all = np.where(ok_flat, w_base[None, :] * tw / (sig_flat * sig_flat), 0.0)
-	return R_flat, w_all
+	return R_flat, w_all, ceff_all
 
 
 def _apply_one_radon_jackknife(
@@ -1895,7 +1926,8 @@ def _apply_one_radon_jackknife(
 	chunk=10,
 	_precomp=None,
 ):
-	"""Zero-loop vectorized leave-|v'-v|<r_h-out windowed curved-Radon 1D profile predictor."""
+	"""Zero-loop vectorized leave-|v'-v|<r_h-out windowed curved-Radon 1D profile predictor
+	with Lipschitz-continuous effective donor ramps and centroid-balanced border weights."""
 	nt, ny, nx = R_f.shape
 	N = ny * nx
 	deg_c, kap_c = _canon_radon_angle(float(np.degrees(theta_rad)), float(kappa))
@@ -1907,10 +1939,13 @@ def _apply_one_radon_jackknife(
 		int(ny), int(nx), theta_mdeg, kappa_e6, r_h_m, r_max_m
 	)
 
-	if _precomp is not None:
+	if _precomp is not None and len(_precomp) == 3:
+		R_flat, w_all, ceff_all = _precomp
+	elif _precomp is not None and len(_precomp) == 2:
 		R_flat, w_all = _precomp
+		ceff_all = (w_all > 0.0).astype(np.float64)
 	else:
-		R_flat, w_all = _radon_donor_precomp(R_f, sig_f, ok_f, donor_w_2d, tukey_c=tukey_c)
+		R_flat, w_all, ceff_all = _radon_donor_precomp(R_f, sig_f, ok_f, donor_w_2d, tukey_c=tukey_c)
 
 	lo_c = np.clip(lo_k, lo_out, hi_out)
 	hi_c = np.clip(hi_k, lo_out, hi_out)
@@ -1919,12 +1954,10 @@ def _apply_one_radon_jackknife(
 	yy_s = (p_s // nx).astype(np.float64) - cy
 	xx_s = (p_s % nx).astype(np.float64) - cx
 	v_s = -xx_s * np.sin(th) + yy_s * np.cos(th)
-	min_side = 2
 
 	P_out = np.empty((nt, N), dtype=np.float64)
 	c_step = max(int(chunk), 1)
 	z_col_f = np.zeros((1, 1), dtype=np.float64)
-	z_col_i = np.zeros((1, 1), dtype=np.int64)
 
 	for s0 in range(0, nt, c_step):
 		s1 = min(nt, s0 + c_step)
@@ -1932,12 +1965,12 @@ def _apply_one_radon_jackknife(
 		ws = w_all[s0:s1][:, p_s] * c_s[None, :]
 		ns = ws * R_flat[s0:s1][:, p_s]
 		vs_w = ws * v_s[None, :]
-		cnt_s = (ws > 0.0).astype(np.int64)
+		cs_eff = ceff_all[s0:s1][:, p_s] * c_s[None, :]
 
 		cw = np.concatenate([np.broadcast_to(z_col_f, (cs_n, 1)), np.cumsum(ws, axis=1)], axis=1)
 		cn = np.concatenate([np.broadcast_to(z_col_f, (cs_n, 1)), np.cumsum(ns, axis=1)], axis=1)
 		cv = np.concatenate([np.broadcast_to(z_col_f, (cs_n, 1)), np.cumsum(vs_w, axis=1)], axis=1)
-		cc = np.concatenate([np.broadcast_to(z_col_i, (cs_n, 1)), np.cumsum(cnt_s, axis=1)], axis=1)
+		cc = np.concatenate([np.broadcast_to(z_col_f, (cs_n, 1)), np.cumsum(cs_eff, axis=1)], axis=1)
 
 		den_L = cw[:, lo_c] - cw[:, lo_out]
 		den_R = cw[:, hi_out] - cw[:, hi_c]
@@ -1945,26 +1978,26 @@ def _apply_one_radon_jackknife(
 		num_R = cn[:, hi_out] - cn[:, hi_c]
 		sv_L = cv[:, lo_c] - cv[:, lo_out]
 		sv_R = cv[:, hi_out] - cv[:, hi_c]
-		cnt_L = cc[:, lo_c] - cc[:, lo_out]
-		cnt_R = cc[:, hi_out] - cc[:, hi_c]
+		ce_L = cc[:, lo_c] - cc[:, lo_out]
+		ce_R = cc[:, hi_out] - cc[:, hi_c]
 
 		den = den_L + den_R
 		num = num_L + num_R
-		cnt = cnt_L + cnt_R
-		valid = (cnt >= int(min_donors)) & (den > 1e-12)
+		ce_tot = ce_L + ce_R
+		w_val = _smooth_step_ramp(ce_tot, float(min_donors) - 2.0, float(min_donors)) * np.where(den > 1e-12, 1.0, 0.0)
+		w_both = _smooth_step_ramp(np.minimum(ce_L, ce_R), 1.0, 2.2) * np.where((den_L > 1e-12) & (den_R > 1e-12), 1.0, 0.0)
 
-		both = valid & (cnt_L >= min_side) & (cnt_R >= min_side) & (den_L > 1e-12) & (den_R > 1e-12)
 		mu_L = np.where(den_L > 1e-12, num_L / np.maximum(den_L, 1e-12), 0.0)
 		mu_R = np.where(den_R > 1e-12, num_R / np.maximum(den_R, 1e-12), 0.0)
 		d_L = np.maximum(v_s[None, :] - np.where(den_L > 1e-12, sv_L / np.maximum(den_L, 1e-12), v_s[None, :] - r_h), r_h)
 		d_R = np.maximum(np.where(den_R > 1e-12, sv_R / np.maximum(den_R, 1e-12), v_s[None, :] + r_h) - v_s[None, :], r_h)
 		w_L = np.clip(d_R / np.maximum(d_L + d_R, 1e-6), 0.15, 0.85)
 		est_both = w_L * mu_L + (1.0 - w_L) * mu_R
-		est_1s = np.where(valid, num / np.maximum(den, 1e-12), 0.0)
-		est = np.where(both, est_both, est_1s)
+		est_1s = np.where(den > 1e-12, num / np.maximum(den, 1e-12), 0.0)
+		est = w_val * (w_both * est_both + (1.0 - w_both) * est_1s)
 
-		w0 = np.where(valid[:, c0_pos], c0_w[None, :], 0.0)
-		w1 = np.where(valid[:, c1_pos], c1_w[None, :], 0.0)
+		w0 = w_val[:, c0_pos] * c0_w[None, :]
+		w1 = w_val[:, c1_pos] * c1_w[None, :]
 		wt = w0 + w1
 		P_out[s0:s1] = np.where(wt > 1e-8, (w0 * est[:, c0_pos] + w1 * est[:, c1_pos]) / np.maximum(wt, 1e-8), 0.0)
 
@@ -1989,10 +2022,10 @@ def fit_stage2_radon_curv_jackknife(
 	mjd=None,
 	r_h=5.0,
 	r_max=18.0,
-	m_max=2,
+	m_max=3,
 	tukey_c=4.685,
-	min_rel_gain=0.010,
-	min_angle_sep=18.0,
+	min_rel_gain=0.008,
+	min_angle_sep=14.0,
 	n_coarse=24,
 	neighbor_dt_days=0.15,
 	apply_chunk=16,
@@ -2086,7 +2119,7 @@ def fit_stage2_radon_curv_jackknife(
 			if den <= 1e-10:
 				return 0.0
 			g = float(np.clip(num / den, 0.0, 1.0))
-		if den <= 1e-10 or (num / np.sqrt(den)) < 4.0:
+		if den <= 1e-10 or (num / np.sqrt(den)) < 4.1:
 			return 0.0
 		return g
 
@@ -2100,8 +2133,8 @@ def fit_stage2_radon_curv_jackknife(
 	# Precompute per-frame baseline and coarse-angle bounded Tukey loss sums once across all frames.
 	thetas_c = np.linspace(0.0, np.pi, int(n_coarse), endpoint=False)
 	r_max_base = float(r_max)
-	r_max_grid = (18.0, 32.0, np.inf) if r_max_base >= 18.0 else (r_max_base, 18.0, 32.0, np.inf)
-	kaps_fine = (-0.012, 0.0, 0.012)
+	r_max_grid = (11.0, 18.0, 32.0) if r_max_base >= 18.0 else (r_max_base, 11.0, 18.0, 32.0)
+	kaps_fine = (-0.028, -0.014, 0.0, 0.014, 0.028)
 	md_base = _min_donors(r_max_base)
 	precomp_f = _radon_donor_precomp(R_f, sig_f, ok_f, donor_w, tukey_c=5.0)
 	soft_band_rel = 0.008
@@ -2890,6 +2923,7 @@ def fit_stage2_donut_streamline(
 	donor_ok_2d,
 	eval_mask_2d,
 	frames,
+	mjd=None,
 	r_h_t=5.0,
 	sigma_t=3.5,
 	sigma_g=1.0,
@@ -2897,71 +2931,215 @@ def fit_stage2_donut_streamline(
 	r_h=5.0,
 	r_max=18.0,
 	step=1.0,
-	wc0=0.30,
-	wc1=0.60,
-	max_turn_deg=70.0,
+	wc0=0.28,
+	wc1=0.58,
+	max_turn_deg=72.0,
 	min_donors=6,
-	tukey_c=4.685,
+	tukey_c=5.5,
 	slope_ridge=1.5,
 	s_scale=12.0,
 	n_passes=3,
 	min_rel_gain=0.004,
 	n_jobs=1,
 ):
-	"""Coherence-weighted hollow-donut blind-spot RK2 streamline Stage-2b arc cleaner."""
+	"""3D time-pooled hollow-donut blind-spot RK2 streamline Stage-2b arc cleaner with
+	bilinear streamline sampling and Lipschitz-continuous thresholds."""
 	frames = np.sort(np.asarray(frames, dtype=np.int64))
 	B_out = np.zeros_like(R_in, dtype=np.float64)
 	if len(frames) == 0:
 		return B_out, dict(n_active_frames=0, med_gamma=0.0)
 	sig_all = np.sqrt(np.maximum(np.nan_to_num(sig2_3d, nan=1.0), 0.25))
 	work = np.asarray(R_in, dtype=np.float64).copy()
+	mjd_a = np.asarray(mjd, dtype=np.float64) if mjd is not None else None
+	k_donut = _donut_kernel_2d(float(r_h_t), float(sigma_t))
+	ny, nx = R_in.shape[1:]
+	yy0, xx0 = np.mgrid[0:ny, 0:nx].astype(np.float64)
+	cos_lim = float(np.cos(np.radians(max_turn_deg)))
+	n_steps = int(np.ceil(float(r_max) / float(step)))
+	nw = max(1, int(n_jobs or 1))
 	touched = set()
 	gammas = []
-	nw = max(1, int(n_jobs or 1))
 
-	def _sl_one(fi):
+	def _raw_tensor_components(fi):
 		y = work[fi]
 		ok = (~bad_3d[fi]) & donor_ok_2d & np.isfinite(y)
-		ev = (~bad_3d[fi]) & eval_mask_2d & np.isfinite(y)
-		if int(np.sum(ev)) < 150:
-			return None
-		sig = sig_all[fi]
-		vals = y[ev]
-		mad = max(1.4826 * float(np.median(np.abs(vals - np.median(vals)))), 0.25)
-		sd = np.maximum(sig, mad)
-		ty, tx, coh = _hollow_structure_tensor_2d(
-			y / sig, ok, r_h_t=r_h_t, sigma_g=sigma_g, sigma_t=sigma_t, clip_val=clip_val,
+		if int(np.sum(ok)) < 50:
+			z = np.zeros((ny, nx), dtype=np.float64)
+			return z, z, z
+		sm = _masked_gauss_2d(np.clip(np.nan_to_num(y / sig_all[fi], nan=0.0), -clip_val, clip_val), ok, sigma_g)
+		gy, gx = np.gradient(sm)
+		gy = np.where(ok, gy, 0.0)
+		gx = np.where(ok, gx, 0.0)
+		den = np.maximum(fftconvolve(ok.astype(np.float64), k_donut, mode='same'), 1e-8)
+		return (
+			fftconvolve(gy * gy, k_donut, mode='same') / den,
+			fftconvolve(gx * gx, k_donut, mode='same') / den,
+			fftconvolve(gy * gx, k_donut, mode='same') / den,
 		)
-		p_raw = _streamline_linear_pred_2d(
-			y, sd, ok, ty, tx, coh, r_h=r_h, r_max=r_max, step=step, min_coh=wc0,
-			max_turn_deg=max_turn_deg, min_donors=min_donors, tukey_c=tukey_c,
-			slope_ridge=slope_ridge, s_scale=s_scale,
-		)
-		wc = np.clip((coh - float(wc0)) / max(float(wc1) - float(wc0), 1e-6), 0.0, 1.0)
-		p = p_raw * wc
-		ye, pe, se, sde = y[ev], p[ev], sig[ev], sd[ev]
-		l0 = float(np.mean(_tukey_loss(ye / sde, c=tukey_c)))
-		iv = 1.0 / np.maximum(se * se, 0.0625)
-		g = 0.8
-		num, den = 0.0, 0.0
-		for _ in range(3):
-			tw = iv * _tukey_weights((ye - g * pe) / sde, c=tukey_c)
-			den = float(np.sum(tw * pe * pe))
-			num = float(np.sum(tw * pe * ye))
-			if den <= 1e-10:
-				g = 0.0
-				break
-			g = float(np.clip(num / den, 0.0, 1.0))
-		if g > 0.0 and den > 1e-10 and (num / np.sqrt(den)) >= 4.0:
-			l1 = float(np.mean(_tukey_loss((ye - g * pe) / sde, c=tukey_c)))
-			if (l0 - l1) / max(l0, 1e-12) >= float(min_rel_gain):
-				return (int(fi), g * p, g)
-		return None
+
+	def _stream_pred_bilinear(R_2d, sd_2d, ok_2d, ty, tx, coh):
+		ok = ok_2d & np.isfinite(R_2d)
+		r_val = np.where(ok, R_2d, 0.0)
+		ok_f = ok.astype(np.float64)
+		s_vals, s_pos = [], []
+		for sgn in (1.0, -1.0):
+			y, x = yy0.copy(), xx0.copy()
+			py_d, px_d = sgn * ty.copy(), sgn * tx.copy()
+			ty0, tx0 = py_d.copy(), px_d.copy()
+			alive = coh >= float(wc0)
+			arc_len = 0.0
+			for _ in range(n_steps):
+				ym = y + 0.5 * step * py_d
+				xm = x + 0.5 * step * px_d
+				in_m = alive & (ym >= 0.5) & (ym <= ny - 1.5) & (xm >= 0.5) & (xm <= nx - 1.5)
+				if not np.any(in_m):
+					break
+				tym = map_coordinates(ty, [ym, xm], order=1, mode='nearest')
+				txm = map_coordinates(tx, [ym, xm], order=1, mode='nearest')
+				flp = (tym * py_d + txm * px_d) < 0.0
+				tym = np.where(flp, -tym, tym)
+				txm = np.where(flp, -txm, txm)
+				tn = np.sqrt(tym * tym + txm * txm)
+				tym = np.where(tn > 1e-8, tym / np.maximum(tn, 1e-8), py_d)
+				txm = np.where(tn > 1e-8, txm / np.maximum(tn, 1e-8), px_d)
+				alive = in_m & ((tym * ty0 + txm * tx0) >= cos_lim)
+				y = y + step * tym
+				x = x + step * txm
+				py_d, px_d = tym, txm
+				arc_len += float(step)
+				in_b = alive & (y >= 0.5) & (y <= ny - 1.5) & (x >= 0.5) & (x <= nx - 1.5)
+				dist = np.sqrt((y - yy0) ** 2 + (x - xx0) ** 2)
+				use = in_b & (dist >= float(r_h) + 0.75) & (dist <= float(r_max))
+				if np.any(use):
+					coords = [np.clip(y, 0.0, ny - 1.0), np.clip(x, 0.0, nx - 1.0)]
+					m_int = np.where(use, map_coordinates(ok_f, coords, order=1, mode='constant', cval=0.0), 0.0)
+					v_int = map_coordinates(r_val, coords, order=1, mode='constant', cval=0.0)
+					good_s = m_int > 0.85
+					s_vals.append(np.where(good_s, v_int / np.maximum(m_int, 0.85), np.nan))
+					s_pos.append(sgn * arc_len)
+		if not s_vals:
+			return np.zeros((ny, nx), dtype=np.float64)
+		S = np.stack(s_vals, axis=0)
+		M = S.shape[0]
+		sp = np.array(s_pos, dtype=np.float64)
+		fin = np.isfinite(S)
+		cnt = np.sum(fin, axis=0)
+		act = np.flatnonzero(cnt >= int(min_donors))
+		if act.size == 0:
+			return np.zeros((ny, nx), dtype=np.float64)
+		Sa = S.reshape(M, -1)[:, act]
+		fa = fin.reshape(M, -1)[:, act]
+		ca = cnt.ravel()[act]
+		idx_a = np.arange(act.size)
+		lo_a, hi_a = (ca - 1) // 2, ca // 2
+		s_inf = np.where(fa, Sa, np.inf)
+		s_inf.sort(axis=0)
+		med_ok = 0.5 * (s_inf[lo_a, idx_a] + s_inf[hi_a, idx_a])
+		sd_a = np.maximum(sd_2d.ravel()[act], 0.25)
+		tw = np.where(fa, _tukey_weights(np.where(fa, (Sa - med_ok[None, :]) / sd_a[None, :], 0.0), c=tukey_c), 0.0)
+		ws = np.exp(-0.5 * (sp / float(s_scale)) ** 2)[:, None]
+		w = tw * ws
+		sz = np.where(fa, Sa, 0.0)
+		sn = (sp / float(r_max))[:, None]
+		a00 = np.sum(w, axis=0)
+		a01 = np.sum(w * sn, axis=0)
+		a11 = np.sum(w * sn * sn, axis=0) + float(slope_ridge)
+		b0 = np.sum(w * sz, axis=0)
+		b1 = np.sum(w * sn * sz, axis=0)
+		det = a00 * a11 - a01 * a01
+		c0 = np.where((det > 1e-10) & (a00 > 1e-10), (a11 * b0 - a01 * b1) / np.maximum(det, 1e-12), med_ok)
+		d_inf = np.where(fa, np.abs(Sa - med_ok[None, :]), np.inf)
+		d_inf.sort(axis=0)
+		mad_s = np.maximum(1.4826 * 0.5 * (d_inf[lo_a, idx_a] + d_inf[hi_a, idx_a]), sd_a)
+		c0_smooth = med_ok + np.clip(np.nan_to_num(c0 - med_ok, nan=0.0), -2.5 * mad_s, 2.5 * mad_s)
+		out = np.zeros(ny * nx, dtype=np.float64)
+		out[act] = c0_smooth
+		return out.reshape(ny, nx)
 
 	active_frames = frames
+	pos_map = {int(f): k for k, f in enumerate(frames)}
+
 	for _ in range(int(n_passes)):
 		if len(active_frames) == 0:
 			break
+		need_set = set()
+		for fi in active_frames:
+			ki = pos_map[int(fi)]
+			for dk in (-2, -1, 0, 1, 2):
+				kj = ki + dk
+				if 0 <= kj < len(frames):
+					need_set.add(int(frames[kj]))
+		need_list = sorted(need_set)
+		if nw > 1 and len(need_list) > 1:
+			j_raw = Parallel(n_jobs=min(nw, len(need_list)), backend='threading')(
+				delayed(_raw_tensor_components)(fi) for fi in need_list
+			)
+		else:
+			j_raw = [_raw_tensor_components(fi) for fi in need_list]
+		j_map = {fi: jr for fi, jr in zip(need_list, j_raw)}
+
+		def _sl_one(fi):
+			y = work[fi]
+			ok = (~bad_3d[fi]) & donor_ok_2d & np.isfinite(y)
+			ev = (~bad_3d[fi]) & eval_mask_2d & np.isfinite(y)
+			if int(np.sum(ev)) < 150:
+				return None
+			ki = pos_map[int(fi)]
+			jyy = np.zeros((ny, nx), dtype=np.float64)
+			jxx = np.zeros((ny, nx), dtype=np.float64)
+			jyx = np.zeros((ny, nx), dtype=np.float64)
+			wt_sum = 0.0
+			for dk, wk_t in ((-2, 0.35), (-1, 0.70), (0, 1.00), (1, 0.70), (2, 0.35)):
+				kj = ki + dk
+				if 0 <= kj < len(frames):
+					fj = int(frames[kj])
+					if dk != 0 and mjd_a is not None:
+						if (not np.isfinite(mjd_a[fi])) or (not np.isfinite(mjd_a[fj])) or abs(float(mjd_a[fj] - mjd_a[fi])) > 0.022:
+							continue
+					a_yy, a_xx, a_yx = j_map[fj]
+					jyy += wk_t * a_yy
+					jxx += wk_t * a_xx
+					jyx += wk_t * a_yx
+					wt_sum += wk_t
+			jyy /= max(wt_sum, 1e-8)
+			jxx /= max(wt_sum, 1e-8)
+			jyx /= max(wt_sum, 1e-8)
+			tr_j = jyy + jxx
+			diff_j = jyy - jxx
+			coh = np.clip(np.sqrt(diff_j * diff_j + 4.0 * jyx * jyx) / np.maximum(tr_j, 1e-12), 0.0, 1.0)
+			th_t = 0.5 * np.arctan2(2.0 * jyx, jxx - jyy) + 0.5 * np.pi
+			ty, tx = np.sin(th_t), np.cos(th_t)
+
+			sig = sig_all[fi]
+			vals = y[ev]
+			mad = max(1.4826 * float(np.median(np.abs(vals - np.median(vals)))), 0.25)
+			sd = np.maximum(sig, mad)
+			p_raw = _stream_pred_bilinear(y, sd, ok, ty, tx, coh)
+			wc = np.clip((coh - float(wc0)) / max(float(wc1) - float(wc0), 1e-6), 0.0, 1.0)
+			p = p_raw * wc
+			ye, pe, se, sde = y[ev], p[ev], sig[ev], sd[ev]
+			l0 = float(np.mean(_tukey_loss(ye / sde, c=tukey_c)))
+			iv = 1.0 / np.maximum(se * se, 0.0625)
+			g = 0.8
+			num, den = 0.0, 0.0
+			for _ in range(3):
+				tw = iv * _tukey_weights((ye - g * pe) / sde, c=tukey_c)
+				den = float(np.sum(tw * pe * pe))
+				num = float(np.sum(tw * pe * ye))
+				if den <= 1e-10:
+					g = 0.0
+					break
+				g = float(np.clip(num / den, 0.0, 1.0))
+			snr_g = (num / np.sqrt(den)) if den > 1e-10 else 0.0
+			if g > 0.0 and snr_g >= 3.8:
+				l1 = float(np.mean(_tukey_loss((ye - g * pe) / sde, c=tukey_c)))
+				rel_g = (l0 - l1) / max(l0, 1e-12)
+				if rel_g >= float(min_rel_gain):
+					g_eff = g * _smooth_step_ramp(rel_g, float(min_rel_gain), 1.8 * float(min_rel_gain)) * _smooth_step_ramp(snr_g, 3.8, 4.9)
+					if g_eff > 1e-6:
+						return (int(fi), g_eff * p, float(g_eff))
+			return None
+
 		if nw > 1 and len(active_frames) > 1:
 			p_res = Parallel(n_jobs=min(nw, len(active_frames)), backend='threading')(
 				delayed(_sl_one)(fi) for fi in active_frames
@@ -3087,6 +3265,101 @@ def _split_overlapping_episodes_mjd(frames, mjd, max_gap_min=30.0, max_ep_min=15
 	return eps
 
 
+def _tile_hann_windows_1d(n, tile_w=54, stride=36):
+	"""Overlapping 1D Hann windows with positive boundary support."""
+	if n <= int(tile_w) + 6:
+		return [(0, n, np.ones(n, dtype=np.float64))]
+	starts = list(range(0, max(1, n - tile_w + 1), stride))
+	if starts[-1] + tile_w < n:
+		starts.append(max(0, n - tile_w))
+	starts = sorted(set(starts))
+	wins = []
+	for s in starts:
+		e = min(n, s + tile_w)
+		L = e - s
+		u = (np.arange(L, dtype=np.float64) + 0.5) / float(L)
+		w = 0.5 - 0.5 * np.cos(2.0 * np.pi * u)
+		if s == 0:
+			w[:L // 2] = 1.0
+		if e == n:
+			w[L // 2:] = 1.0
+		wins.append((s, e, np.maximum(w, 0.05)))
+	return wins
+
+
+def _split_contiguous_runs_mjd(frames, mjd, max_gap_min=45.0, min_run_frames=6):
+	"""Split sorted frame indices strictly at real time gaps > max_gap_min."""
+	idx = np.sort(np.asarray(frames, dtype=np.int64))
+	if len(idx) == 0:
+		return []
+	runs = [[int(idx[0])]]
+	for k in range(1, len(idx)):
+		dt_m = (float(mjd[idx[k]]) - float(mjd[idx[k - 1]])) * 1440.0
+		if (not np.isfinite(dt_m)) or dt_m > float(max_gap_min):
+			runs.append([int(idx[k])])
+		else:
+			runs[-1].append(int(idx[k]))
+	return [np.asarray(r, dtype=np.int64) for r in runs if len(r) >= int(min_run_frames)]
+
+
+def _estimate_inter_orbit_sky_shift_2d(target_2d, donor_2d, mask_2d, max_shift=8):
+	"""Estimate inter-orbit optical sky-pattern translation `(dy, dx)` on valid sky pixels."""
+	ok = mask_2d & np.isfinite(target_2d) & np.isfinite(donor_2d)
+	if int(np.sum(ok)) < 300:
+		return 0.0, 0.0, 0.0, 0.0
+
+	def _prep(img):
+		v = img[ok]
+		med = float(np.median(v))
+		mad = max(1.4826 * float(np.median(np.abs(v - med))), 0.25)
+		z = np.clip((np.where(ok, img, med) - med) / mad, -5.0, 5.0)
+		sm = _masked_gauss_2d(z, ok, 1.4)
+		sm_med = float(np.median(sm[ok]))
+		return np.where(ok, sm - sm_med, 0.0)
+
+	t_s = _prep(target_2d)
+	d_s = _prep(donor_2d)
+	if float(np.linalg.norm(t_s[ok])) < 1e-6 or float(np.linalg.norm(d_s[ok])) < 1e-6:
+		return 0.0, 0.0, 0.0, 0.0
+
+	ny, nx = target_2d.shape
+	ms = int(max_shift)
+	scores = np.full((2 * ms + 1, 2 * ms + 1), -1.0, dtype=np.float64)
+	for iy_i, dy in enumerate(range(-ms, ms + 1)):
+		y0t, y1t = max(0, dy), min(ny, ny + dy)
+		y0d, y1d = y0t - dy, y1t - dy
+		for ix_i, dx in enumerate(range(-ms, ms + 1)):
+			x0t, x1t = max(0, dx), min(nx, nx + dx)
+			x0d, x1d = x0t - dx, x1t - dx
+			m_sub = ok[y0t:y1t, x0t:x1t] & ok[y0d:y1d, x0d:x1d]
+			if int(np.sum(m_sub)) < 250:
+				continue
+			ts = t_s[y0t:y1t, x0t:x1t][m_sub]
+			ds = d_s[y0d:y1d, x0d:x1d][m_sub]
+			ts = ts - np.mean(ts)
+			ds = ds - np.mean(ds)
+			den = float(np.linalg.norm(ts) * np.linalg.norm(ds))
+			if den > 1e-8:
+				scores[iy_i, ix_i] = float(np.dot(ts, ds) / den)
+
+	c00 = float(scores[ms, ms])
+	iy, ix = np.unravel_index(int(np.argmax(scores)), scores.shape)
+	c_best = float(scores[iy, ix])
+	if c_best < 0.45 or (c_best - c00) < 0.012:
+		return 0.0, 0.0, c00, c_best
+
+	dy_f, dx_f = float(iy - ms), float(ix - ms)
+	if 0 < iy < 2 * ms and scores[iy - 1, ix] > -0.5 and scores[iy + 1, ix] > -0.5:
+		den = scores[iy - 1, ix] - 2.0 * scores[iy, ix] + scores[iy + 1, ix]
+		if den < -1e-8:
+			dy_f += float(np.clip(0.5 * (scores[iy - 1, ix] - scores[iy + 1, ix]) / den, -0.5, 0.5))
+	if 0 < ix < 2 * ms and scores[iy, ix - 1] > -0.5 and scores[iy, ix + 1] > -0.5:
+		den = scores[iy, ix - 1] - 2.0 * scores[iy, ix] + scores[iy, ix + 1]
+		if den < -1e-8:
+			dx_f += float(np.clip(0.5 * (scores[iy, ix - 1] - scores[iy, ix + 1]) / den, -0.5, 0.5))
+	return dy_f, dx_f, c00, c_best
+
+
 def fit_stage2_orbit_svd(
 	R_in,
 	sig2_3d,
@@ -3096,10 +3369,12 @@ def fit_stage2_orbit_svd(
 	sky_1d,
 	frames,
 	svd_k=6,
+	local_win=18,
+	max_shift_px=8,
 	min_dmjd=6.0,
 	orb_dmjd_lo=11.5,
 	orb_dmjd_hi=15.0,
-	max_gap_min=30.0,
+	max_gap_min=45.0,
 	max_ep_min=150.0,
 	min_ep_frames=6,
 	tukey_c=4.685,
@@ -3107,14 +3382,12 @@ def fit_stage2_orbit_svd(
 	min_gain=0.004,
 	ridge=1e-3,
 	max_norm=50.0,
+	blind_r_h=6.0,
+	block_sz=6,
+	quad_refine=True,
 ):
-	"""Zero-meaned other-orbit SVD Stage-2 cleaner with overlapping cross-faded episodes.
-
-	Matches contiguous elevated-sky episodes separated by >= `min_dmjd` days (preferring
-	11.5..15.0 d spacecraft orbit repeats) with the same sign of dB/dt and closest sky
-	profile. Subtracting each donor episode's per-pixel temporal median removes constant
-	and slowly varying astrophysical flux from the basis before rank-limited SVD projection.
-	"""
+	"""Phase-local, translation-aware, block leave-disk-out (`r < 6.0 px`) other-orbit SVD
+	Stage-2c cleaner with heteroscedastic caustic weighting and gated quadrant modulation."""
 	frames = np.sort(np.asarray(frames, dtype=np.int64))
 	B_out = np.zeros_like(R_in, dtype=np.float64)
 	empty_d = dict(n_active_frames=0, n_episodes=0, med_gain=0.0, med_snr=0.0, matched_pairs=[])
@@ -3122,130 +3395,361 @@ def fit_stage2_orbit_svd(
 		return B_out, empty_d
 	mjd_a = np.asarray(mjd, dtype=np.float64)
 	sky_a = np.asarray(sky_1d, dtype=np.float64)
-	eps = _split_overlapping_episodes_mjd(
-		frames, mjd_a, max_gap_min=max_gap_min, max_ep_min=max_ep_min, min_ep_frames=min_ep_frames,
-	)
-	if len(eps) < 2:
-		return B_out, dict(empty_d, n_episodes=len(eps))
 
-	ep_meta = []
-	for eid, e in enumerate(eps):
-		if len(e) < int(min_ep_frames):
-			continue
-		mv = np.isfinite(mjd_a[e]) & np.isfinite(sky_a[e])
-		if int(np.sum(mv)) < 2:
-			continue
-		t_e = mjd_a[e[mv]]
-		em_mjd = float(np.median(t_e))
-		sky_e = sky_a[e[mv]]
-		if len(sky_e) >= 4:
-			dt_h = (t_e - t_e[0]) * 24.0
-			slope = float(np.polyfit(dt_h, sky_e, 1)[0]) if np.ptp(dt_h) > 1e-6 else 0.0
-		else:
-			slope = 0.0
-		ep_meta.append(dict(
-			ep_id=eid, frames=e, mjd_med=em_mjd,
-			t_lo=float(t_e[0]), t_hi=float(t_e[-1]),
-			slope=slope,
-			sign=1 if slope >= 0.0 else -1,
-			sky_med=float(np.median(sky_e)),
-			sky_max=float(np.max(sky_e)),
-		))
-
-	if len(ep_meta) < 2:
-		return B_out, dict(empty_d, n_episodes=len(ep_meta))
-	has_pair = any(
-		abs(a['mjd_med'] - b['mjd_med']) >= float(min_dmjd)
-		for a in ep_meta for b in ep_meta
-	)
-	if not has_pair:
-		return B_out, dict(empty_d, n_episodes=len(ep_meta))
+	runs = _split_contiguous_runs_mjd(frames, mjd_a, max_gap_min=max_gap_min, min_run_frames=min_ep_frames)
+	if len(runs) < 2:
+		return B_out, dict(empty_d, n_episodes=len(runs))
 
 	ny, nx = R_in.shape[1:]
+	N_pix = ny * nx
 	bad_a = np.asarray(bad_3d, dtype=bool)
 	ev_base = np.asarray(eval_mask_2d, dtype=bool)
 	sig_all = np.sqrt(np.maximum(np.nan_to_num(sig2_3d, nan=1.0), 0.25))
 
-	ep_cache = {}
-	for em in ep_meta:
-		e = em['frames']
-		if len(e) < int(min_ep_frames):
+	yy, xx = np.mgrid[:ny, :nx]
+	bsz = max(1, int(block_sz))
+	rh2 = float(blind_r_h) ** 2
+	blks = []
+	for by0 in range(0, ny, bsz):
+		by1 = min(ny, by0 + bsz)
+		cy_b = 0.5 * (by0 + by1 - 1.0)
+		for bx0 in range(0, nx, bsz):
+			bx1 = min(nx, bx0 + bsz)
+			cx_b = 0.5 * (bx0 + bx1 - 1.0)
+			blks.append((slice(by0, by1), slice(bx0, bx1), (((yy - cy_b) ** 2 + (xx - cx_b) ** 2) < rh2).ravel()))
+
+	quads = []
+	if quad_refine and ny >= 48 and nx >= 48:
+		wy_l = _tile_hann_windows_1d(ny, tile_w=54, stride=36)
+		wx_l = _tile_hann_windows_1d(nx, tile_w=54, stride=36)
+		for (y0, y1, wy) in wy_l:
+			for (x0, x1, wx) in wx_l:
+				qh, qw = y1 - y0, x1 - x0
+				yq, xq = np.mgrid[:qh, :qw]
+				qblks = []
+				for by0 in range(0, qh, bsz):
+					by1 = min(qh, by0 + bsz)
+					cy_b = 0.5 * (by0 + by1 - 1.0)
+					for bx0 in range(0, qw, bsz):
+						bx1 = min(qw, bx0 + bsz)
+						cx_b = 0.5 * (bx0 + bx1 - 1.0)
+						qblks.append((slice(by0, by1), slice(bx0, bx1), (((yq - cy_b) ** 2 + (xq - cx_b) ** 2) < rh2).ravel()))
+				quads.append((y0, y1, x0, x1, wy[:, None] * wx[None, :], qblks))
+
+	run_meta = []
+	for rid, e in enumerate(runs):
+		mv = np.isfinite(mjd_a[e]) & np.isfinite(sky_a[e])
+		if int(np.sum(mv)) < int(min_ep_frames):
 			continue
+		t_e = mjd_a[e[mv]]
+		sky_e = sky_a[e[mv]]
+		hi_mask = sky_e >= np.percentile(sky_e, 40.0) if len(sky_e) >= 10 else np.ones(len(sky_e), dtype=bool)
+		t_h, s_h = t_e[hi_mask], sky_e[hi_mask]
+		slope = float(np.polyfit((t_h - t_h[0]) * 24.0, s_h, 1)[0]) if (len(s_h) >= 4 and np.ptp(t_h) > 1e-6) else 0.0
+		dt_arr = np.diff(t_e) * 86400.0
+		dt_med_s = float(np.median(dt_arr[dt_arr > 0])) if np.any(dt_arr > 0) else 200.0
+
 		R_e = np.where((~bad_a[e]) & np.isfinite(R_in[e]), R_in[e], np.nan)
+		if len(e) >= 16:
+			q_ord = np.argsort(np.nan_to_num(sky_a[e], nan=1e18))[:max(8, len(e) // 2)]
+			R_ref_sub = R_e[q_ord]
+		else:
+			R_ref_sub = R_e
 		with warnings.catch_warnings():
 			warnings.simplefilter('ignore', RuntimeWarning)
-			ctr = np.nanmedian(R_e, axis=0)
-		ctr = np.nan_to_num(ctr, nan=0.0)
-		R_zm = R_e - ctr[None, :, :]
-		X = np.nan_to_num(R_zm, nan=0.0).reshape(len(e), ny * nx)
-		norms = np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-6)
-		try:
-			_, _, vt = np.linalg.svd(X / norms, full_matrices=False)
-		except np.linalg.LinAlgError:
-			continue
-		eff_k = min(int(svd_k), 3) if len(e) <= 18 else int(svd_k)
-		r_k = min(eff_k, max(1, len(e) - 3), vt.shape[0])
-		if r_k >= 1:
-			ep_cache[em['ep_id']] = vt[:r_k].T.copy()
+			ctr_low = np.nanmedian(R_ref_sub, axis=0)
+			ctr_full = np.nanmedian(R_e, axis=0)
+		ctr_low = np.where(np.isfinite(ctr_low), ctr_low, np.nan_to_num(ctr_full, nan=0.0))
+		sig_med_e = np.maximum(np.nanmedian(sig_all[e], axis=(1, 2)), 0.5)
 
-	B_num = np.zeros_like(R_in, dtype=np.float64)
-	B_wsum = np.zeros(R_in.shape[0], dtype=np.float64)
-	gains, snrs, pairs = [], [], []
-	for em in ep_meta:
-		cands = [d for d in ep_meta if abs(d['mjd_med'] - em['mjd_med']) >= float(min_dmjd) and d['ep_id'] in ep_cache]
+		run_meta.append(dict(
+			run_id=rid,
+			frames=e,
+			mjd_med=float(np.median(t_e)),
+			mjd_vec=mjd_a[e].copy(),
+			dt_med_s=dt_med_s,
+			slope=slope,
+			sign=1 if slope >= 0.0 else -1,
+			sky_med=float(np.median(sky_e)),
+			sky_max=float(np.max(sky_e)),
+			sky_vec=np.maximum(np.nan_to_num(sky_a[e], nan=1.0), 1.0),
+			R_e=R_e,
+			ctr_low=ctr_low,
+			R_zm_sky=np.nan_to_num(R_e - ctr_low[None, :, :], nan=0.0),
+			sig_med=sig_med_e,
+		))
+
+	if len(run_meta) < 2 or not any(abs(a['mjd_med'] - b['mjd_med']) >= float(min_dmjd) for a in run_meta for b in run_meta):
+		return B_out, dict(empty_d, n_episodes=len(run_meta))
+
+	gains, snrs, pairs, shifts_used = [], [], [], []
+	n_act = 0
+	n_qref = 0
+
+	def _project_blind_blocks(y2d, ev, sd, U, c_tuk, reg_val, min_s, min_g):
+		n_ev = int(np.sum(ev))
+		K_m = U.shape[1]
+		y = y2d[ev]
+		scale_f = float(np.median(sd)) * np.sqrt(float(n_ev))
+		ev_flat = ev.ravel()
+		T_flux = U[ev_flat, :] * scale_f
+		beta0, act0, _, _ = _fit_tukey_irls_basis(
+			y, T_flux, sd, c=max(float(c_tuk), 9.0), n_iter=3, ridge=reg_val,
+			min_snr=0.5 * min_s, min_gain=0.25 * min_g, max_norm=max_norm,
+		)
+		reg_I = float(reg_val) * np.eye(K_m)
+		inv_s0 = 1.0 / np.maximum(sd, 1e-6)
+		Tw = T_flux * inv_s0[:, None]
+		yw = y * inv_s0
+		beta = beta0.copy() if act0 else np.zeros(K_m, dtype=np.float64)
+		if not act0:
+			try:
+				beta = np.linalg.solve(Tw.T @ Tw + reg_I, Tw.T @ yw)
+			except np.linalg.LinAlgError:
+				return None, 0.0, 0.0
+		p0_scale = np.abs(T_flux @ beta)
+		sd_het = np.sqrt(sd * sd + (0.08 * p0_scale) ** 2)
+		inv_s = 1.0 / np.maximum(sd_het, 1e-6)
+		Tw = T_flux * inv_s[:, None]
+		yw = y * inv_s
+		for _ in range(4):
+			wf = _tukey_weights(yw - Tw @ beta, c=c_tuk)
+			try:
+				beta = np.linalg.solve((Tw.T * wf[None, :]) @ Tw + reg_I, Tw.T @ (wf * yw))
+			except np.linalg.LinAlgError:
+				return None, 0.0, 0.0
+		bn = float(np.linalg.norm(beta))
+		if not np.isfinite(bn):
+			return None, 0.0, 0.0
+		if bn > float(max_norm):
+			beta = beta * (float(max_norm) / bn)
+		r1 = yw - Tw @ beta
+		wf = _tukey_weights(r1, c=c_tuk)
+		Hf = (Tw.T * wf[None, :]) @ Tw
+		snr = float(np.sqrt(max(float(beta @ (Hf @ beta)), 0.0)))
+		eff_min_s = max(float(min_s), float(np.sqrt(K_m)) + 3.0)
+		eff_min_g = max(float(min_g), 3.5 * float(K_m) / max(float(n_ev), 1.0))
+		l0 = float(np.mean(_tukey_loss(yw, c=c_tuk)))
+		l1 = float(np.mean(_tukey_loss(r1, c=c_tuk)))
+		gain = (l0 - l1) / max(l0, 1e-12)
+		if snr < eff_min_s or gain < eff_min_g:
+			return None, snr, gain
+
+		g_ramp = _smooth_step_ramp(gain, 0.75 * eff_min_g, 1.5 * eff_min_g) * _smooth_step_ramp(snr, 0.90 * eff_min_s, 1.25 * eff_min_s)
+		Tw_w = Tw * wf[:, None]
+		H_full = Tw.T @ Tw_w + reg_I
+		rhs_full = Tw.T @ (wf * yw)
+
+		Tw_all = np.zeros((N_pix, K_m), dtype=np.float64)
+		Tww_all = np.zeros((N_pix, K_m), dtype=np.float64)
+		wyw_all = np.zeros(N_pix, dtype=np.float64)
+		Tw_all[ev_flat] = Tw
+		Tww_all[ev_flat] = Tw_w
+		wyw_all[ev_flat] = wf * yw
+
+		pred_2d = np.empty((ny, nx), dtype=np.float64)
+		U_3d = (U * scale_f).reshape(ny, nx, K_m)
+		for (bys, bxs, excl_flat) in blks:
+			n_rem = n_ev - int(np.sum(ev_flat & excl_flat))
+			if n_rem < max(40, K_m + 4):
+				b_blk = beta
+			else:
+				Tw_d = Tw_all[excl_flat]
+				H_sub = H_full - (Tw_d.T @ Tww_all[excl_flat])
+				rhs_sub = rhs_full - (Tw_d.T @ wyw_all[excl_flat])
+				try:
+					b_blk = np.linalg.solve(H_sub, rhs_sub)
+					bn_b = float(np.linalg.norm(b_blk))
+					if not np.isfinite(bn_b):
+						b_blk = beta
+					elif bn_b > float(max_norm):
+						b_blk = b_blk * (float(max_norm) / bn_b)
+				except np.linalg.LinAlgError:
+					b_blk = beta
+			pred_2d[bys, bxs] = g_ramp * (U_3d[bys, bxs, :] @ b_blk)
+		return pred_2d, snr, gain
+
+	ep_window_d = max(float(max_ep_min), 120.0) / 1440.0 if max_ep_min is not None else (160.0 / 1440.0)
+
+	for rm in run_meta:
+		cands = [d for d in run_meta if abs(d['mjd_med'] - rm['mjd_med']) >= float(min_dmjd)]
 		if not cands:
 			continue
-		orb_cands = [d for d in cands if float(orb_dmjd_lo) <= abs(d['mjd_med'] - em['mjd_med']) <= float(orb_dmjd_hi)]
+		orb_cands = [d for d in cands if float(orb_dmjd_lo) <= abs(d['mjd_med'] - rm['mjd_med']) <= float(orb_dmjd_hi)]
 		c_pool = orb_cands if orb_cands else cands
-		same_sign = [d for d in c_pool if d['sign'] == em['sign']]
+		same_sign = [d for d in c_pool if d['sign'] == rm['sign']]
 		if same_sign:
 			pool = same_sign
 		else:
-			# Never match a steep rising pre-occultation limb against a steep falling post-occultation limb
-			pool = [d for d in c_pool if not (abs(em['slope']) > 150.0 and abs(d['slope']) > 150.0 and (em['slope'] * d['slope'] < 0.0))]
+			pool = [d for d in c_pool if not (abs(rm['slope']) > 150.0 and abs(d['slope']) > 150.0 and (rm['slope'] * d['slope'] < 0.0))]
 			if not pool:
 				continue
-		best_ep = min(pool, key=lambda d: abs(d['sky_med'] - em['sky_med']) + 0.15 * abs(d['sky_max'] - em['sky_max']))
-		U = ep_cache[best_ep['ep_id']]
-		dmjd_pair = abs(best_ep['mjd_med'] - em['mjd_med'])
-		pairs.append((int(em['ep_id']), int(best_ep['ep_id']), round(float(dmjd_pair), 2)))
-		t_half = max(0.5 * (em['t_hi'] - em['t_lo']), 1e-6)
-		t_mid = 0.5 * (em['t_lo'] + em['t_hi'])
-		for fi in em['frames']:
-			ti_m = float(mjd_a[fi]) if np.isfinite(mjd_a[fi]) else t_mid
-			w_ep = max(0.15, 1.0 - 0.85 * abs(ti_m - t_mid) / t_half)
+		donor = min(pool, key=lambda d: abs(d['sky_max'] - rm['sky_max']) * 0.25 + abs(d['sky_med'] - rm['sky_med']))
+		pairs.append((int(rm['run_id']), int(donor['run_id']), round(abs(donor['mjd_med'] - rm['mjd_med']), 2)))
+
+		top_t = np.argsort(rm['sky_vec'])[-min(15, len(rm['frames'])):]
+		top_d = np.argsort(donor['sky_vec'])[-min(15, len(donor['frames'])):]
+		med_t_hi = np.median(rm['R_zm_sky'][top_t], axis=0)
+		med_d_hi = np.median(donor['R_zm_sky'][top_d], axis=0)
+		if int(max_shift_px) > 0:
+			dy_opt, dx_opt, c00, c_sh = _estimate_inter_orbit_sky_shift_2d(med_t_hi, med_d_hi, ev_base, max_shift=max_shift_px)
+		else:
+			dy_opt, dx_opt, c00, c_sh = 0.0, 0.0, 0.0, 0.0
+		has_opt_shift = (np.hypot(dy_opt, dx_opt) >= 0.35)
+		shifts_used.append((int(rm['run_id']), int(donor['run_id']), round(dy_opt, 2), round(dx_opt, 2), round(c00, 3), round(c_sh, 3)))
+
+		log_sky_d = np.log(donor['sky_vec'])
+		w_loc = min(int(local_win), len(donor['frames']))
+		svd_win_cache = {}
+
+		def _get_dual_basis(target_sky_val):
+			ls_t = float(np.log(max(target_sky_val, 1.0)))
+			d_idx = np.sort(np.argsort(np.abs(log_sky_d - ls_t))[:w_loc])
+			key = tuple(d_idx.tolist())
+			if key in svd_win_cache:
+				return svd_win_cache[key]
+			t_mid_d = float(np.nanmedian(donor['mjd_vec'][d_idx]))
+			near_d = np.flatnonzero(np.abs(donor['mjd_vec'] - t_mid_d) <= ep_window_d)
+			if len(near_d) < 12:
+				near_d = np.arange(len(donor['frames']))
+			q_near = near_d[np.argsort(donor['sky_vec'][near_d])[:max(6, len(near_d) // 2)]]
+			with warnings.catch_warnings():
+				warnings.simplefilter('ignore', RuntimeWarning)
+				ctr_loc = np.nanmedian(donor['R_e'][q_near], axis=0)
+			ctr_eff = np.where(np.isfinite(ctr_loc), ctr_loc, donor['ctr_low'])
+			R_sub0 = np.nan_to_num(donor['R_e'][d_idx] - ctr_eff[None, :, :], nan=0.0)
+
+			w_snr = 1.0 / donor['sig_med'][d_idx, None, None]
+			X0 = (R_sub0 * w_snr).reshape(len(d_idx), N_pix)
+			try:
+				_, s0, vt0 = np.linalg.svd(X0, full_matrices=False)
+			except np.linalg.LinAlgError:
+				svd_win_cache[key] = None
+				return None
+			k_cap = min(int(svd_k), 3) if (len(d_idx) <= 14 or donor['dt_med_s'] >= 400.0) else int(svd_k)
+			k0 = min(k_cap, max(1, len(d_idx) - 2), vt0.shape[0])
+			cols = [vt0[m] for m in range(k0) if s0[m] > 1e-6]
+			if not cols:
+				svd_win_cache[key] = None
+				return None
+			if has_opt_shift and len(d_idx) >= 8:
+				R_sh_sub = np.empty_like(R_sub0)
+				for j in range(len(d_idx)):
+					sky_sm = _masked_gauss_2d(R_sub0[j], ev_base, 1.4)
+					R_sh_sub[j] = nd_shift(sky_sm, [dy_opt, dx_opt], order=1, mode='nearest')
+				Xsh = (R_sh_sub * w_snr).reshape(len(d_idx), N_pix)
+				try:
+					_, ssh, vtsh = np.linalg.svd(Xsh, full_matrices=False)
+					k_sh = min(3, max(1, len(d_idx) - k0 - 2), vtsh.shape[0])
+					for m in range(k_sh):
+						if ssh[m] > 1e-6:
+							cols.append(vtsh[m])
+				except np.linalg.LinAlgError:
+					pass
+			Q, _ = np.linalg.qr(np.column_stack(cols), mode='reduced')
+			svd_win_cache[key] = Q
+			return Q
+
+		for li_t, fi in enumerate(rm['frames']):
 			y2d = R_in[fi]
 			sd2d = sig_all[fi]
 			ev = (~bad_a[fi]) & ev_base & np.isfinite(y2d) & np.isfinite(sd2d)
-			n_ev = int(np.sum(ev))
-			if n_ev < 150:
+			if int(np.sum(ev)) < 150:
 				continue
-			y = y2d[ev]
-			mad_f = max(1.4826 * float(np.median(np.abs(y - np.median(y)))), 0.25)
-			sd = np.maximum(sd2d[ev], mad_f)
-			scale_f = float(np.median(sd)) * np.sqrt(float(n_ev))
-			T_flux = U[ev.ravel(), :] * scale_f
-			beta, active, snr, gain = _fit_tukey_irls_basis(
-				y, T_flux, sd, c=tukey_c, ridge=ridge,
-				min_snr=min_snr, min_gain=min_gain, max_norm=max_norm,
-			)
-			if active:
-				pred_2d = (U @ (beta * scale_f)).reshape(ny, nx)
-				B_num[fi] += w_ep * np.where((~bad_a[fi]) & np.isfinite(y2d), pred_2d, 0.0)
-				B_wsum[fi] += w_ep
-				gains.append(gain)
-				snrs.append(snr)
+			U = _get_dual_basis(float(rm['sky_vec'][li_t]))
+			if U is None:
+				continue
+			y_ev = y2d[ev]
+			mad_f = max(1.4826 * float(np.median(np.abs(y_ev - np.median(y_ev)))), 0.25)
+			sd_ev = np.maximum(sd2d[ev], mad_f)
 
-	act = B_wsum > 0.0
-	if np.any(act):
-		B_out[act] = B_num[act] / B_wsum[act, None, None]
+			pred_2d, snr, gain = _project_blind_blocks(y2d, ev, sd_ev, U, tukey_c, ridge, min_snr, min_gain)
+			if pred_2d is None:
+				continue
+
+			if quads and float(rm['sky_vec'][li_t]) > 1500.0:
+				r2d = y2d - pred_2d
+				p_sm = gaussian_filter(pred_2d, 1.0)
+				gpy, gpx = np.gradient(p_sm)
+				dp_acc = np.zeros((ny, nx), dtype=np.float64)
+				dw_acc = np.zeros((ny, nx), dtype=np.float64)
+				any_q = False
+				for (y0, y1, x0, x1, w2d_q, qblks) in quads:
+					ev_q = ev[y0:y1, x0:x1]
+					n_eq = int(np.sum(ev_q))
+					if n_eq < 120:
+						dw_acc[y0:y1, x0:x1] += w2d_q
+						continue
+					rq_v = r2d[y0:y1, x0:x1][ev_q]
+					p_abs_q = np.abs(pred_2d[y0:y1, x0:x1][ev_q])
+					mad_q = max(1.4826 * float(np.median(np.abs(rq_v - np.median(rq_v)))), 0.6 * mad_f, 0.25)
+					sd_q = np.sqrt(np.maximum(sd2d[y0:y1, x0:x1][ev_q], mad_q) ** 2 + (0.10 * p_abs_q) ** 2)
+					B3 = np.stack([pred_2d[y0:y1, x0:x1], gpy[y0:y1, x0:x1], gpx[y0:y1, x0:x1]], axis=-1)
+					qh, qw = y1 - y0, x1 - x0
+					B3_f = B3.reshape(qh * qw, 3)
+					cnorms = np.maximum(np.linalg.norm(B3_f[ev_q.ravel()], axis=0), 1e-6)
+					Uq = B3_f / cnorms[None, :]
+					scale_q = float(np.median(sd_q)) * np.sqrt(float(n_eq))
+					Tq_ev = Uq[ev_q.ravel(), :] * scale_q
+					bq, act_q, snr_q, gain_q = _fit_tukey_irls_basis(
+						rq_v, Tq_ev, sd_q, c=max(tukey_c, 6.5), ridge=1e-2,
+						min_snr=5.5, min_gain=0.015, max_norm=20.0,
+					)
+					if not act_q:
+						dw_acc[y0:y1, x0:x1] += w2d_q
+						continue
+					qramp = _smooth_step_ramp(gain_q, 0.015, 0.030) * _smooth_step_ramp(snr_q, 5.5, 7.5)
+					inv_sq = 1.0 / np.maximum(sd_q, 1e-6)
+					Twq = Tq_ev * inv_sq[:, None]
+					ywq = rq_v * inv_sq
+					wfq = _tukey_weights(ywq - Twq @ bq, c=max(tukey_c, 6.5))
+					Twq_w = Twq * wfq[:, None]
+					Hq = Twq.T @ Twq_w + 1e-2 * np.eye(3)
+					rhsq = Twq.T @ (wfq * ywq)
+
+					Nq = qh * qw
+					evq_flat = ev_q.ravel()
+					Twa = np.zeros((Nq, 3), dtype=np.float64)
+					Twwa = np.zeros((Nq, 3), dtype=np.float64)
+					wywa = np.zeros(Nq, dtype=np.float64)
+					Twa[evq_flat] = Twq
+					Twwa[evq_flat] = Twq_w
+					wywa[evq_flat] = wfq * ywq
+					Uq_3d = (Uq * scale_q).reshape(qh, qw, 3)
+					dp_q = np.empty((qh, qw), dtype=np.float64)
+					for (bys, bxs, exf) in qblks:
+						Twd = Twa[exf]
+						Hs = Hq - (Twd.T @ Twwa[exf])
+						rs = rhsq - (Twd.T @ wywa[exf])
+						try:
+							bb = np.linalg.solve(Hs, rs)
+						except np.linalg.LinAlgError:
+							bb = bq
+						dp_q[bys, bxs] = qramp * (Uq_3d[bys, bxs, :] @ bb)
+					dp_acc[y0:y1, x0:x1] += w2d_q * dp_q
+					dw_acc[y0:y1, x0:x1] += w2d_q
+					any_q = True
+				if any_q:
+					dp_2d = np.where(dw_acc > 1e-8, dp_acc / np.maximum(dw_acc, 1e-8), 0.0)
+					l_pre = float(np.mean(_tukey_loss((y_ev - pred_2d[ev]) / sd_ev, c=tukey_c)))
+					l_post = float(np.mean(_tukey_loss((y_ev - pred_2d[ev] - dp_2d[ev]) / sd_ev, c=tukey_c)))
+					if l_post < l_pre:
+						pred_2d = pred_2d + dp_2d
+						n_qref += 1
+
+			B_out[fi] = np.where((~bad_a[fi]) & np.isfinite(y2d), pred_2d, 0.0)
+			gains.append(gain)
+			snrs.append(snr)
+			n_act += 1
 
 	return B_out, dict(
-		n_active_frames=int(np.sum(act)),
-		n_episodes=len(ep_meta),
+		n_active_frames=int(n_act),
+		n_episodes=len(run_meta),
 		med_gain=round(float(np.median(gains)), 4) if gains else 0.0,
 		med_snr=round(float(np.median(snrs)), 2) if snrs else 0.0,
 		matched_pairs=pairs,
+		shifts_used=shifts_used,
+		n_quad_refined=int(n_qref),
 	)
 
 
@@ -3277,11 +3781,25 @@ def _refine_shift_outliers_from_s1(
 	else:
 		sh_q = np.median(sh_out[q_ok], axis=0)
 
+	gap_near = np.zeros(T, dtype=bool)
+	v_idx = np.flatnonzero(valid_f)
+	if mjd is not None and len(v_idx) >= 4:
+		mjd_a = np.asarray(mjd, dtype=np.float64)
+		dts_h = np.diff(mjd_a[v_idx]) * 24.0
+		pos_dt = dts_h[np.isfinite(dts_h) & (dts_h > 0.0)]
+		med_dt_h = float(np.median(pos_dt)) if len(pos_dt) > 0 else 1e9
+		gap_thr_h = max(1.0, 4.0 * med_dt_h)
+		for k in range(1, len(v_idx)):
+			dt_h = float(dts_h[k - 1])
+			if (not np.isfinite(dt_h)) or dt_h >= gap_thr_h:
+				for j in range(max(0, k - 2), min(len(v_idx), k + 2)):
+					gap_near[int(v_idx[j])] = True
+
 	cands = []
-	for t in np.flatnonzero(valid_f):
+	for t in v_idx:
 		if not np.all(np.isfinite(sh_out[t])):
 			continue
-		if float(np.hypot(sh_out[t, 0] - sh_q[0], sh_out[t, 1] - sh_q[1])) > float(thr_px):
+		if gap_near[t] or float(np.hypot(sh_out[t, 0] - sh_q[0], sh_out[t, 1] - sh_q[1])) > float(thr_px):
 			cands.append(int(t))
 
 	if not cands:
@@ -3336,7 +3854,12 @@ def _refine_shift_outliers_from_s1(
 		r_new = float(np.corrcoef(sn, rm)[0, 1]) if float(np.std(sn)) > 1e-8 else 0.0
 		if not np.isfinite(r_new):
 			r_new = 0.0
-		if r_new >= float(min_corr) and (r_new - r_old) >= float(min_corr_gain):
+		is_sub_gap = gap_near[t] and (float(np.hypot(sh_out[t, 0] - sh_q[0], sh_out[t, 1] - sh_q[1])) <= float(thr_px))
+		if is_sub_gap:
+			accept_sh = (r_new >= max(float(min_corr), 0.70)) and ((r_new - r_old) >= 0.005) and ((1.0 - r_new) <= 0.65 * (1.0 - r_old))
+		else:
+			accept_sh = (r_new >= float(min_corr)) and ((r_new - r_old) >= float(min_corr_gain))
+		if accept_sh:
 			sh_out[t] = [dy_s, dx_s]
 			fixed.append(int(t))
 	return sh_out, fixed
@@ -4606,7 +5129,9 @@ def fit_spline_strap_background(
 					q60_mad = float(1.4826 * np.median(np.abs(q60_sub - q60_med)))
 					sky_q_hi = max(sky_q_hi, q60_med)
 					mad_q_hi = max(mad_q_hi, q60_mad)
-		hi_thresh = max(sky_q_hi + 5.0 * max(mad_q_hi, float(sigma_q)), 150.0)
+		sky_q_hi_eff = min(sky_q_hi, 450.0)
+		mad_q_hi_eff = min(mad_q_hi, max(3.0 * float(sigma_q), 25.0))
+		hi_thresh = max(sky_q_hi_eff + 5.0 * max(mad_q_hi_eff, float(sigma_q)), 150.0)
 		hi_frames = np.flatnonzero(valid_f & np.isfinite(sky_med) & (sky_med > hi_thresh))
 		stage2_diag['n_active_frames'] = int(len(hi_frames))
 		stage2_diag['n_hi_frames'] = int(len(hi_frames))
@@ -4653,22 +5178,32 @@ def fit_spline_strap_background(
 				s_eval_2d[:, strap_3] = True
 
 			sky_al = on_ccd_al & (~s_eval_2d) & (~sat_mask) & (w_static > 0.55)
+			n_valid_ccd = int(np.sum(on_ccd_al & (~sat_mask)))
+			ref_sky_ok = on_ccd_al & (~sat_mask) & np.isfinite(ref_clean) & (np.abs(ref_clean) < max(45.0, 3.5 * float(sigma_q)))
+			if int(np.sum(sky_al)) < max(200, int(0.50 * n_valid_ccd)):
+				sky_al = sky_al | (ref_sky_ok & (~s_eval_2d))
 			if int(np.sum(sky_al)) < 200:
-				sky_al = on_ccd_al & (~sat_mask) & (w_static > 0.30)
+				sky_al = on_ccd_al & (~sat_mask) & ((w_static > 0.30) | ref_sky_ok)
 			donor_ok = on_ccd_al & (~sat_mask) & (~s_eval_2d) & (w_static > 0.25)
+			if int(np.sum(donor_ok)) < max(200, int(0.50 * n_valid_ccd)):
+				donor_ok = donor_ok | (ref_sky_ok & (~s_eval_2d))
 			if int(np.sum(donor_ok)) < 200:
-				donor_ok = on_ccd_al & (~sat_mask) & (w_static > 0.15)
+				donor_ok = on_ccd_al & (~sat_mask) & ((w_static > 0.15) | ref_sky_ok)
 			ws_v3 = np.where(on_ccd_al & (~sat_mask) & (~s_eval_2d) & (w_static > 0.10), np.maximum(w_static, 0.30), 0.0)
 			if int(np.sum(ws_v3 > 0.25)) < 200:
 				ws_v3 = np.where(on_ccd_al & (~sat_mask) & (w_static > 0.10), np.maximum(w_static, 0.30), 0.0)
 
 			if conv_strap and strap_jackknife:
 				rad_sky_al = on_ccd_al & (~sat_mask) & (w_static > 0.55)
+				if int(np.sum(rad_sky_al)) < max(200, int(0.50 * n_valid_ccd)):
+					rad_sky_al = rad_sky_al | ref_sky_ok
 				if int(np.sum(rad_sky_al)) < 200:
-					rad_sky_al = on_ccd_al & (~sat_mask) & (w_static > 0.30)
+					rad_sky_al = on_ccd_al & (~sat_mask) & ((w_static > 0.30) | ref_sky_ok)
 				rad_donor_ok = on_ccd_al & (~sat_mask) & (w_static > 0.25)
+				if int(np.sum(rad_donor_ok)) < max(200, int(0.50 * n_valid_ccd)):
+					rad_donor_ok = rad_donor_ok | ref_sky_ok
 				if int(np.sum(rad_donor_ok)) < 200:
-					rad_donor_ok = on_ccd_al & (~sat_mask) & (w_static > 0.15)
+					rad_donor_ok = on_ccd_al & (~sat_mask) & ((w_static > 0.15) | ref_sky_ok)
 			else:
 				rad_sky_al = sky_al
 				rad_donor_ok = donor_ok
@@ -4706,8 +5241,9 @@ def fit_spline_strap_background(
 				del B_v3
 			if stage2_streamline and _s2_mode != 'none':
 				_ts = time.perf_counter()
+				mjd_sl = np.asarray(mjd, dtype=np.float64)[hi_frames] if mjd is not None else None
 				B_sl, sl_diag = fit_stage2_donut_streamline(
-					R_hi - B_s2_tot, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f, n_jobs=n_jobs,
+					R_hi - B_s2_tot, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f, mjd=mjd_sl, n_jobs=n_jobs,
 				)
 				B_s2_tot += B_sl
 				stage2_diag['t_streamline_s'] = round(time.perf_counter() - _ts, 2)

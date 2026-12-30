@@ -83,6 +83,51 @@ def _pick_two_continuous_peaks(tpf, win_len, min_sep_d):
 	return idx, peaks
 
 
+def _pick_all_orbit_peaks(tpf, win_len, min_sep_d):
+	"""Select continuous windows centered on every orbit-separated Earthshine peak in the TPF."""
+	flux = np.asarray(tpf.flux.value)
+	mjd = np.asarray(tpf.time.mjd, dtype=np.float64)
+	sky = np.nanmedian(flux, axis=(1, 2)).astype(np.float64)
+	order = np.argsort(np.where(np.isfinite(sky) & (sky > 100.0), sky, -1e18))[::-1]
+	peaks = []
+	for i in order:
+		i = int(i)
+		if (len(peaks) >= 2 and sky[i] <= 1000.0) or (not np.isfinite(mjd[i])) or sky[i] <= 100.0:
+			if len(peaks) >= 2 and sky[i] <= 1000.0:
+				break
+			continue
+		if all(abs(float(mjd[i] - mjd[p])) >= float(min_sep_d) for p in peaks):
+			peaks.append(i)
+	if len(peaks) < 2:
+		return _pick_two_continuous_peaks(tpf, win_len, min_sep_d)
+	peaks.sort()
+	T = len(mjd)
+	idx_set = set()
+	for pk in peaks:
+		s0 = max(0, pk - win_len // 2)
+		s1 = min(T, s0 + win_len)
+		s0 = max(0, s1 - win_len)
+		idx_set.update(range(s0, s1))
+	return np.asarray(sorted(idx_set), dtype=np.int64), peaks
+
+
+def _ap_photon_floor(B_cube, sig_q, t_exp, cy, cx):
+	"""Theoretical 1-sigma white photon+read noise per frame for _ap_lc (r<=2.5 ap - 21*med(r in [5,9] ann))."""
+	if cy < 0 or cx < 0:
+		return np.full(B_cube.shape[0], np.nan, dtype=np.float32)
+	ny, nx = B_cube.shape[1:]
+	yy, xx = np.ogrid[:ny, :nx]
+	rr2 = (yy - cy) ** 2 + (xx - cx) ** 2
+	ap = rr2 <= 2.5 ** 2
+	ann = (rr2 >= 5.0 ** 2) & (rr2 <= 9.0 ** 2)
+	n_ap = int(np.sum(ap))
+	n_ann = int(np.sum(ann))
+	var_pix = np.maximum(np.asarray(B_cube, dtype=np.float64), 0.0) / max(float(t_exp), 1.0) + float(sig_q) ** 2
+	var_ap = np.nansum(var_pix[:, ap], axis=1)
+	var_ann = (np.pi / 2.0) * (n_ap ** 2 / max(n_ann, 1)) * np.nanmedian(var_pix[:, ann], axis=1)
+	return np.sqrt(var_ap + var_ann).astype(np.float32)
+
+
 def _pick_star_near_middle(gdf, on_ccd, rc, mag_lo=10.8, mag_hi=13.2):
 	ny, nx = rc.shape
 	ok = gdf[np.isfinite(gdf['x']) & np.isfinite(gdf['y']) & np.isfinite(gdf['gmag'])]
@@ -136,7 +181,7 @@ def process_field(lbl, fname, title, win_len, min_sep_d, n_jobs=4):
 	gaia_csv = _write_gaia_csv(lbl)
 	tpf_path = os.path.join(TESSCUT_DIR, fname)
 	tpf_full = lk.TessTargetPixelFile(tpf_path, quality_bitmask='default')
-	idx, peaks_full = _pick_two_continuous_peaks(tpf_full, win_len=win_len, min_sep_d=min_sep_d)
+	idx, peaks_full = _pick_all_orbit_peaks(tpf_full, win_len=win_len, min_sep_d=min_sep_d)
 	tpf_sub_spl = tpf_full[idx]
 	tpf_sub_def = tpf_full[idx]
 	sky_sub = np.nanmedian(np.asarray(tpf_sub_spl.flux.value), axis=(1, 2))
@@ -179,9 +224,18 @@ def process_field(lbl, fname, title, win_len, min_sep_d, n_jobs=4):
 	lc_spots_def = np.array([_ap_lc(R_def, a, b) for a, b in spots], dtype=np.float32)
 	lc_spots_spl = np.array([_ap_lc(R_spl, a, b) for a, b in spots], dtype=np.float32)
 	# Also pick the single worst pixel row/col in Default on the brightest frame
-	# Find the orbit-2 peak index (second half of window)
-	mid_gap = int(np.argmax(np.diff(mjd))) + 1
-	pk2 = mid_gap + int(np.nanargmax(np.where(np.isfinite(sky_1d[mid_gap:]), sky_1d[mid_gap:], -1e18)))
+	# Identify inter-orbit boundaries (> 5 d gaps) and isolate the Orbit-2 continuous episode [mid_gap:ep_stop]
+	orb_splits = np.flatnonzero(np.diff(mjd) > 5.0) + 1
+	if len(orb_splits) >= 2:
+		mid_gap = int(orb_splits[0])
+		ep_stop = int(orb_splits[1])
+	elif len(orb_splits) == 1:
+		mid_gap = int(orb_splits[0])
+		ep_stop = len(mjd)
+	else:
+		mid_gap = int(np.argmax(np.diff(mjd))) + 1
+		ep_stop = len(mjd)
+	pk2 = mid_gap + int(np.nanargmax(np.where(np.isfinite(sky_1d[mid_gap:ep_stop]), sky_1d[mid_gap:ep_stop], -1e18)))
 	pk1 = int(np.nanargmax(np.where(np.isfinite(sky_1d[:mid_gap]), sky_1d[:mid_gap], -1e18)))
 
 	gdf = pd.read_csv(gaia_csv)
@@ -201,13 +255,21 @@ def process_field(lbl, fname, title, win_len, min_sep_d, n_jobs=4):
 	sm_pk = sky_mask & np.isfinite(R_def[pk2]) & np.isfinite(R_spl[pk2])
 	rms_t_def = (np.nanmedian(np.abs(np.where(sky_mask[None, :, :], R_def, np.nan)), axis=(1, 2)) * 1.4826).astype(np.float32)
 	rms_t_spl = (np.nanmedian(np.abs(np.where(sky_mask[None, :, :], R_spl, np.nan)), axis=(1, 2)) * 1.4826).astype(np.float32)
-	# Worst spot on elevated frames (robust to 3 cliff frames using p90)
-	hi_m = np.isfinite(sky_1d) & (sky_1d > max(float(np.nanmedian(sky_1d)) * 2.0, 500.0))
+	# Worst spot on elevated Orbit-2 frames (robust to 3 cliff frames using p90)
+	ep_mask_1d = np.zeros(len(mjd), dtype=bool)
+	ep_mask_1d[mid_gap:ep_stop] = True
+	hi_m = ep_mask_1d & np.isfinite(sky_1d) & (sky_1d > max(float(np.nanmedian(sky_1d[ep_mask_1d])) * 2.0, 500.0))
+	if int(np.sum(hi_m)) < 5:
+		hi_m = ep_mask_1d & np.isfinite(sky_1d)
 	def _p90_abs(a):
 		v = np.abs(a[hi_m & np.isfinite(a)])
 		return float(np.percentile(v, 90)) if len(v) else 0.0
 	spot_i = int(np.argmax([_p90_abs(lc_spots_def[k]) for k in range(len(spots))]))
 
+	sy_sky, sx_sky = int(spots[spot_i][0]), int(spots[spot_i][1])
+	phot_sky = _ap_photon_floor(B_spl, sigq, texp, sy_sky, sx_sky)
+	phot_star = _ap_photon_floor(B_spl + np.maximum(rc[None, :, :], 0.0), sigq, texp, sy, sx)
+	pix_phot_t = np.sqrt(np.maximum(sky_1d, 0.0) / max(texp, 1.0) + sigq ** 2).astype(np.float32)
 	sig_pk2 = np.sqrt(np.maximum(B_spl[pk2] / max(texp, 1.0) + sigq ** 2, 0.25)).astype(np.float32)
 
 	out_npz = os.path.join(OUT_DIR, f'ep_{lbl}.npz')
@@ -216,6 +278,7 @@ def process_field(lbl, fname, title, win_len, min_sep_d, n_jobs=4):
 		title=np.array(title),
 		mjd=mjd,
 		mid_gap=np.int32(mid_gap),
+		ep_stop=np.int32(ep_stop),
 		pk1=np.int32(pk1),
 		pk2=np.int32(pk2),
 		sky_1d=sky_1d.astype(np.float32),
@@ -223,12 +286,15 @@ def process_field(lbl, fname, title, win_len, min_sep_d, n_jobs=4):
 		spot_i=np.int32(spot_i),
 		lc_spots_def=lc_spots_def,
 		lc_spots_spl=lc_spots_spl,
+		phot_sky=phot_sky,
 		star_mag=np.float32(smag),
 		star_yx=np.asarray([sy, sx], dtype=np.int32),
 		lc_star_def=lc_star_def,
 		lc_star_spl=lc_star_spl,
+		phot_star=phot_star,
 		rms_t_def=rms_t_def,
 		rms_t_spl=rms_t_spl,
+		pix_phot_t=pix_phot_t,
 		map_def_pk2=R_def[pk2].astype(np.float32),
 		map_spl_pk2=R_spl[pk2].astype(np.float32),
 		sig_pk2=sig_pk2,

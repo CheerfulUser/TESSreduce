@@ -693,6 +693,111 @@ class TestSplineTwoStage(unittest.TestCase):
 		self.assertEqual(d_null['n_active_frames'], 0)
 		assert_allclose(B_null, 0.0, atol=0.0)
 
+	def test_plateau_elevated_hi_thresh_activates_stage2(self):
+		rng = np.random.default_rng(6701)
+		T, ny, nx = 28, 48, 48
+		# Continuous >1200 e-/s plateau peaking at 42000 e-/s (all frames elevated, no <500 quiet baseline)
+		sky = 1250.0 + 40750.0 * np.sin(np.linspace(0.0, np.pi, T)) ** 2
+		flux_raw = sky[:, None, None] + rng.normal(0.0, 2.0, (T, ny, nx))
+		eflux = np.full((ny, nx), 2.0, dtype=np.float64)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		mjd = 60000.0 + np.arange(T, dtype=np.float64) * (200.0 / 86400.0)
+		_, _, _, diag = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 0, None, None, 0, None,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=158.4,
+		)
+		self.assertLessEqual(diag['stage2_diag']['hi_thresh'], 580.0)
+		self.assertEqual(diag['stage2_diag']['n_hi_frames'], T)
+
+	def test_radon_lipschitz_perturbation_and_ridge_donor_guard(self):
+		rng = np.random.default_rng(6702)
+		T, ny, nx = 8, 72, 72
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		th = np.radians(31.0)
+		u = (xx - 36.0) * np.cos(th) + (yy - 36.0) * np.sin(th)
+		# +9-sigma caustic ridge that old zero-centered c=5 Tukey donor weights completely zeroed
+		ridge = 13.5 * np.exp(-0.5 * ((u - 2.0) / 2.2) ** 2)
+		noise = rng.normal(0.0, 1.5, (T, ny, nx))
+		R_clean = noise + ridge[None, :, :]
+		sig = np.full_like(R_clean, 1.5)
+		ok = np.ones((ny, nx), dtype=bool)
+		ok[:2, :] = ok[-2:, :] = ok[:, :2] = ok[:, -2:] = False
+		ok3 = np.broadcast_to(ok, R_clean.shape)
+		dw = ok.astype(np.float64)
+
+		p1, min_d2 = _apply_one_radon_jackknife(R_clean, sig, ok3, dw, th, 0.0, r_h=5.0, r_max=18.0)
+		eps = rng.normal(0.0, 2e-5, R_clean.shape)
+		p2, _ = _apply_one_radon_jackknife(R_clean + eps, sig, ok3, dw, th, 0.0, r_h=5.0, r_max=18.0)
+		self.assertGreaterEqual(min_d2, 25.0)
+		self.assertLess(float(np.max(np.abs(p1 - p2))), 1e-2)
+		# Ridge core must be strongly predicted (not zeroed by c=5 zero-centered donor clip)
+		core = ok & (ridge > 10.0)
+		self.assertGreater(float(np.median(p1[:, core])), 8.5)
+
+	def test_stage2_orbit_svd_shifted_fringe_and_blind_disk_transient_immunity(self):
+		from scipy.ndimage import shift as nd_shift
+		rng = np.random.default_rng(6703)
+		n_ep = 24
+		T, ny, nx = 2 * n_ep, 72, 72
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		wave0 = 18.0 * np.sin(2.0 * np.pi * yy / 15.0) * np.cos(2.0 * np.pi * xx / 24.0)
+		wave_sh = nd_shift(wave0, [2.0, 0.0], order=1, mode='nearest')
+		sky_e = np.linspace(3000.0, 45000.0, n_ep)
+		sky = np.concatenate([sky_e, sky_e])
+		amp_e = (sky_e - 3000.0) / 42000.0
+		mjd = np.concatenate([
+			60000.0 + np.arange(n_ep, dtype=np.float64) * (200.0 / 86400.0),
+			60012.95 + np.arange(n_ep, dtype=np.float64) * (200.0 / 86400.0),
+		])
+		noise = rng.normal(0.0, 1.2, (T, ny, nx))
+		bkg = np.concatenate([
+			amp_e[:, None, None] * wave0[None, :, :],
+			amp_e[:, None, None] * wave_sh[None, :, :],
+		], axis=0)
+		R_clean = noise + bkg
+		sig2 = np.full_like(R_clean, 1.44)
+		bad = np.zeros_like(R_clean, dtype=bool)
+		ok = np.ones((ny, nx), dtype=bool)
+		fr = np.arange(T, dtype=np.int64)
+
+		B_c, d_c = fit_stage2_orbit_svd(R_clean, sig2, bad, ok, mjd, sky, fr)
+		rms0 = float(np.sqrt(np.mean(bkg[n_ep:] ** 2)))
+		rms1 = float(np.sqrt(np.mean(((R_clean[n_ep:] - B_c[n_ep:]) - noise[n_ep:]) ** 2)))
+		self.assertLess(rms1, 0.25 * rms0)
+		self.assertGreater(d_c['n_active_frames'], 0)
+
+		prf = _gauss_prf9(0.85)
+		bare = _bare_ann_frac(prf)
+		R_sn = R_clean.copy()
+		R_sn[n_ep:, 30:39, 34:43] += 180.0 * prf[None, :, :]
+		B_sn, _ = fit_stage2_orbit_svd(R_sn, sig2, bad, ok, mjd, sky, fr)
+		qp_sn, qa_sn = _q5_prf_and_ann(R_sn - B_sn, R_clean - B_c, prf, bare, 34, 38, np.arange(n_ep, T), 180.0)
+		self.assertGreaterEqual(qp_sn, 0.990)
+		self.assertLessEqual(qp_sn, 1.010)
+		self.assertGreaterEqual(qa_sn, 0.990)
+		self.assertLessEqual(qa_sn, 1.010)
+
+	def test_refine_shift_outliers_post_gap_subthreshold_settle(self):
+		from scipy.ndimage import shift as nd_shift
+		rng = np.random.default_rng(6704)
+		T, ny, nx = 16, 60, 60
+		yy, xx = np.mgrid[:ny, :nx]
+		base = np.zeros((ny, nx), dtype=np.float64)
+		for sy, sx, amp in [(15, 18, 1100.0), (28, 42, 1500.0), (44, 22, 900.0), (42, 46, 1300.0)]:
+			base += amp * np.exp(-0.5 * ((yy - sy) ** 2 + (xx - sx) ** 2) / 0.95 ** 2)
+		flux = np.broadcast_to(base[None, :, :], (T, ny, nx)).copy() + rng.normal(0.0, 1.0, (T, ny, nx))
+		bkg = np.zeros_like(flux)
+		sh = np.zeros((T, 2), dtype=np.float64)
+		# Frame 8 sits immediately after a 3.5-hr downlink gap with a bogus 0.22 px shift (< thr_px=0.25)
+		sh[8] = [0.16, -0.15]
+		mjd = np.concatenate([
+			60000.0 + np.arange(8, dtype=np.float64) * (200.0 / 86400.0),
+			60000.16 + np.arange(8, dtype=np.float64) * (200.0 / 86400.0),
+		])
+		sh_fix, fixed = _refine_shift_outliers_from_s1(flux, bkg, base, sh, np.ones(T, dtype=bool), np.arange(6), mjd)
+		self.assertIn(8, fixed)
+		self.assertLess(float(np.hypot(sh_fix[8, 0], sh_fix[8, 1])), 0.05)
+
 
 if __name__ == '__main__':
 	unittest.main()
