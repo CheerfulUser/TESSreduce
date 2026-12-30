@@ -35,5 +35,5 @@ export PYTHONPATH="${REPO}"
 cd "${REPO}"
 echo "HEAD=$(git rev-parse --short HEAD) HOST=$(hostname)"
 nvidia-smi --query-gpu=name,driver_version,memory.total,utilization.gpu --format=csv
-"${PY}" -u -m pytest tests/test_gpu_parity.py -v
+"${PY}" -u -m unittest -v tests/test_gpu_parity.py
 nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv
