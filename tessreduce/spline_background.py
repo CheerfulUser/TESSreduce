@@ -1912,6 +1912,15 @@ def _apply_one_radon_jackknife(
 	else:
 		R_flat, w_all = _radon_donor_precomp(R_f, sig_f, ok_f, donor_w_2d, tukey_c=tukey_c)
 
+	lo_c = np.clip(lo_k, lo_out, hi_out)
+	hi_c = np.clip(hi_k, lo_out, hi_out)
+	th = float(np.radians(theta_mdeg * 1e-3))
+	cy, cx = 0.5 * (ny - 1.0), 0.5 * (nx - 1.0)
+	yy_s = (p_s // nx).astype(np.float64) - cy
+	xx_s = (p_s % nx).astype(np.float64) - cx
+	v_s = -xx_s * np.sin(th) + yy_s * np.cos(th)
+	min_side = 2
+
 	P_out = np.empty((nt, N), dtype=np.float64)
 	c_step = max(int(chunk), 1)
 	z_col_f = np.zeros((1, 1), dtype=np.float64)
@@ -1922,18 +1931,37 @@ def _apply_one_radon_jackknife(
 		cs_n = s1 - s0
 		ws = w_all[s0:s1][:, p_s] * c_s[None, :]
 		ns = ws * R_flat[s0:s1][:, p_s]
+		vs_w = ws * v_s[None, :]
 		cnt_s = (ws > 0.0).astype(np.int64)
 
 		cw = np.concatenate([np.broadcast_to(z_col_f, (cs_n, 1)), np.cumsum(ws, axis=1)], axis=1)
 		cn = np.concatenate([np.broadcast_to(z_col_f, (cs_n, 1)), np.cumsum(ns, axis=1)], axis=1)
+		cv = np.concatenate([np.broadcast_to(z_col_f, (cs_n, 1)), np.cumsum(vs_w, axis=1)], axis=1)
 		cc = np.concatenate([np.broadcast_to(z_col_i, (cs_n, 1)), np.cumsum(cnt_s, axis=1)], axis=1)
 
-		den = (cw[:, hi_out] - cw[:, lo_out]) - (cw[:, hi_k] - cw[:, lo_k])
-		num = (cn[:, hi_out] - cn[:, lo_out]) - (cn[:, hi_k] - cn[:, lo_k])
-		cnt = (cc[:, hi_out] - cc[:, lo_out]) - (cc[:, hi_k] - cc[:, lo_k])
+		den_L = cw[:, lo_c] - cw[:, lo_out]
+		den_R = cw[:, hi_out] - cw[:, hi_c]
+		num_L = cn[:, lo_c] - cn[:, lo_out]
+		num_R = cn[:, hi_out] - cn[:, hi_c]
+		sv_L = cv[:, lo_c] - cv[:, lo_out]
+		sv_R = cv[:, hi_out] - cv[:, hi_c]
+		cnt_L = cc[:, lo_c] - cc[:, lo_out]
+		cnt_R = cc[:, hi_out] - cc[:, hi_c]
 
+		den = den_L + den_R
+		num = num_L + num_R
+		cnt = cnt_L + cnt_R
 		valid = (cnt >= int(min_donors)) & (den > 1e-12)
-		est = np.where(valid, num / np.maximum(den, 1e-12), 0.0)
+
+		both = valid & (cnt_L >= min_side) & (cnt_R >= min_side) & (den_L > 1e-12) & (den_R > 1e-12)
+		mu_L = np.where(den_L > 1e-12, num_L / np.maximum(den_L, 1e-12), 0.0)
+		mu_R = np.where(den_R > 1e-12, num_R / np.maximum(den_R, 1e-12), 0.0)
+		d_L = np.maximum(v_s[None, :] - np.where(den_L > 1e-12, sv_L / np.maximum(den_L, 1e-12), v_s[None, :] - r_h), r_h)
+		d_R = np.maximum(np.where(den_R > 1e-12, sv_R / np.maximum(den_R, 1e-12), v_s[None, :] + r_h) - v_s[None, :], r_h)
+		w_L = np.clip(d_R / np.maximum(d_L + d_R, 1e-6), 0.15, 0.85)
+		est_both = w_L * mu_L + (1.0 - w_L) * mu_R
+		est_1s = np.where(valid, num / np.maximum(den, 1e-12), 0.0)
+		est = np.where(both, est_both, est_1s)
 
 		w0 = np.where(valid[:, c0_pos], c0_w[None, :], 0.0)
 		w1 = np.where(valid[:, c1_pos], c1_w[None, :], 0.0)
@@ -3014,6 +3042,51 @@ def _fit_tukey_irls_basis(y, T_mat, sd, c=4.685, n_iter=5, ridge=1e-3,
 	return (beta if ok else np.zeros(K, dtype=np.float64)), ok, snr, gain
 
 
+def _split_overlapping_episodes_mjd(frames, mjd, max_gap_min=30.0, max_ep_min=150.0, min_ep_frames=6):
+	"""Split sorted frame indices at gaps > max_gap_min, then cover long contiguous stretches
+	with 50%-overlapping windows of width max_ep_min with zero orphaned trailing peak frames."""
+	idx = np.sort(np.asarray(frames, dtype=np.int64))
+	if len(idx) == 0:
+		return []
+	runs = [[int(idx[0])]]
+	for k in range(1, len(idx)):
+		dt_m = (float(mjd[idx[k]]) - float(mjd[idx[k - 1]])) * 1440.0
+		if not np.isfinite(dt_m) or dt_m > float(max_gap_min):
+			runs.append([int(idx[k])])
+		else:
+			runs[-1].append(int(idx[k]))
+
+	min_f = max(int(min_ep_frames), 4)
+	eps = []
+	for run in runs:
+		r_arr = np.asarray(run, dtype=np.int64)
+		t0, t1 = float(mjd[r_arr[0]]), float(mjd[r_arr[-1]])
+		dur_m = (t1 - t0) * 1440.0
+		if max_ep_min is None or dur_m <= float(max_ep_min) * 1.20 or len(r_arr) <= max(12, 2 * min_f):
+			eps.append(r_arr)
+			continue
+		w_d = float(max_ep_min) / 1440.0
+		s_d = 0.5 * w_d
+		cur = t0
+		run_eps = []
+		while cur < t1 - 1e-9:
+			if (t1 - cur) <= 1.25 * w_d:
+				sub = r_arr[mjd[r_arr] >= cur - 1e-9]
+				if len(sub) >= min_f:
+					run_eps.append(sub)
+				elif run_eps:
+					run_eps[-1] = np.unique(np.concatenate([run_eps[-1], sub]))
+				else:
+					run_eps.append(sub)
+				break
+			sub = r_arr[(mjd[r_arr] >= cur - 1e-9) & (mjd[r_arr] <= cur + w_d + 1e-9)]
+			if len(sub) >= min_f:
+				run_eps.append(sub)
+			cur += s_d
+		eps.extend(run_eps)
+	return eps
+
+
 def fit_stage2_orbit_svd(
 	R_in,
 	sig2_3d,
@@ -3035,12 +3108,12 @@ def fit_stage2_orbit_svd(
 	ridge=1e-3,
 	max_norm=50.0,
 ):
-	"""Single-pass zero-meaned other-orbit SVD Stage-2c cleaner.
+	"""Zero-meaned other-orbit SVD Stage-2 cleaner with overlapping cross-faded episodes.
 
-	Matches contiguous elevated-sky episodes separated by >= `min_dmjd` days with
-	the same sign of dB/dt and closest median sky level. Subtracting each donor
-	episode's per-pixel temporal median removes constant and slowly varying
-	astrophysical flux from the basis before rank-limited SVD projection.
+	Matches contiguous elevated-sky episodes separated by >= `min_dmjd` days (preferring
+	11.5..15.0 d spacecraft orbit repeats) with the same sign of dB/dt and closest sky
+	profile. Subtracting each donor episode's per-pixel temporal median removes constant
+	and slowly varying astrophysical flux from the basis before rank-limited SVD projection.
 	"""
 	frames = np.sort(np.asarray(frames, dtype=np.int64))
 	B_out = np.zeros_like(R_in, dtype=np.float64)
@@ -3049,26 +3122,34 @@ def fit_stage2_orbit_svd(
 		return B_out, empty_d
 	mjd_a = np.asarray(mjd, dtype=np.float64)
 	sky_a = np.asarray(sky_1d, dtype=np.float64)
-	eps = _split_episodes_mjd(frames, mjd_a, max_gap_min=max_gap_min, max_ep_min=max_ep_min)
+	eps = _split_overlapping_episodes_mjd(
+		frames, mjd_a, max_gap_min=max_gap_min, max_ep_min=max_ep_min, min_ep_frames=min_ep_frames,
+	)
 	if len(eps) < 2:
 		return B_out, dict(empty_d, n_episodes=len(eps))
 
 	ep_meta = []
 	for eid, e in enumerate(eps):
+		if len(e) < int(min_ep_frames):
+			continue
 		mv = np.isfinite(mjd_a[e]) & np.isfinite(sky_a[e])
 		if int(np.sum(mv)) < 2:
 			continue
-		em_mjd = float(np.median(mjd_a[e[mv]]))
+		t_e = mjd_a[e[mv]]
+		em_mjd = float(np.median(t_e))
 		sky_e = sky_a[e[mv]]
 		if len(sky_e) >= 4:
-			dt_h = (mjd_a[e[mv]] - mjd_a[e[mv]][0]) * 24.0
+			dt_h = (t_e - t_e[0]) * 24.0
 			slope = float(np.polyfit(dt_h, sky_e, 1)[0]) if np.ptp(dt_h) > 1e-6 else 0.0
 		else:
 			slope = 0.0
 		ep_meta.append(dict(
 			ep_id=eid, frames=e, mjd_med=em_mjd,
+			t_lo=float(t_e[0]), t_hi=float(t_e[-1]),
+			slope=slope,
 			sign=1 if slope >= 0.0 else -1,
 			sky_med=float(np.median(sky_e)),
+			sky_max=float(np.max(sky_e)),
 		))
 
 	if len(ep_meta) < 2:
@@ -3102,11 +3183,13 @@ def fit_stage2_orbit_svd(
 			_, _, vt = np.linalg.svd(X / norms, full_matrices=False)
 		except np.linalg.LinAlgError:
 			continue
-		r_k = min(int(svd_k), max(1, len(e) - 3), vt.shape[0])
+		eff_k = min(int(svd_k), 3) if len(e) <= 18 else int(svd_k)
+		r_k = min(eff_k, max(1, len(e) - 3), vt.shape[0])
 		if r_k >= 1:
 			ep_cache[em['ep_id']] = vt[:r_k].T.copy()
 
-	n_act = 0
+	B_num = np.zeros_like(R_in, dtype=np.float64)
+	B_wsum = np.zeros(R_in.shape[0], dtype=np.float64)
 	gains, snrs, pairs = [], [], []
 	for em in ep_meta:
 		cands = [d for d in ep_meta if abs(d['mjd_med'] - em['mjd_med']) >= float(min_dmjd) and d['ep_id'] in ep_cache]
@@ -3115,12 +3198,22 @@ def fit_stage2_orbit_svd(
 		orb_cands = [d for d in cands if float(orb_dmjd_lo) <= abs(d['mjd_med'] - em['mjd_med']) <= float(orb_dmjd_hi)]
 		c_pool = orb_cands if orb_cands else cands
 		same_sign = [d for d in c_pool if d['sign'] == em['sign']]
-		pool = same_sign if same_sign else c_pool
-		best_ep = min(pool, key=lambda d: abs(d['sky_med'] - em['sky_med']))
+		if same_sign:
+			pool = same_sign
+		else:
+			# Never match a steep rising pre-occultation limb against a steep falling post-occultation limb
+			pool = [d for d in c_pool if not (abs(em['slope']) > 150.0 and abs(d['slope']) > 150.0 and (em['slope'] * d['slope'] < 0.0))]
+			if not pool:
+				continue
+		best_ep = min(pool, key=lambda d: abs(d['sky_med'] - em['sky_med']) + 0.15 * abs(d['sky_max'] - em['sky_max']))
 		U = ep_cache[best_ep['ep_id']]
 		dmjd_pair = abs(best_ep['mjd_med'] - em['mjd_med'])
 		pairs.append((int(em['ep_id']), int(best_ep['ep_id']), round(float(dmjd_pair), 2)))
+		t_half = max(0.5 * (em['t_hi'] - em['t_lo']), 1e-6)
+		t_mid = 0.5 * (em['t_lo'] + em['t_hi'])
 		for fi in em['frames']:
+			ti_m = float(mjd_a[fi]) if np.isfinite(mjd_a[fi]) else t_mid
+			w_ep = max(0.15, 1.0 - 0.85 * abs(ti_m - t_mid) / t_half)
 			y2d = R_in[fi]
 			sd2d = sig_all[fi]
 			ev = (~bad_a[fi]) & ev_base & np.isfinite(y2d) & np.isfinite(sd2d)
@@ -3138,13 +3231,17 @@ def fit_stage2_orbit_svd(
 			)
 			if active:
 				pred_2d = (U @ (beta * scale_f)).reshape(ny, nx)
-				B_out[fi] = np.where((~bad_a[fi]) & np.isfinite(y2d), pred_2d, 0.0)
-				n_act += 1
+				B_num[fi] += w_ep * np.where((~bad_a[fi]) & np.isfinite(y2d), pred_2d, 0.0)
+				B_wsum[fi] += w_ep
 				gains.append(gain)
 				snrs.append(snr)
 
+	act = B_wsum > 0.0
+	if np.any(act):
+		B_out[act] = B_num[act] / B_wsum[act, None, None]
+
 	return B_out, dict(
-		n_active_frames=n_act,
+		n_active_frames=int(np.sum(act)),
 		n_episodes=len(ep_meta),
 		med_gain=round(float(np.median(gains)), 4) if gains else 0.0,
 		med_snr=round(float(np.median(snrs)), 2) if snrs else 0.0,
@@ -3180,24 +3277,12 @@ def _refine_shift_outliers_from_s1(
 	else:
 		sh_q = np.median(sh_out[q_ok], axis=0)
 
-	mjd_a = np.asarray(mjd, dtype=np.float64) if mjd is not None else None
 	cands = []
 	for t in np.flatnonzero(valid_f):
 		if not np.all(np.isfinite(sh_out[t])):
 			continue
-		d_q = float(np.hypot(sh_out[t, 0] - sh_q[0], sh_out[t, 1] - sh_q[1]))
-		if d_q <= float(thr_px):
-			continue
-		# Also allow slow real drift by comparing against closest 11 valid frames within 0.5 d
-		if mjd_a is not None and np.isfinite(mjd_a[t]):
-			dt = np.abs(mjd_a - mjd_a[t])
-			nbr = np.flatnonzero(valid_f & (dt <= 0.5) & (np.arange(T) != t) & np.all(np.isfinite(sh_out), axis=1))
-			if len(nbr) >= 5:
-				nbr = nbr[np.argsort(dt[nbr])[:11]]
-				sh_loc = np.median(sh_out[nbr], axis=0)
-				if float(np.hypot(sh_out[t, 0] - sh_loc[0], sh_out[t, 1] - sh_loc[1])) <= float(thr_px):
-					continue
-		cands.append(int(t))
+		if float(np.hypot(sh_out[t, 0] - sh_q[0], sh_out[t, 1] - sh_q[1])) > float(thr_px):
+			cands.append(int(t))
 
 	if not cands:
 		return sh_out, []
@@ -4590,11 +4675,22 @@ def fit_spline_strap_background(
 
 			local_f = np.arange(len(hi_frames), dtype=np.int64)
 			B_s2_tot = np.zeros_like(R_hi)
+			if stage2_orbit_template and _s2_mode != 'none' and mjd is not None:
+				_ts = time.perf_counter()
+				mjd_hi = np.asarray(mjd, dtype=np.float64)[hi_frames]
+				sky_hi_1d = np.nanmedian(B_hi_al, axis=(1, 2))
+				B_orb, orb_diag = fit_stage2_orbit_svd(
+					R_hi, sig2_hi, bad_hi, rad_sky_al, mjd_hi, sky_hi_1d, local_f,
+				)
+				B_s2_tot += B_orb
+				stage2_diag['t_orbit_s'] = round(time.perf_counter() - _ts, 2)
+				stage2_diag['orbit_svd'] = orb_diag
+				del B_orb
 			if _s2_mode in ('radon', 'radon_v3'):
 				_ts = time.perf_counter()
 				mjd_hi = np.asarray(mjd, dtype=np.float64)[hi_frames] if mjd is not None else None
 				B_rad, rad_diag = fit_stage2_radon_curv_jackknife(
-					R_hi, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f, mjd=mjd_hi, r_h=5.0, n_jobs=n_jobs,
+					R_hi - B_s2_tot, sig2_hi, bad_hi, rad_donor_ok, rad_sky_al, local_f, mjd=mjd_hi, r_h=5.0, n_jobs=n_jobs,
 				)
 				B_s2_tot += B_rad
 				stage2_diag['t_radon_s'] = round(time.perf_counter() - _ts, 2)
@@ -4617,17 +4713,6 @@ def fit_spline_strap_background(
 				stage2_diag['t_streamline_s'] = round(time.perf_counter() - _ts, 2)
 				stage2_diag['streamline'] = sl_diag
 				del B_sl
-			if stage2_orbit_template and _s2_mode != 'none' and mjd is not None:
-				_ts = time.perf_counter()
-				mjd_hi = np.asarray(mjd, dtype=np.float64)[hi_frames]
-				sky_hi_1d = np.nanmedian(B_hi_al, axis=(1, 2))
-				B_orb, orb_diag = fit_stage2_orbit_svd(
-					R_hi - B_s2_tot, sig2_hi, bad_hi, rad_sky_al, mjd_hi, sky_hi_1d, local_f,
-				)
-				B_s2_tot += B_orb
-				stage2_diag['t_orbit_s'] = round(time.perf_counter() - _ts, 2)
-				stage2_diag['orbit_svd'] = orb_diag
-				del B_orb
 
 			if np.any(B_s2_tot != 0.0):
 				upd_mask = (~bad_hi) & np.isfinite(aligned_clean[hi_frames])

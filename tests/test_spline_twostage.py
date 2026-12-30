@@ -621,6 +621,78 @@ class TestSplineTwoStage(unittest.TestCase):
 		self.assertGreater(diag['stage2_diag']['hi_thresh'], 180.0)
 		self.assertLessEqual(diag['stage2_diag']['n_hi_frames'], 8)
 
+	def test_radon_convex_border_zero_linear_bias(self):
+		from tessreduce.spline_background import _apply_one_radon_jackknife
+		ny, nx = 90, 90
+		yy, _ = np.mgrid[:ny, :nx].astype(np.float64)
+		# Steep linear background ramp peaking in interior and falling toward y=89 top border
+		ramp = (200.0 - 4.0 * yy)[None, :, :]
+		sig = np.ones_like(ramp)
+		ok = np.ones_like(ramp, dtype=bool)
+		dw = np.ones((ny, nx), dtype=np.float64)
+		pred, min_d2 = _apply_one_radon_jackknife(
+			ramp, sig, ok, dw, np.radians(15.0), 0.0, r_h=5.0, r_max=32.0, min_donors=8,
+		)
+		self.assertGreaterEqual(min_d2, 25.0)
+		# At y=77 (only 5 donors above vs 32 below), convex centroid balance eliminates linear bias
+		err_border_star = abs(float(pred[0, 77, 52] - ramp[0, 77, 52]))
+		self.assertLess(err_border_star, 4.0)
+
+	def test_refine_shift_outliers_fixes_multiframe_earthshine_burst(self):
+		from scipy.ndimage import shift as nd_shift
+		rng = np.random.default_rng(7799)
+		T, ny, nx = 24, 60, 60
+		yy, xx = np.mgrid[:ny, :nx]
+		base = np.zeros((ny, nx), dtype=np.float64)
+		for sy, sx, amp in [(15, 18, 900.0), (28, 42, 1300.0), (44, 22, 700.0), (42, 46, 1000.0)]:
+			base += amp * np.exp(-0.5 * ((yy - sy) ** 2 + (xx - sx) ** 2) / 1.1 ** 2)
+		flux = np.broadcast_to(base[None, :, :], (T, ny, nx)).copy()
+		# Frame 21 has a real pointing jump; frames 10..18 (9 consecutive frames > half of 11 neighbors)
+		# have bogus [2.7, 0.9] px shifts while stars remained stationary
+		flux[21] = nd_shift(base, [-1.4, 0.6], order=3, mode='constant', cval=0.0)
+		flux += rng.normal(0.0, 1.5, flux.shape)
+		bkg = np.zeros_like(flux)
+		sh = np.zeros((T, 2), dtype=np.float64)
+		sh[10:19] = [2.7, 0.9]
+		sh[21] = [1.4, -0.6]
+		valid = np.ones(T, dtype=bool)
+		q_idx = np.arange(0, 8, dtype=np.int64)
+		mjd = 60000.0 + np.arange(T, dtype=np.float64) * (200.0 / 86400.0)
+
+		sh_fix, fixed = _refine_shift_outliers_from_s1(flux, bkg, base, sh, valid, q_idx, mjd)
+		self.assertEqual(fixed, list(range(10, 19)))
+		self.assertLess(float(np.max(np.hypot(sh_fix[10:19, 0], sh_fix[10:19, 1]))), 0.05)
+		assert_allclose(sh_fix[21], sh[21], atol=0.0)
+
+	def test_stage2_orbit_svd_overlapping_no_orphan_and_600s_rank_cap(self):
+		rng = np.random.default_rng(4391)
+		n_ep = 31  # 31 * 10 min = 300 min (> 150 min; greedy 15-frame split used to orphan frame 30!)
+		T, ny, nx = 2 * n_ep, 56, 56
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		pat = 16.0 * np.exp(-0.5 * ((yy - 0.5 * xx - 14.0) / 2.4) ** 2) - 11.0 * np.exp(-0.5 * ((yy - 0.5 * xx - 21.0) / 2.6) ** 2)
+		sky_e = 300.0 + 13000.0 * (np.arange(n_ep, dtype=np.float64) / (n_ep - 1)) ** 3
+		sky = np.concatenate([sky_e, sky_e])
+		amp = (sky - 300.0) / 13000.0
+		mjd = np.concatenate([
+			59484.0 + np.arange(n_ep, dtype=np.float64) * (600.0 / 86400.0),
+			59497.05 + np.arange(n_ep, dtype=np.float64) * (600.0 / 86400.0),
+		])
+		noise = rng.normal(0.0, 1.0, (T, ny, nx))
+		R_clean = noise + amp[:, None, None] * pat[None, :, :]
+		sig2 = np.ones_like(R_clean)
+		bad = np.zeros_like(R_clean, dtype=bool)
+		ok = np.ones((ny, nx), dtype=bool)
+		frames = np.arange(T, dtype=np.int64)
+
+		B_c, d_c = fit_stage2_orbit_svd(R_clean, sig2, bad, ok, mjd, sky, frames)
+		# Final peak frame (index T-1, which greedy 150-min splitting orphaned) must be strongly cleaned
+		rms_pk0 = float(np.sqrt(np.mean((amp[-1] * pat) ** 2)))
+		rms_pk1 = float(np.sqrt(np.mean(((R_clean[-1] - B_c[-1]) - noise[-1]) ** 2)))
+		self.assertLess(rms_pk1, 0.35 * rms_pk0)
+		B_null, d_null = fit_stage2_orbit_svd(noise, sig2, bad, ok, mjd, sky, frames)
+		self.assertEqual(d_null['n_active_frames'], 0)
+		assert_allclose(B_null, 0.0, atol=0.0)
+
 
 if __name__ == '__main__':
 	unittest.main()
