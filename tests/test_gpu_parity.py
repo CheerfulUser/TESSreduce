@@ -8,7 +8,7 @@ from skimage.restoration.inpaint import inpaint_biharmonic
 
 import tessreduce as tr
 from tessreduce.adaptive_background import savgol_smooth_3d
-from tessreduce.delta_function_fitting import match_kernels
+from tessreduce.delta_function_fitting import match_kernels, match_kernels_spatial_eb
 from tessreduce.gpu_backend import (
 	_block_sigma_gather_indices,
 	_build_biharmonic_sparse_split,
@@ -20,6 +20,7 @@ from tessreduce.gpu_backend import (
 	gpu_calc_qe,
 	gpu_fix_background_anomalies,
 	gpu_match_kernels,
+	gpu_match_kernels_spatial_eb,
 	gpu_orbit_ref_subtract,
 	gpu_psf_source_mask,
 	gpu_rerun_diff_resid_mask,
@@ -1157,6 +1158,74 @@ class TestGpuKernelParity(unittest.TestCase):
 		assert_allclose(fg, fc, rtol=1e-11, atol=1e-11)
 		assert_allclose(eg, ec, rtol=1e-11, atol=1e-11)
 		assert_allclose(cg, cc, rtol=1e-11, atol=1e-11)
+
+	def test_gpu_match_kernels_spatial_eb_matches_cpu(self):
+		rng = np.random.default_rng(809)
+		T, NY, NX = 48, 56, 56
+		yy, xx = np.mgrid[:NY, :NX].astype(np.float64)
+		mjd = 59000.0 + np.linspace(0.0, 4.8, T)
+		tx, ty = 28.0, 28.0
+		stars = [
+			(10.3, 11.8, 4200.0), (45.2, 12.4, 5800.0), (11.6, 44.7, 3900.0), (44.8, 45.1, 5100.0),
+			(27.5, 11.2, 3100.0), (28.4, 45.6, 3300.0), (11.4, 28.2, 2900.0), (45.1, 27.9, 3400.0),
+		]
+		sig0 = 0.95
+		norm0 = 2.0 * np.pi * (sig0 ** 2)
+		ref_static = np.full((NY, NX), 90.0, dtype=np.float64)
+		for sx, sy, flx in stars:
+			ref_static += (flx / norm0) * np.exp(-0.5 * ((xx - sx) ** 2 + (yy - sy) ** 2) / (sig0 ** 2))
+
+		yy9, xx9 = np.mgrid[-4:5, -4:5].astype(np.float64)
+		prf9 = np.exp(-0.5 * (xx9 ** 2 + yy9 ** 2) / (sig0 ** 2))
+		prf9 /= np.sum(prf9)
+
+		# Inject active in-reference transient in second half so two-step static outburst pass triggers on GPU too
+		amp_sn = 280.0
+		active = np.arange(T) >= (T // 2)
+		ref = ref_static.copy()
+		ref[24:33, 24:33] += amp_sn * prf9
+
+		shifts = rng.uniform(-0.18, 0.18, (T, 2))
+		bkg = np.broadcast_to((90.0 + 400.0 * np.exp(-0.5 * ((np.arange(T) - 10.0) / 3.0) ** 2))[:, None, None], (T, NY, NX)).copy()
+		mask = np.zeros((NY, NX), dtype=int)
+		mask[:, 20] = 4
+
+		flux_nok = np.empty((T, NY, NX), dtype=np.float64)
+		for fi in range(T):
+			sig_t = 1.12 if fi < (T // 2) else sig0
+			norm_t = 2.0 * np.pi * (sig_t ** 2)
+			im = np.full((NY, NX), 90.0, dtype=np.float64)
+			for sx, sy, flx in stars:
+				dx_s = 0.12 * np.sin(0.2 * fi) * ((sx - tx) / (0.5 * NX))
+				im += (flx / norm_t) * np.exp(-0.5 * ((xx - (sx + dx_s)) ** 2 + (yy - sy) ** 2) / (sig_t ** 2))
+			if active[fi]:
+				im[24:33, 24:33] += amp_sn * prf9
+			flux_nok[fi] = (im - ref) + rng.normal(0.0, 0.4, (NY, NX))
+
+		# Inject cosmic-ray outlier, partial NaN on fit star, NaN in target stamp, NaN bkg frame, slow bleed, and blank frame
+		flux_nok[7, 12, 10] += 400.0
+		flux_nok[13, 12, 45] = np.nan
+		flux_nok[:, 30, 26] = np.nan
+		flux_nok[:20, 45, 12] += 180.0
+		flux_nok[31] = np.nan
+		bkg[5] = np.nan
+
+		for sp_ord, two_st, n_sub in [(1, True, T), (0, False, T), (1, False, 12)]:
+			kw = dict(
+				bkg=bkg[:n_sub], mask=mask, mjd=mjd[:n_sub], target_xy=(tx, ty), shifts=shifts[:n_sub],
+				prf_9x9=prf9, size=5, smooth=3, spatial_order=sp_ord, two_step_static=two_st, chunk=16,
+			)
+			d_cpu, k_cpu, b_cpu, dr_cpu = match_kernels_spatial_eb(flux_nok[:n_sub], ref, use_gpu=False, **kw)
+			d_gpu, k_gpu, b_gpu, dr_gpu = gpu_match_kernels_spatial_eb(flux_nok[:n_sub], ref, **kw)
+
+			if two_st and n_sub == T:
+				self.assertGreater(float(np.sum(dr_cpu)), 200.0)
+			assert_allclose(dr_gpu, dr_cpu, rtol=1e-8, atol=1e-8)
+			assert_allclose(k_gpu, k_cpu, rtol=1e-8, atol=1e-8)
+			assert_allclose(b_gpu, b_cpu, rtol=1e-8, atol=1e-8)
+			self.assertTrue(np.array_equal(np.isnan(d_gpu), np.isnan(d_cpu)))
+			fin = np.isfinite(d_cpu)
+			assert_allclose(d_gpu[fin], d_cpu[fin], rtol=1e-7, atol=1e-7)
 
 	def test_gpu_spline_strap_background_matches_cpu(self):
 		"""CUDA/CuPy spline + physical strap background must match CPU numerically across

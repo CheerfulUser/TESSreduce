@@ -2736,6 +2736,320 @@ def gpu_match_kernels(images, reference, fit_pix, size=5, clip=5, weights=None,
 	return diff_out, kernels, bkg
 
 
+def gpu_match_kernels_spatial_eb(
+	flux_nokernel, reference, bkg=None, mask=None, mjd=None, target_xy=None, shifts=None,
+	prf_9x9=None, size=5, target_radius=6.0, min_ref=0.0, radius=None, clip=5.0, smooth=1,
+	spatial_order=1, spatial_grad_size=3, star_cap_px=4500.0, star_budget_mult=3.5,
+	wiener_spatial=3.0, extrap_guard=True, use_eb_state=True, two_step_static=True, chunk=512,
+):
+	"""Batched GPU execution of delta_function_fitting.match_kernels_spatial_eb()."""
+	cp, cpx_ndi, _ = _require_gpu()
+	from scipy.ndimage import gaussian_filter
+	from .delta_function_fitting import (
+		_shifted,
+		_shrink_spatial_eb_state,
+		build_voronoi_star_weights,
+		estimate_postkernel_ref_outburst,
+	)
+
+	flux_nok = np.asarray(flux_nokernel, dtype=np.float64)
+	ref = np.asarray(reference, dtype=np.float64)
+	T, ny, nx = flux_nok.shape
+	mask2d = np.zeros((ny, nx), dtype=int) if mask is None else np.asarray(mask, dtype=int)
+	if mask2d.ndim == 3:
+		mask2d = mask2d[0]
+	t_arr = (
+		np.arange(T, dtype=np.float64) * (10.0 / 1440.0)
+		if mjd is None else np.asarray(mjd, dtype=np.float64)
+	)
+	if bkg is not None and np.ndim(bkg) == 3:
+		sky_1d = np.nanmedian(bkg, axis=(1, 2))
+	elif bkg is not None and np.ndim(bkg) == 1 and len(bkg) == T:
+		sky_1d = np.asarray(bkg, dtype=np.float64)
+	else:
+		sky_1d = np.zeros(T, dtype=np.float64)
+	sky_fill = float(np.nanmedian(sky_1d)) if np.any(np.isfinite(sky_1d)) else 0.0
+	sky_1d = np.where(np.isfinite(sky_1d), sky_1d, sky_fill)
+
+	K_dim = size * size
+	h = size // 2
+	c_idx = K_dim // 2
+	delta_1d = np.zeros(K_dim, dtype=np.float64)
+	delta_1d[c_idx] = 1.0
+
+	fit_pix, w_pix, med_r, sig_r = build_voronoi_star_weights(
+		ref, mask2d, target_xy=target_xy, size=size, target_radius=target_radius,
+		min_ref=min_ref, radius=radius, star_cap_px=star_cap_px, star_budget_mult=star_budget_mult,
+	)
+	B_ref = _shifted(ref, size)
+	pix = fit_pix & np.all(np.isfinite(B_ref), axis=0) & np.isfinite(ref)
+	if pix.sum() < 3 * K_dim:
+		import warnings
+		warnings.warn(
+			f'match_kernels_spatial_eb: only {int(pix.sum())} fit pixels (< {3 * K_dim}); '
+			'returning identity kernel with sky-pedestal subtraction.'
+		)
+		k_id = np.repeat(delta_1d.reshape(1, size, size), T, axis=0)
+		sky_m0 = np.isfinite(ref) & (np.abs(ref - med_r) <= 2.0 * sig_r) & ((mask2d & 6) == 0)
+		b0 = np.nanmedian(flux_nok[:, sky_m0], axis=1) if int(sky_m0.sum()) >= 50 else np.nanmedian(flux_nok, axis=(1, 2))
+		valid_f0 = np.any(np.isfinite(flux_nok), axis=(1, 2))
+		out0 = flux_nok - np.nan_to_num(b0, nan=0.0)[:, None, None]
+		out0[~valid_f0] = np.nan
+		k_id[~valid_f0] = np.nan
+		b0 = np.where(valid_f0, b0, np.nan)
+		return out0, k_id, b0, np.zeros_like(ref)
+
+	yy, xx = np.mgrid[:ny, :nx]
+	x0 = float(target_xy[0]) if target_xy is not None else 0.5 * (nx - 1)
+	y0 = float(target_xy[1]) if target_xy is not None else 0.5 * (ny - 1)
+	xh = (xx - x0) / (0.5 * nx)
+	yh = (yy - y0) / (0.5 * ny)
+
+	keep_0 = [k for k in range(K_dim) if k != c_idx]
+	gh = spatial_grad_size // 2
+	grad_k = []
+	if spatial_order >= 1:
+		for dy in range(-h, h + 1):
+			for dx in range(-h, h + 1):
+				k = (dy + h) * size + (dx + h)
+				if k != c_idx and abs(dy) <= gh and abs(dx) <= gh:
+					grad_k.append(k)
+	n_k0 = len(keep_0)
+	n_kg = len(grad_k)
+	n_bg = 1 if (spatial_order == 0 or n_kg == 0) else 3
+	p_tot = n_bg + n_k0 + 2 * n_kg
+	if spatial_order >= 1 and pix.sum() < 4 * p_tot:
+		grad_k = []
+		n_kg = 0
+		n_bg = 1
+		p_tot = 1 + n_k0
+
+	def _batched_masked_lstsq_gpu(Aw_g, Aw_np, Y_g, sw_g, sw_np, coef_g, R_g, frame_indices, valid_mask_2d):
+		p_cols = Aw_g.shape[1]
+		diag_r = cp.abs(cp.diag(R_g))
+		d_max = max(float(cp.max(diag_r)), 1e-30) if diag_r.size > 0 else 1.0
+		well_cond = diag_r.size > 0 and float(cp.min(diag_r)) >= 1e-5 * d_max
+		if not well_cond:
+			# Fall back to exact SVD lstsq on host for near-singular masked frames so normal equations never amplify kappa^2
+			f_host = cp.asnumpy(frame_indices)
+			m_host = cp.asnumpy(valid_mask_2d)
+			y_host = cp.asnumpy(Y_g[:, frame_indices])
+			for k_i, fi in enumerate(f_host):
+				ok_i = m_host[:, k_i]
+				if int(ok_i.sum()) > 3 * p_cols:
+					sol = np.linalg.lstsq(Aw_np[ok_i], y_host[ok_i, k_i] * sw_np[ok_i], rcond=None)[0]
+					coef_g[int(fi)] = cp.asarray(sol, dtype=cp.float64)
+			return
+		reg_eps = 1e-24 * (d_max ** 2)
+		eye_p = cp.eye(p_cols, dtype=cp.float64)[None, :, :]
+		for s0 in range(0, int(len(frame_indices)), 256):
+			f_sub = frame_indices[s0:s0 + 256]
+			m_sub = valid_mask_2d[:, s0:s0 + 256]
+			ok_cnt = cp.sum(m_sub, axis=0)
+			can = ok_cnt > (3 * p_cols)
+			if not bool(cp.any(can)):
+				continue
+			f_can = f_sub[can]
+			m_can = m_sub[:, can].astype(cp.float64)
+			Yw = cp.where(m_can > 0, Y_g[:, f_can] * sw_g[:, None], 0.0)
+			G = cp.einsum('rp,rb,rq->bpq', Aw_g, m_can, Aw_g) + reg_eps * eye_p
+			rhs0 = cp.einsum('rp,rb->bp', Aw_g, Yw)
+			x_cur = cp.linalg.solve(G, rhs0[..., None])[..., 0]
+			for _ in range(2):
+				res_w = cp.where(m_can > 0, Yw - (Aw_g @ x_cur.T), 0.0)
+				rhs1 = cp.einsum('rp,rb->bp', Aw_g, res_w)
+				x_cur = x_cur + cp.linalg.solve(G, rhs1[..., None])[..., 0]
+			coef_g[f_can] = x_cur
+
+	def _build_design_gpu(pix_mask, use_grad):
+		R0_p = ref[pix_mask]
+		dB0 = B_ref[keep_0][:, pix_mask].T - R0_p[:, None]
+		if use_grad and n_kg > 0:
+			dBg = B_ref[grad_k][:, pix_mask].T - R0_p[:, None]
+			A_mat = np.column_stack([
+				np.ones(int(pix_mask.sum()), dtype=np.float64),
+				xh[pix_mask], yh[pix_mask], dB0,
+				dBg * xh[pix_mask][:, None], dBg * yh[pix_mask][:, None],
+			])
+		else:
+			A_mat = np.column_stack([np.ones(int(pix_mask.sum()), dtype=np.float64), dB0])
+		sw_p = np.sqrt(w_pix[pix_mask])
+		Aw_mat = A_mat * sw_p[:, None]
+		A_g = cp.asarray(A_mat, dtype=cp.float64)
+		Aw_g = cp.asarray(Aw_mat, dtype=cp.float64)
+		sw_g = cp.asarray(sw_p, dtype=cp.float64)
+		Q_g, R_g = cp.linalg.qr(Aw_g, mode='reduced')
+		signs_g = cp.where(cp.diag(R_g) < 0.0, -1.0, 1.0)
+		Q_g = Q_g * signs_g[None, :]
+		R_g = R_g * signs_g[:, None]
+		return A_mat, Aw_mat, sw_p, A_g, Aw_g, sw_g, Q_g, R_g
+
+	def _solve_design_gpu(pix_mask):
+		nonlocal grad_k, n_kg, n_bg, p_tot
+		A_mat, Aw_mat, sw_p, A_g, Aw_g, sw_g, Q_g, R_g = _build_design_gpu(pix_mask, n_kg > 0)
+		diag_r = cp.abs(cp.diag(R_g))
+		if n_kg > 0 and (diag_r.size == 0 or float(cp.min(diag_r)) < 1e-8 * max(float(cp.max(diag_r)), 1e-30)):
+			grad_k = []
+			n_kg = 0
+			n_bg = 1
+			p_tot = 1 + n_k0
+			A_mat, Aw_mat, sw_p, A_g, Aw_g, sw_g, Q_g, R_g = _build_design_gpu(pix_mask, False)
+			diag_r = cp.abs(cp.diag(R_g))
+
+		Y_g = cp.asarray(flux_nok[:, pix_mask].T, dtype=cp.float64)
+		coef_g = cp.full((T, A_mat.shape[1]), cp.nan, dtype=cp.float64)
+		good_g = cp.all(cp.isfinite(Y_g), axis=0)
+		full_rank = diag_r.size > 0 and float(cp.min(diag_r)) >= 1e-10 * max(float(cp.max(diag_r)), 1e-30)
+		if bool(cp.any(good_g)):
+			g_idx = cp.flatnonzero(good_g)
+			Yw_g = Y_g[:, g_idx] * sw_g[:, None]
+			if full_rank:
+				coef_g[g_idx] = cp.linalg.solve(R_g, Q_g.T @ Yw_g).T
+			else:
+				sol_h = np.linalg.lstsq(Aw_mat, cp.asnumpy(Yw_g), rcond=None)[0].T
+				coef_g[g_idx] = cp.asarray(sol_h, dtype=cp.float64)
+		not_good_g = cp.flatnonzero(~good_g)
+		if len(not_good_g) > 0:
+			_batched_masked_lstsq_gpu(Aw_g, Aw_mat, Y_g, sw_g, sw_p, coef_g, R_g, not_good_g, cp.isfinite(Y_g[:, not_good_g]))
+		return Aw_mat, sw_p, A_g, Aw_g, sw_g, Y_g, R_g, coef_g
+
+	Aw_np, sw_np, A_g, Aw_g, sw_g, Y_g, R_g, coef_g = _solve_design_gpu(pix)
+
+	valid_0_g = cp.all(cp.isfinite(coef_g), axis=1)
+	if int(valid_0_g.sum()) >= 30:
+		dt_d = float(np.nanmedian(np.diff(t_arr))) if T > 1 else (10.0 / 1440.0)
+		if not np.isfinite(dt_d) or dt_d <= 0:
+			dt_d = 10.0 / 1440.0
+		w_var = max(int(np.round(0.35 / dt_d)) | 1, 5)
+		v0_idx = cp.flatnonzero(valid_0_g)
+		res0_g = (Y_g[:, v0_idx] - (A_g @ coef_g[v0_idx].T)) * sw_g[:, None]
+		res_slow_g = cpx_ndi.median_filter(
+			cp.nan_to_num(res0_g, nan=0.0),
+			size=(1, min(w_var, int(res0_g.shape[1])) | 1),
+			mode='nearest',
+		)
+		slow_rms_g = cp.nanmedian(cp.abs(res_slow_g), axis=1)
+		fast_rms_g = cp.maximum(cp.nanmedian(cp.abs(res0_g - res_slow_g), axis=1), 1e-6)
+		ratio_var = np.round(cp.asnumpy(slow_rms_g / fast_rms_g), 9)
+		med_rat = float(np.median(ratio_var))
+		mad_rat = max(float(1.4826 * np.median(np.abs(ratio_var - med_rat))), 0.1)
+		var_bad = ratio_var > np.round(med_rat + 5.0 * mad_rat, 9)
+		if var_bad.any() and int((~var_bad).sum()) >= 4 * p_tot:
+			pix_idx = np.flatnonzero(pix.ravel())
+			pix_clean = pix.ravel().copy()
+			pix_clean[pix_idx[var_bad]] = False
+			pix = pix_clean.reshape(ny, nx)
+			Aw_np, sw_np, A_g, Aw_g, sw_g, Y_g, R_g, coef_g = _solve_design_gpu(pix)
+
+	coef_safe_g = cp.nan_to_num(coef_g, nan=0.0)
+	res_g = (Y_g - (A_g @ coef_safe_g.T)) * sw_g[:, None]
+	sig_f_g = 1.4826 * cp.nanmedian(cp.abs(res_g), axis=0)
+	bad_g = cp.abs(res_g) > (float(clip) * sig_f_g[None, :])
+	re_idx = cp.flatnonzero(cp.any(bad_g, axis=0) & cp.all(cp.isfinite(coef_g), axis=1))
+	if len(re_idx) > 0:
+		ok_mat = cp.isfinite(Y_g[:, re_idx]) & (~bad_g[:, re_idx])
+		_batched_masked_lstsq_gpu(Aw_g, Aw_np, Y_g, sw_g, sw_np, coef_g, R_g, re_idx, ok_mat)
+
+	coef = cp.asnumpy(coef_g)
+	R_qr = cp.asnumpy(R_g)
+	sig_f = cp.asnumpy(sig_f_g)
+	valid_c = np.all(np.isfinite(coef), axis=1)
+
+	if use_eb_state and valid_c.sum() >= 25:
+		coef_use = _shrink_spatial_eb_state(
+			coef, R_qr, sig_f, sky_1d, t_arr, shifts,
+			w_pix[pix], ref[pix], xh[pix], yh[pix], med_r,
+			n_bg, n_k0, n_kg, wiener_spatial=wiener_spatial, extrap_guard=extrap_guard,
+		)
+	else:
+		coef_use = np.nan_to_num(coef, nan=0.0)
+
+	if smooth and int(smooth) > 1:
+		coef_u_g = cp.asarray(coef_use, dtype=cp.float64)
+		breaks_orb = np.where(np.diff(t_arr) > 0.45)[0] + 1
+		for seg in np.split(np.arange(T), breaks_orb):
+			ok_s = valid_c[seg]
+			if int(ok_s.sum()) > int(smooth):
+				seg_g = cp.asarray(seg[ok_s], dtype=cp.int32)
+				win_s = min(int(smooth), int(ok_s.sum())) | 1
+				coef_u_g[seg_g] = cpx_ndi.median_filter(coef_u_g[seg_g], size=(win_s, 1), mode='nearest')
+		coef_use = cp.asnumpy(coef_u_g)
+
+	dK0 = np.zeros((T, K_dim), dtype=np.float64)
+	for j, k in enumerate(keep_0):
+		dK0[:, k] = coef_use[:, n_bg + j]
+	dK0[:, c_idx] = -np.sum(coef_use[:, n_bg:n_bg + n_k0], axis=1)
+
+	dKx = np.zeros((T, K_dim), dtype=np.float64)
+	dKy = np.zeros((T, K_dim), dtype=np.float64)
+	if n_kg > 0:
+		cx_raw = coef_use[:, n_bg + n_k0:n_bg + n_k0 + n_kg]
+		cy_raw = coef_use[:, n_bg + n_k0 + n_kg:n_bg + n_k0 + 2 * n_kg]
+		for j, k in enumerate(grad_k):
+			dKx[:, k] = cx_raw[:, j]
+			dKy[:, k] = cy_raw[:, j]
+		dKx[:, c_idx] = -np.sum(cx_raw, axis=1)
+		dKy[:, c_idx] = -np.sum(cy_raw, axis=1)
+
+	dK0_g = cp.asarray(dK0, dtype=cp.float64)
+	dKx_g = cp.asarray(dKx, dtype=cp.float64) if n_kg > 0 else None
+	dKy_g = cp.asarray(dKy, dtype=cp.float64) if n_kg > 0 else None
+	xh_g = cp.asarray(xh.ravel(), dtype=cp.float64)
+	yh_g = cp.asarray(yh.ravel(), dtype=cp.float64)
+	eff_chunk = _auto_chunk(chunk, ny, nx, min_chunk=64)
+
+	def _apply_to_template_gpu(R_base):
+		r_p = np.maximum(np.nan_to_num(R_base - med_r, nan=0.0), 0.0)
+		snr_p = gaussian_filter(r_p / sig_r, sigma=0.65)
+		g_p = np.clip((snr_p - 2.0) / 1.2, 0.0, 1.0)
+		Bt = _shifted(g_p * r_p, size)
+		Bft_g = cp.asarray(np.where(np.isfinite(Bt), Bt, 0.0).reshape(K_dim, ny * nx), dtype=cp.float64)
+		sky_m = np.isfinite(R_base) & (g_p == 0.0) & ((mask2d & 6) == 0)
+		sky_idx_g = cp.asarray(np.flatnonzero(sky_m.ravel()), dtype=cp.int64) if int(sky_m.sum()) >= 100 else None
+
+		out = np.empty((T, ny, nx), dtype=np.float64)
+		b_f = np.full(T, np.nan, dtype=np.float64)
+		for s0 in range(0, T, eff_chunk):
+			s1 = min(T, s0 + eff_chunk)
+			mod_g = dK0_g[s0:s1] @ Bft_g
+			if n_kg > 0:
+				mod_g = (
+					mod_g
+					+ (dKx_g[s0:s1] @ Bft_g) * xh_g[None, :]
+					+ (dKy_g[s0:s1] @ Bft_g) * yh_g[None, :]
+				)
+			fn_g = cp.asarray(flux_nok[s0:s1], dtype=cp.float64).reshape(s1 - s0, ny * nx)
+			rem_g = fn_g - mod_g
+			if sky_idx_g is not None:
+				bc_g = cp.nanmedian(rem_g[:, sky_idx_g], axis=1)
+			else:
+				bc_g = cp.nanmedian(rem_g, axis=1)
+			b_f[s0:s1] = cp.asnumpy(bc_g)
+			out[s0:s1] = cp.asnumpy((rem_g - cp.nan_to_num(bc_g, nan=0.0)[:, None]).reshape(s1 - s0, ny, nx))
+		out[~valid_c] = np.nan
+		b_f[~valid_c] = np.nan
+		return out, b_f
+
+	kernels_at_target = (delta_1d[None, :] + dK0).reshape(T, size, size)
+	kernels_at_target[~valid_c] = np.nan
+
+	D_prelim, b_prelim = _apply_to_template_gpu(ref)
+	if two_step_static and target_xy is not None:
+		dR_var = estimate_postkernel_ref_outburst(
+			D_prelim, ref, bkg=sky_1d, mjd=t_arr, med_r=med_r,
+			target_xy=target_xy, prf_9x9=prf_9x9, kernels_0=kernels_at_target,
+		)
+		if np.any(dR_var > 0.0):
+			D_final, b_final = _apply_to_template_gpu(ref - dR_var)
+		else:
+			D_final, b_final = D_prelim, b_prelim
+	else:
+		dR_var = np.zeros_like(ref, dtype=np.float64)
+		D_final, b_final = D_prelim, b_prelim
+
+	return D_final, kernels_at_target, b_final, dR_var
+
+
 # ── Stage 10: Stack Reference & Per-Orbit Reference Subtraction ───────────────
 
 def gpu_stack_ref(flux, mjd, ref_ind, time_restriction, min_ref_frames=100, verbose=0):

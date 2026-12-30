@@ -149,7 +149,7 @@ class tessreduce():
 				 savename=None,quality_bitmask='default',cache_dir=None,cache=True,catalogue_path=False,
 				 shift_method='sep_core',use_error_image=False,prf_path=None,verbose=1,col_offset=0,
 				 bkg_temporal_window=501,ref_ind=None,ref_type='stack',ref_time_window=2,ref_image=None,vector_path=None,refine_shifts=True,
-				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=True,align_max_sources=200,create_lc=True,center_mask=True,timing=False,event_time=None,gpu=False,
+				 smooth_motion=False,orbit_ref=False,bkg_gauss_sigma=4,high_bkg_smooth=None,resample_template=False,kernel_min_ref=0,kernel_radius=None,kernel_ridge=0.0,kernel_conserve=True,kernel_mode='auto',align_max_sources=200,create_lc=True,center_mask=True,timing=False,event_time=None,gpu=False,
 				 bkg_method='default',bkg_knot_step=10.0,bkg_lam=25.0,bkg_min_sky_frac=0.50,
 				 bkg_conv_strap=True,bkg_glare_flat=False,bkg_strap_jackknife=True,
 				 bkg_stage2=True,bkg_stage2_mode='radon',bkg_stage2_streamline=True,
@@ -301,6 +301,11 @@ class tessreduce():
 		# flux-conserving kernel (sum = 1) by default: TESS has no transparency changes, and a free kernel sum
 		# carries the field mean of per-star resampling errors into the static light at every position
 		self._kernel_conserve = kernel_conserve
+		_km = str(kernel_mode).lower()
+		if _km not in ('auto', 'spatial_eb', 'classic'):
+			raise ValueError(f"kernel_mode must be 'auto', 'spatial_eb', or 'classic', got {kernel_mode!r}")
+		self._kernel_mode = _km
+		self._kernel_ref_outburst = None
 		self._align_max_sources = align_max_sources
 		self._center_mask = center_mask
 		self.imaging = imaging
@@ -3497,7 +3502,7 @@ class tessreduce():
 			orbs, counts = np.unique(segments, return_counts=True)
 			print(f'Orbit ref subtraction: {dict(zip(orbs, counts))} frames per orbit')
 
-	def kernel_matching(self,size=None,diff=True,target_radius=4,smooth=None,min_ref=None,radius=None,ridge=None,conserve=None):
+	def kernel_matching(self,size=None,diff=True,target_radius=None,smooth=None,min_ref=None,radius=None,ridge=None,conserve=None,mode=None):
 		"""
 		Match the reference PSF to each frame with a delta-function basis kernel (Bramich 2008) and re-subtract.
 		The kernel is fitted on source pixels in the reference, excluding the target and the strap columns, so
@@ -3511,40 +3516,103 @@ class tessreduce():
 		diff : bool, optional
 			If True self.flux holds difference images and the reference is added back before matching.
 		target_radius : float, optional
-			Pixels within this distance of the target are excluded from the kernel fit. The default is 4.
+			Pixels within this distance of the target are excluded from the kernel fit. Defaults to 6.0 for
+			'spatial_eb' and 4.0 for 'classic'.
 		min_ref : float, optional
 			Only reference pixels above this value (counts) constrain the kernel: the PSF mismatch lives on bright
 			sources, faint catalogue pixels add noise (29 Oct lesson). Defaults to the constructor's kernel_min_ref (0).
 		radius : float, optional
 			Fit the kernel on sources within this distance (px) of the target only (the PSF change varies across the
 			cutout). Defaults to the constructor's kernel_radius (None = whole cutout).
+		mode : str, optional
+			'auto' (default: 'spatial_eb' when bkg_method='spline' with conserve=True and ridge=0, else 'classic'),
+			'spatial_eb' (two-step spatially varying flux-conserving Empirical-Bayes kernel), or 'classic'.
 		"""
-		from .delta_function_fitting import match_kernels
+		from .delta_function_fitting import match_kernels, match_kernels_spatial_eb
 		min_ref = getattr(self,'_kernel_min_ref',0) if min_ref is None else min_ref
 		radius = getattr(self,'_kernel_radius',None) if radius is None else radius
 		ridge = getattr(self,'_kernel_ridge',0.0) if ridge is None else ridge
 		conserve = getattr(self,'_kernel_conserve',False) if conserve is None else conserve
 		size = self._kernel_size if size is None else size
 		smooth = self._kernel_smooth if smooth is None else smooth
-		images = self.flux + self.ref if diff else deepcopy(self.flux)
+		eff_mode = getattr(self,'_kernel_mode','auto') if mode is None else str(mode).lower()
+		if eff_mode not in ('auto', 'spatial_eb', 'classic'):
+			raise ValueError(f"kernel_matching mode must be 'auto', 'spatial_eb', or 'classic', got {eff_mode!r}")
+		if eff_mode == 'auto':
+			if getattr(self,'_bkg_method','default') == 'spline' and (not ridge) and bool(conserve):
+				eff_mode = 'spatial_eb'
+			else:
+				eff_mode = 'classic'
+
 		ny, nx = self.ref.shape
+		x_tar, y_tar = None, None
+		if self.wcs is not None and self.ra is not None and self.dec is not None:
+			xw, yw = self.wcs.all_world2pix(self.ra, self.dec, 0)
+			xf, yf = float(np.ravel(xw)[0]), float(np.ravel(yw)[0])
+			if np.isfinite(xf) and np.isfinite(yf):
+				x_tar, y_tar = xf, yf
+
+		if eff_mode == 'spatial_eb':
+			flux_nok = (
+				np.asarray(self.flux, dtype=np.float64)
+				if diff else (np.asarray(self.flux, dtype=np.float64) - np.asarray(self.ref, dtype=np.float64))
+			)
+			in_cut = (x_tar is not None) and (-0.5 <= x_tar <= nx - 0.5) and (-0.5 <= y_tar <= ny - 0.5)
+			target_xy = (x_tar, y_tar) if in_cut else None
+			prf_9x9 = None
+			if target_xy is not None and self.camera is not None and self.ccd is not None and self.sector is not None:
+				try:
+					from . import scene_photom as sp
+					ix, iy = int(np.round(x_tar)), int(np.round(y_tar))
+					col_t, row_t = self._ccd_col_row(ix, iy)
+					prf_obj = sp._prf_cache(self.camera, self.ccd, self.sector, col_t, row_t, self._prf_path)
+					prf_9x9 = sp.prf_column(prf_obj, 4.0, x_tar - ix, y_tar - iy, 9).reshape(9, 9)
+				except Exception as err:
+					warnings.warn(f'kernel_matching: PRF lookup failed ({err}); falling back to Gaussian PRF.')
+					prf_9x9 = None
+			eff_tr = 6.0 if target_radius is None else float(target_radius)
+			d, kernel, bkg, d_ref = match_kernels_spatial_eb(
+				flux_nok, self.ref,
+				bkg=getattr(self,'bkg',None),
+				mask=getattr(self,'mask',None),
+				mjd=getattr(self,'mjd',None),
+				target_xy=target_xy,
+				shifts=getattr(self,'shift',None),
+				prf_9x9=prf_9x9,
+				size=size,
+				target_radius=eff_tr,
+				min_ref=min_ref,
+				radius=radius,
+				smooth=smooth,
+				use_gpu=bool(getattr(self,'gpu',False)),
+			)
+			self.delta_kernel = kernel
+			self.kernel_bkg = bkg
+			self._kernel_ref_outburst = d_ref
+			self.flux = d if diff else d + self.ref
+			return
+
+		images = self.flux + self.ref if diff else deepcopy(self.flux)
 		h = size // 2
 		# segments: data gaps longer than half a day (orbits), so the kernel smoothing never crosses them
 		segments = np.cumsum(np.r_[0, np.diff(np.asarray(self.mjd,float)) > 0.5])
-		x, y = self.wcs.all_world2pix(self.ra, self.dec, 0)
+		cx = float(x_tar) if x_tar is not None else 0.5 * (nx - 1)
+		cy = float(y_tar) if y_tar is not None else 0.5 * (ny - 1)
 		yy, xx = np.mgrid[:ny, :nx]
-		fit_pix = ((self.mask & 1) > 0) & ((self.mask & 4) == 0)
-		fit_pix &= np.hypot(xx - float(x), yy - float(y)) > target_radius
+		eff_tr_classic = 4.0 if target_radius is None else float(target_radius)
+		fit_pix = ((self.mask & 1) > 0) & ((self.mask & 6) == 0)
+		fit_pix &= np.hypot(xx - cx, yy - cy) > eff_tr_classic
 		fit_pix &= (yy >= h) & (yy < ny - h) & (xx >= h) & (xx < nx - h)
 		if min_ref:
 			fit_pix &= np.nan_to_num(np.asarray(self.ref,float)) > min_ref
 		if radius is not None:
-			fit_pix &= np.hypot(xx - float(x), yy - float(y)) <= radius
+			fit_pix &= np.hypot(xx - cx, yy - cy) <= radius
 		if fit_pix.sum() < 3 * size * size:
 			raise RuntimeError(f'kernel_matching: only {fit_pix.sum()} fit pixels (min_ref={min_ref}, radius={radius})')
 		d, kernel, bkg = match_kernels(images, self.ref, fit_pix, size=size, smooth=smooth, segments=segments, ridge=ridge, conserve=conserve, use_gpu=bool(getattr(self,'gpu',False)))
 		self.delta_kernel = kernel
 		self.kernel_bkg = bkg
+		self._kernel_ref_outburst = np.zeros_like(self.ref, dtype=float)
 		self.flux = d if diff else d + self.ref
 
 

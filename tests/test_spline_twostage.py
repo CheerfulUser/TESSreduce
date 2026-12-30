@@ -798,6 +798,219 @@ class TestSplineTwoStage(unittest.TestCase):
 		self.assertIn(8, fixed)
 		self.assertLess(float(np.hypot(sh_fix[8, 0], sh_fix[8, 1])), 0.05)
 
+	def test_voronoi_star_weights_splits_crowded_stars_and_caps_diffuse_host(self):
+		from tessreduce.delta_function_fitting import build_voronoi_star_weights
+
+		ny, nx = 64, 64
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		ref = np.full((ny, nx), 100.0, dtype=np.float64)
+		# Two touching sharp stars (6 px apart -> connected above 3*sig_r)
+		s1 = 6500.0 * np.exp(-0.5 * ((xx - 16.0) ** 2 + (yy - 20.0) ** 2) / (0.95 ** 2))
+		s2 = 6500.0 * np.exp(-0.5 * ((xx - 22.0) ** 2 + (yy - 20.0) ** 2) / (0.95 ** 2))
+		# One isolated identical star for reference weight comparison
+		s_iso = 6500.0 * np.exp(-0.5 * ((xx - 48.0) ** 2 + (yy - 20.0) ** 2) / (0.95 ** 2))
+		# Extended smooth galaxy disk near (20, 46)
+		gal = 1800.0 * np.exp(-0.5 * ((xx - 20.0) ** 2 + (yy - 46.0) ** 2) / (4.8 ** 2))
+		rng = np.random.default_rng(8101)
+		ref += s1 + s2 + s_iso + gal + rng.normal(0.0, 1.0, (ny, nx))
+
+		mask = np.zeros((ny, nx), dtype=int)
+		mask[10, 10] = 2  # saturated bit
+		ref[10, 10] = 5000.0
+		mask[:, 40] = 4   # strap bit
+		ref[35, 40] = 3000.0
+
+		fit_pix, w_vor, _, _ = build_voronoi_star_weights(
+			ref, mask=mask, target_xy=(32.0, 32.0), target_radius=6.0,
+			star_cap_px=4500.0, star_budget_mult=1.5,
+		)
+		self.assertFalse(bool(fit_pix[10, 10]))
+		self.assertFalse(bool(fit_pix[35, 40]))
+		self.assertFalse(bool(fit_pix[32, 32]))
+		# Voronoi split gives each touching star nearly the same peak weight as the isolated twin
+		assert_allclose(w_vor[20, 16], w_vor[20, 48], rtol=0.15)
+		# Extended diffuse galaxy has no sharp stellar peaks so its 400-px footprint is capped as 1 source
+		self.assertLess(w_vor[46, 20], 0.65 * w_vor[20, 48])
+
+	def test_spatial_eb_kernel_inref_outburst_and_eb_dip_immunity(self):
+		from tessreduce.delta_function_fitting import match_kernels, match_kernels_spatial_eb
+
+		rng = np.random.default_rng(8102)
+		T, ny, nx = 64, 64, 64
+		mjd = 60000.0 + np.linspace(0.0, 5.2, T)
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		stars = [
+			(12.2, 14.3, 4200.0), (50.6, 13.8, 4800.0), (14.4, 50.1, 3900.0), (51.2, 49.4, 4600.0),
+			(26.1, 13.5, 2800.0), (38.7, 51.2, 3100.0), (13.2, 32.4, 3400.0), (51.8, 31.7, 3600.0),
+		]
+
+		def _scene(sig_psf):
+			im = np.zeros((ny, nx), dtype=np.float64)
+			norm = 2.0 * np.pi * (sig_psf ** 2)
+			for sx, sy, flx in stars:
+				im += (flx / norm) * np.exp(-0.5 * ((xx - sx) ** 2 + (yy - sy) ** 2) / (sig_psf ** 2))
+			return im
+
+		# First half has broader PSF (sig=1.18 px), second half has sharper PSF (sig=0.88 px, reference epoch)
+		sig_ref = 0.88
+		prf9 = _gauss_prf9(sig_ref)
+		ref_static = _scene(sig_ref)
+		tx, ty = 32, 32
+		amp_sn = 320.0
+		active = np.arange(T) >= (T // 2)
+
+		ref_with_sn = ref_static.copy()
+		ref_with_sn[ty - 4:ty + 5, tx - 4:tx + 5] += amp_sn * prf9
+
+		images = np.empty((T, ny, nx), dtype=np.float64)
+		for fi in range(T):
+			sig_t = 1.18 if not active[fi] else sig_ref
+			images[fi] = _scene(sig_t) + rng.normal(0.0, 0.35, (ny, nx))
+			if active[fi]:
+				images[fi, ty - 4:ty + 5, tx - 4:tx + 5] += amp_sn * prf9
+		flux_nok = images - ref_with_sn[None, :, :]
+		# Inject a permanently NaN pixel inside the 9x9 target stamp and an all-NaN bkg frame
+		flux_nok_nan = flux_nok.copy()
+		flux_nok_nan[:, ty + 2, tx - 2] = np.nan
+		bkg_cube = np.full((T, ny, nx), 95.0, dtype=np.float64)
+		bkg_cube[5] = np.nan
+		mask = np.zeros((ny, nx), dtype=int)
+		fit_classic = (ref_with_sn > 20.0) & (np.hypot(xx - tx, yy - ty) > 6.0)
+
+		d_old, _, _ = match_kernels(images, ref_with_sn, fit_classic, size=5, conserve=True)
+		d_new, k_new, _, dR_new = match_kernels_spatial_eb(
+			flux_nok, ref_with_sn, bkg=bkg_cube, mask=mask, mjd=mjd, target_xy=(float(tx), float(ty)), prf_9x9=prf9,
+		)
+		_, _, _, dR_nanstamp = match_kernels_spatial_eb(
+			flux_nok_nan, ref_with_sn, bkg=bkg_cube, mask=mask, mjd=mjd, target_xy=(float(tx), float(ty)), prf_9x9=prf9,
+		)
+
+		# Frame 5 had all-NaN bkg but valid flux_nok -> output and kernel must remain finite
+		self.assertTrue(np.all(np.isfinite(k_new[5])))
+		self.assertTrue(np.all(np.isfinite(d_new[5])))
+		# Exact flux conservation on every frame
+		assert_allclose(np.sum(k_new, axis=(1, 2)), np.ones(T), rtol=0, atol=1e-11)
+		# Strict off-target static-star protection: dR == 0 everywhere outside 9x9 target stamp
+		far = np.hypot(xx - tx, yy - ty) > 6.5
+		self.assertEqual(float(np.max(np.abs(dR_new[far]))), 0.0)
+		self.assertGreater(float(np.sum(dR_new[ty - 4:ty + 5, tx - 4:tx + 5])), 0.90 * amp_sn)
+		self.assertGreater(float(np.sum(dR_nanstamp[ty - 4:ty + 5, tx - 4:tx + 5])), 0.85 * amp_sn)
+
+		pinv_p = np.linalg.pinv(np.column_stack([prf9.ravel(), np.ones(81)]))[0]
+		lc_old = d_old[:, ty - 4:ty + 5, tx - 4:tx + 5].reshape(T, 81) @ pinv_p
+		lc_new = d_new[:, ty - 4:ty + 5, tx - 4:tx + 5].reshape(T, 81) @ pinv_p
+		step_old = float(np.median(lc_old[active]) - np.median(lc_old[~active]))
+		step_new = float(np.median(lc_new[active]) - np.median(lc_new[~active]))
+		# Classic kernel matching loses >10% of the step due to -A_ref * (P * dK) pre-explosion leak;
+		# two-step spatial_eb recovers 100% within noise (<1.5%)
+		self.assertLess(abs(step_old - amp_sn), 0.35 * amp_sn)
+		self.assertGreater(abs(step_old - amp_sn), 8.0)
+		self.assertLess(abs(step_new - amp_sn), 0.015 * amp_sn)
+
+		# Periodic 12%-duty-cycle eclipsing binary must NOT trigger false dR outburst subtraction
+		ref_eb = ref_static.copy()
+		ref_eb[ty - 4:ty + 5, tx - 4:tx + 5] += 1000.0 * prf9
+		in_ecl = ((mjd - mjd[0]) % 1.1) < 0.13
+		fnok_eb = np.empty((T, ny, nx), dtype=np.float64)
+		for fi in range(T):
+			fnok_eb[fi] = (_scene(1.05 if (fi % 2 == 0) else sig_ref) - ref_static) + rng.normal(0.0, 0.35, (ny, nx))
+			if in_ecl[fi]:
+				fnok_eb[fi, ty - 4:ty + 5, tx - 4:tx + 5] -= 350.0 * prf9
+		_, _, _, dR_eb = match_kernels_spatial_eb(
+			fnok_eb, ref_eb, mask=mask, mjd=mjd, target_xy=(float(tx), float(ty)), prf_9x9=prf9,
+		)
+		self.assertLess(float(np.sum(dR_eb)), 5.0)
+
+	def test_spatial_eb_offaxis_dipole_immunity_and_tessreduce_mode_dispatch(self):
+		from astropy.wcs import WCS
+		from tessreduce.delta_function_fitting import match_kernels_spatial_eb
+
+		rng = np.random.default_rng(8103)
+		T, ny, nx = 60, 64, 64
+		mjd = 60000.0 + np.linspace(0.0, 5.0, T)
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		tx, ty = 24.0, 32.0
+		# Local stars around target (24, 32) have zero shift; bright off-axis stars at x=54 have a
+		# constant + slowly varying shift dipole dx(x, t) = a(t) * max(x - tx, 0)/(0.5*nx) (AT 2020ghq analog,
+		# also testing non-zero time-mean spatial gradient preservation!).
+		stars = [
+			(12.0, 14.0, 3500.0), (12.0, 50.0, 3500.0), (24.0, 14.0, 4200.0), (24.0, 50.0, 4200.0),
+			(14.0, 32.0, 3800.0), (34.0, 20.0, 3600.0), (34.0, 44.0, 3600.0),
+			(54.0, 14.0, 16000.0), (54.0, 50.0, 15000.0), (54.0, 32.0, 14000.0),
+			(24.0, 33.5, 2600.0),  # close static neighbour 1.5 px from target (24, 32)
+		]
+		sig0 = 1.05
+		norm = 2.0 * np.pi * (sig0 ** 2)
+		ref = np.full((ny, nx), 80.0, dtype=np.float64) + rng.normal(0.0, 0.25, (ny, nx))
+		for sx, sy, flx in stars:
+			ref += (flx / norm) * np.exp(-0.5 * ((xx - sx) ** 2 + (yy - sy) ** 2) / (sig0 ** 2))
+
+		# Non-zero constant offset + slow drift in linear spatial shift dx(x, t) = a(t) * (x - tx)/(0.5*nx)
+		amp_t = 0.14 + 0.05 * np.cos(np.linspace(0.0, np.pi, T))
+		flux_nok = np.empty((T, ny, nx), dtype=np.float64)
+		for fi in range(T):
+			im = np.full((ny, nx), 80.0, dtype=np.float64)
+			for sx, sy, flx in stars:
+				dx_s = amp_t[fi] * ((sx - tx) / (0.5 * nx))
+				im += (flx / norm) * np.exp(-0.5 * ((xx - (sx + dx_s)) ** 2 + (yy - sy) ** 2) / (sig0 ** 2))
+			flux_nok[fi] = (im - ref) + rng.normal(0.0, 0.2, (ny, nx))
+
+		d_s0, _, _, _ = match_kernels_spatial_eb(
+			flux_nok, ref, mjd=mjd, target_xy=(tx, ty), spatial_order=0,
+		)
+		d_s1, _, _, _ = match_kernels_spatial_eb(
+			flux_nok, ref, mjd=mjd, target_xy=(tx, ty), spatial_order=1,
+		)
+		rms_s0 = float(np.sqrt(np.mean(d_s0[:, 31:36, 22:27] ** 2)))
+		rms_s1 = float(np.sqrt(np.mean(d_s1[:, 31:36, 22:27] ** 2)))
+		self.assertLess(rms_s1, 0.35 * rms_s0)
+
+		# Edge cases: short sequence T=12 and target 2.5 px from cutout edge
+		d_short, k_short, _, dr_edge = match_kernels_spatial_eb(
+			flux_nok[:12], ref, mjd=mjd[:12], target_xy=(2.5, 32.0), spatial_order=1,
+		)
+		assert_allclose(np.sum(k_short, axis=(1, 2)), np.ones(12), rtol=0, atol=1e-11)
+		self.assertTrue(np.all(np.isfinite(d_short)))
+		self.assertEqual(float(np.sum(dr_edge)), 0.0)
+
+		# Verify tessreduce.kernel_matching mode='auto', mode='classic', and diff=False preservation
+		wcs = WCS(naxis=2)
+		wcs.wcs.crpix = [33.0, 33.0]
+		wcs.wcs.cdelt = [-0.0058, 0.0058]
+		wcs.wcs.crval = [150.0, -30.0]
+		wcs.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+		ra0, dec0 = [float(np.ravel(v)[0]) for v in wcs.all_pix2world(tx, ty, 0)]
+
+		obj = object.__new__(tr.tessreduce)
+		obj.ra, obj.dec, obj.wcs = ra0, dec0, wcs
+		obj.ref = ref.copy()
+		obj.flux = flux_nok.copy()
+		obj.mjd = mjd.copy()
+		obj.bkg = np.full((T, ny, nx), 80.0)
+		obj.mask = np.where(ref > 95.0, 1, 0)
+		obj.shift = np.zeros((T, 2))
+		obj.camera = obj.ccd = obj.sector = None
+		obj.gpu = False
+		obj._kernel_size = 5
+		obj._kernel_smooth = 1
+		obj._kernel_min_ref = 0
+		obj._kernel_radius = None
+		obj._kernel_ridge = 0.0
+		obj._kernel_conserve = True
+		obj._kernel_mode = 'auto'
+		obj._bkg_method = 'spline'
+
+		obj.kernel_matching(diff=True)
+		assert_allclose(obj.flux, d_s1, rtol=1e-12, atol=1e-12)
+
+		obj.flux = flux_nok + ref[None, :, :]
+		obj.kernel_matching(diff=False)
+		assert_allclose(obj.flux, d_s1 + ref[None, :, :], rtol=1e-12, atol=1e-12)
+
+		obj.flux = flux_nok.copy()
+		obj.kernel_matching(diff=True, mode='classic')
+		self.assertEqual(float(np.sum(obj._kernel_ref_outburst)), 0.0)
+
 
 if __name__ == '__main__':
 	unittest.main()
