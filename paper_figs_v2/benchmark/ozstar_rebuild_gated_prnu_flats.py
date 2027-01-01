@@ -588,11 +588,10 @@ _FITS_BINTABLE_CODES = {
 }
 
 
-def _open_cut64_headers_and_memmap(fp):
-	"""Read `HDU 1` & `HDU 2` headers (`< 12 KB` I/O) and return `(h1, h2, mm, n_rows)`
-	where `mm` is a zero-copy big-endian `np.memmap` over `HDU 1`'s raw BINTABLE rows
-	(avoiding `astropy` 6.4 GB BINTABLE column deserialization across Lustre)."""
-	with fits.open(fp, mode='denywrite', memmap=True, lazy_load_hdus=True) as hdul:
+def _open_cut64_headers_and_layout(fp):
+	"""Read `HDU 1` & `HDU 2` headers (`< 12 KB` I/O) and return `(h1, h2, data_off, row_dt, n_rows)`
+	without opening `np.memmap` (avoiding single-threaded 4 KB Lustre `mmap` page-fault stalls)."""
+	with fits.open(fp, mode='denywrite', memmap=False, lazy_load_hdus=True) as hdul:
 		h1 = hdul[1].header.copy()
 		data_off = int(hdul[1]._data_offset)
 		h2 = hdul[2].header.copy()
@@ -627,12 +626,134 @@ def _open_cut64_headers_and_memmap(fp):
 	row_dt = np.dtype(fields)
 	if row_dt.itemsize != n_bytes_row:
 		raise RuntimeError(f'G1: BINTABLE itemsize {row_dt.itemsize} != NAXIS1 {n_bytes_row} in {fp}')
-	mm = np.memmap(fp, dtype=row_dt, mode='r', offset=data_off, shape=(n_rows,))
-	return h1, h2, mm, n_rows
+	return h1, h2, data_off, row_dt, n_rows
+
+
+def _coalesce_row_spans(idx_sorted, max_gap=4, max_span=32):
+	"""Group sorted 1D row indices into `(pos0, pos1, r_start, r_end)` spans for sequential `os.pread`."""
+	n = len(idx_sorted)
+	if n == 0:
+		return []
+	spans = []
+	pos0 = 0
+	r_start = int(idx_sorted[0])
+	r_prev = r_start
+	for pos in range(1, n):
+		r_cur = int(idx_sorted[pos])
+		if (r_cur - r_prev) <= max_gap and (r_cur + 1 - r_start) <= max_span:
+			r_prev = r_cur
+		else:
+			spans.append((pos0, pos, r_start, r_prev + 1))
+			pos0 = pos
+			r_start = r_cur
+			r_prev = r_cur
+	spans.append((pos0, n, r_start, r_prev + 1))
+	return spans
+
+
+def _pread_cut64_probe(fp, data_off, row_dt, idx_sorted, py0, py1, px0, px1, max_workers=16):
+	"""Multi-threaded `os.pread` of `(TIME, QUALITY, FLUX[:, py0:py1, px0:px1])` across `idx_sorted`."""
+	k = len(idx_sorted)
+	btjd = np.empty(k, dtype=np.float64)
+	qual = np.empty(k, dtype=np.int64)
+	sub = np.empty((k, py1 - py0, px1 - px0), dtype=np.float32)
+	if k == 0:
+		return btjd, qual, sub
+	row_size = int(row_dt.itemsize)
+	spans = _coalesce_row_spans(idx_sorted, max_gap=4, max_span=32)
+	fd_os = os.open(fp, os.O_RDONLY)
+	try:
+		def _read_span(sp):
+			pos0, pos1, rs, re_ = sp
+			cnt = re_ - rs
+			nbytes = cnt * row_size
+			buf = os.pread(fd_os, nbytes, data_off + rs * row_size)
+			if len(buf) != nbytes:
+				raise RuntimeError(f'G1: Short pread ({len(buf)}/{nbytes}) on {fp}')
+			arr = np.frombuffer(buf, dtype=row_dt, count=cnt)
+			rel = idx_sorted[pos0:pos1] - rs
+			btjd[pos0:pos1] = arr['TIME'][rel]
+			qual[pos0:pos1] = arr['QUALITY'][rel]
+			sub[pos0:pos1] = arr['FLUX'][rel, py0:py1, px0:px1]
+
+		with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(spans)))) as ex:
+			list(ex.map(_read_span, spans))
+	finally:
+		os.close(fd_os)
+	return btjd, qual, sub
+
+
+def _pread_cut64_subcube(fp, data_off, row_dt, idx_sorted, ty0, ty1, tx0, tx1, want_scalars=False, max_workers=16):
+	"""Multi-threaded `os.pread` extracting `(FLUX, FLUX_ERR)` subimages (and optional scalars) at `idx_sorted`."""
+	k = len(idx_sorted)
+	fl_out = np.empty((k, ty1 - ty0, tx1 - tx0), dtype=np.float32)
+	er_out = np.empty((k, ty1 - ty0, tx1 - tx0), dtype=np.float32)
+	has_cad = 'CADENCENO' in row_dt.names
+	btjd = np.empty(k, dtype=np.float64) if want_scalars else None
+	qual = np.empty(k, dtype=np.int64) if want_scalars else None
+	cad = np.empty(k, dtype=np.int64) if (want_scalars and has_cad) else None
+	if k == 0:
+		return fl_out, er_out, btjd, qual, cad
+	row_size = int(row_dt.itemsize)
+	spans = _coalesce_row_spans(idx_sorted, max_gap=4, max_span=32)
+	fd_os = os.open(fp, os.O_RDONLY)
+	try:
+		def _read_span(sp):
+			pos0, pos1, rs, re_ = sp
+			cnt = re_ - rs
+			nbytes = cnt * row_size
+			buf = os.pread(fd_os, nbytes, data_off + rs * row_size)
+			if len(buf) != nbytes:
+				raise RuntimeError(f'G1: Short pread ({len(buf)}/{nbytes}) on {fp}')
+			arr = np.frombuffer(buf, dtype=row_dt, count=cnt)
+			rel = idx_sorted[pos0:pos1] - rs
+			fl_out[pos0:pos1] = arr['FLUX'][rel, ty0:ty1, tx0:tx1]
+			er_out[pos0:pos1] = arr['FLUX_ERR'][rel, ty0:ty1, tx0:tx1]
+			if want_scalars:
+				btjd[pos0:pos1] = arr['TIME'][rel]
+				qual[pos0:pos1] = arr['QUALITY'][rel]
+				if has_cad:
+					cad[pos0:pos1] = arr['CADENCENO'][rel]
+
+		with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(spans)))) as ex:
+			list(ex.map(_read_span, spans))
+	finally:
+		os.close(fd_os)
+	return fl_out, er_out, btjd, qual, cad
+
+
+def _pread_cut64_cadenceno(fp, data_off, row_dt, idx_sorted=None, n_rows=0, max_workers=16):
+	"""Fast `os.pread` of `CADENCENO` at `idx_sorted` (or all rows when `idx_sorted is None`)."""
+	off_cad = int(row_dt.fields['CADENCENO'][1])
+	dt_cad = row_dt.fields['CADENCENO'][0]
+	item_c = int(dt_cad.itemsize)
+	row_size = int(row_dt.itemsize)
+	if idx_sorted is None:
+		idx_sorted = np.arange(int(n_rows), dtype=np.int64)
+	out = np.empty(len(idx_sorted), dtype=np.int64)
+	spans = _coalesce_row_spans(idx_sorted, max_gap=8, max_span=64)
+	fd_os = os.open(fp, os.O_RDONLY)
+	try:
+		def _read_c(sp):
+			pos0, pos1, rs, re_ = sp
+			if (re_ - rs) == 1:
+				buf = os.pread(fd_os, item_c, data_off + rs * row_size + off_cad)
+				out[pos0] = int(np.frombuffer(buf, dtype=dt_cad, count=1)[0])
+			else:
+				cnt = re_ - rs
+				buf = os.pread(fd_os, cnt * row_size, data_off + rs * row_size)
+				arr = np.frombuffer(buf, dtype=row_dt, count=cnt)
+				out[pos0:pos1] = arr['CADENCENO'][idx_sorted[pos0:pos1] - rs]
+
+		with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(spans)))) as ex:
+			list(ex.map(_read_c, spans))
+	finally:
+		os.close(fd_os)
+	return out
 
 
 def _tile_bounds_from_h2(fp, crp1_full, crp2_full):
-	h1, h2, mm, n_rows = _open_cut64_headers_and_memmap(fp)
+	h1, h2, data_off, row_dt, n_rows = _open_cut64_headers_and_layout(fp)
 	nc_t = int(h2['NAXIS1'])
 	nr_t = int(h2['NAXIS2'])
 	crp1_c = float(h2['CRPIX1'])
@@ -645,12 +766,12 @@ def _tile_bounds_from_h2(fp, crp1_full, crp2_full):
 		raise RuntimeError(f'G1: Non-integer Cut64 CRPIX offset ({off_x}, {off_y}) in {fp}')
 	c0_t = int(round(off_x)) + 1
 	r0_t = int(round(off_y)) + 1
-	return (fp, c0_t, r0_t, nc_t, nr_t, h1, mm, n_rows)
+	return (fp, c0_t, r0_t, nc_t, nr_t, h1, data_off, row_dt, n_rows)
 
 
 def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60, max_hi=220):
 	"""Stitch exact 1-based FFI subcube `[row0-pad..row0+ny+pad-1, col0-pad..col0+nx+pad-1]`
-	from `Cut*of64/sector*_cut*_of64.fits` via direct grid-indexed `np.memmap` BINTABLE row reads (`G1`)."""
+	from `Cut*of64/sector*_cut*_of64.fits` via coalesced multi-threaded `os.pread` (`G1`)."""
 	wcs_p = os.path.join(sec_dir, 'wcs', 'ref', 'corrected.fits')
 	all_cuts = sorted(glob.glob(os.path.join(sec_dir, 'Cut*of64', '*_of64.fits')))
 	if (not os.path.isfile(wcs_p)) or len(all_cuts) == 0:
@@ -698,7 +819,7 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 				continue
 			checked.add(fp)
 			rec = _tile_bounds_from_h2(fp, crp1_full, crp2_full)
-			_, c0_t, r0_t, nc_t, nr_t, _, _, _ = rec
+			_, c0_t, r0_t, nc_t, nr_t, _, _, _, _ = rec
 			c1_t = c0_t + nc_t - 1
 			r1_t = r0_t + nr_t - 1
 			if c1_t >= req_c0 and c0_t <= req_c1 and r1_t >= req_r0 and r0_t <= req_r1:
@@ -720,12 +841,12 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 	rr_mid = int(row0_1based) + ny // 2
 	center_tile = overlapping[0]
 	for rec in overlapping:
-		_, c0_t, r0_t, nc_t, nr_t, _, _, _ = rec
+		_, c0_t, r0_t, nc_t, nr_t, _, _, _, _ = rec
 		if c0_t <= cc_mid <= (c0_t + nc_t - 1) and r0_t <= rr_mid <= (r0_t + nr_t - 1):
 			center_tile = rec
 			break
 
-	fp0, c0_0, r0_0, nc_0, nr_0, h1, mm0, n_rows0 = center_tile
+	fp0, c0_0, r0_0, nc_0, nr_0, h1, doff0, rdt0, n_rows0 = center_tile
 	px0 = int(np.clip(cc_mid - c0_0 - 3, 0, max(0, nc_0 - 6)))
 	py0 = int(np.clip(rr_mid - r0_0 - 3, 0, max(0, nr_0 - 6)))
 
@@ -737,12 +858,10 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 	else:
 		texp_s = float(h1.get('TIMEDEL', 0.0023148)) * 86400.0 * 0.80
 
-	# Coarse-to-fine row probe (`~1,000` strided rows instead of reading all `11,270` 0.56 MB rows!)
-	stride_p = max(1, n_rows0 // 1000)
+	# Coarse-to-fine parallel `os.pread` row probe (`~600` strided rows across 16 Lustre I/O threads)
+	stride_p = max(1, n_rows0 // 600)
 	idx_c = np.arange(0, n_rows0, stride_p, dtype=np.int64)
-	btjd_c = np.asarray(mm0['TIME'][idx_c], dtype=np.float64)
-	qual_c = np.asarray(mm0['QUALITY'][idx_c], dtype=np.int64)
-	sub_c = np.asarray(mm0['FLUX'][idx_c, py0:py0 + 6, px0:px0 + 6], dtype=np.float32)
+	btjd_c, qual_c, sub_c = _pread_cut64_probe(fp0, doff0, rdt0, idx_c, py0, py0 + 6, px0, px0 + 6)
 
 	ok_c = np.isfinite(btjd_c) & ((qual_c & 0b001011011111) == 0) & (np.sum(np.isfinite(sub_c) & (sub_c > 0), axis=(1, 2)) >= 16)
 	if int(np.sum(ok_c)) < 30:
@@ -760,7 +879,7 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 	pmax = float(np.max(sg_c))
 	swing = p98 - p20
 	n_elev_c = int(np.sum((sg_c - p20) > 160.0))
-	min_elev_c = 4 if stride_p > 1 else 16
+	min_elev_c = 3 if stride_p > 1 else 16
 	if swing < 140.0 or n_elev_c < min_elev_c:
 		return None, dict(
 			status='low_earthshine_swing',
@@ -772,7 +891,7 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 			n_coarse_elev=n_elev_c,
 		)
 
-	# Fine probe around elevated coarse windows + quiet sample
+	# Fine probe around elevated coarse windows + quiet sample (coalesced into contiguous multi-MB spans)
 	if stride_p > 1:
 		fine_rows = set()
 		for r_i, sv_i in zip(idx_c_ok[good_c], sg_c):
@@ -783,9 +902,7 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 		for r_i in idx_c_ok[good_c[q_order_c]]:
 			fine_rows.add(int(r_i))
 		idx_f = np.array(sorted(fine_rows), dtype=np.int64)
-		btjd_f = np.asarray(mm0['TIME'][idx_f], dtype=np.float64)
-		qual_f = np.asarray(mm0['QUALITY'][idx_f], dtype=np.int64)
-		sub_f = np.asarray(mm0['FLUX'][idx_f, py0:py0 + 6, px0:px0 + 6], dtype=np.float32)
+		btjd_f, qual_f, sub_f = _pread_cut64_probe(fp0, doff0, rdt0, idx_f, py0, py0 + 6, px0, px0 + 6)
 		ok_f = np.isfinite(btjd_f) & ((qual_f & 0b001011011111) == 0) & (np.sum(np.isfinite(sub_f) & (sub_f > 0), axis=(1, 2)) >= 16)
 		idx_v = idx_f[ok_f]
 		with warnings.catch_warnings():
@@ -806,17 +923,18 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 	nh_use = min(max_hi, len(ord_g) - nq_use)
 	keep = np.sort(np.unique(np.r_[idx_v[ord_g[:nq_use]], idx_v[ord_g[-nh_use:]]]))
 
-	has_cad0 = 'CADENCENO' in mm0.dtype.names
-	cad_keep = np.asarray(mm0['CADENCENO'][keep], dtype=np.int64) if has_cad0 else keep
-	btjd_keep = np.asarray(mm0['TIME'][keep], dtype=np.float64)
-	qual_keep = np.asarray(mm0['QUALITY'][keep], dtype=np.int64)
+	has_cad0 = 'CADENCENO' in rdt0.names
+	_, _, btjd_keep, qual_keep, cad_keep_opt = _pread_cut64_subcube(
+		fp0, doff0, rdt0, keep, 0, 1, 0, 1, want_scalars=True
+	)
+	cad_keep = cad_keep_opt if (has_cad0 and cad_keep_opt is not None) else keep
 
 	flux_p = np.full((len(keep), out_ny, out_nx), np.nan, dtype=np.float32)
 	err_p = np.ones((len(keep), out_ny, out_nx), dtype=np.float32)
 	filled = np.zeros((out_ny, out_nx), dtype=bool)
 	max_overlap_diff = 0.0
 
-	for fp, c0_t, r0_t, nc_t, nr_t, _, mm_t, n_rows_t in overlapping:
+	for fp, c0_t, r0_t, nc_t, nr_t, _, doff_t, rdt_t, n_rows_t in overlapping:
 		ic0 = max(req_c0, c0_t)
 		ic1 = min(req_c1, c0_t + nc_t - 1)
 		ir0 = max(req_r0, r0_t)
@@ -826,11 +944,11 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 		ox0, ox1 = ic0 - req_c0, ic1 - req_c0 + 1
 		oy0, oy1 = ir0 - req_r0, ir1 - req_r0 + 1
 
-		if has_cad0 and 'CADENCENO' in mm_t.dtype.names:
-			if n_rows_t == n_rows0 and np.array_equal(np.asarray(mm_t['CADENCENO'][keep], dtype=np.int64), cad_keep):
+		if has_cad0 and 'CADENCENO' in rdt_t.names:
+			if n_rows_t == n_rows0 and (fp == fp0 or np.array_equal(_pread_cut64_cadenceno(fp, doff_t, rdt_t, keep), cad_keep)):
 				idx_t = keep
 			else:
-				cad_t = np.asarray(mm_t['CADENCENO'], dtype=np.int64)
+				cad_t = _pread_cut64_cadenceno(fp, doff_t, rdt_t, None, n_rows=n_rows_t)
 				lut = {int(c): i for i, c in enumerate(cad_t)}
 				if not all(int(c) in lut for c in cad_keep):
 					raise RuntimeError(f'G1: Cadence mismatch stitching {fp}')
@@ -838,8 +956,13 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 		else:
 			idx_t = keep
 
-		fl_sub = np.asarray(mm_t['FLUX'][idx_t, ty0:ty1, tx0:tx1], dtype=np.float32)
-		er_sub = np.asarray(mm_t['FLUX_ERR'][idx_t, ty0:ty1, tx0:tx1], dtype=np.float32)
+		if np.all(np.diff(idx_t) >= 0):
+			fl_sub, er_sub, _, _, _ = _pread_cut64_subcube(fp, doff_t, rdt_t, idx_t, ty0, ty1, tx0, tx1)
+		else:
+			ord_i = np.argsort(idx_t)
+			fl_s, er_s, _, _, _ = _pread_cut64_subcube(fp, doff_t, rdt_t, idx_t[ord_i], ty0, ty1, tx0, tx1)
+			inv_i = np.argsort(ord_i)
+			fl_sub, er_sub = fl_s[inv_i], er_s[inv_i]
 
 		ov_strip = filled[oy0:oy1, ox0:ox1]
 		if np.any(ov_strip):
@@ -1096,10 +1219,15 @@ def build_target_gated_flat_ozstar(key, finfo, tessdata_dir, jobfs_dir, max_dono
 	return res
 
 
-def run_g1_modern_cut64_checks(tessdata_dir, flat_packs, n_jobs=8):
+def run_g1_modern_cut64_checks(tessdata_dir, flat_packs, n_jobs=8, partial_ckpt=None):
 	"""`G1`: Check modern `Sector >= 90` `Cut*of64` data on `Cam2-CCD4` (`s67_south`) and `Cam3-CCD2` (`s94_331`, `s94_326`)."""
 	g1_targets = ['s67_south', 's94_331', 's94_326']
 	checks = []
+	done_map = {}
+	if partial_ckpt and os.path.isfile(partial_ckpt):
+		with open(partial_ckpt, 'r') as fp_c:
+			for item in json.load(fp_c):
+				done_map[(item['field'], int(item['modern_sector']))] = item
 	for fkey in g1_targets:
 		finfo = TARGET_FIELDS[fkey]
 		t_sec = int(finfo['sector'])
@@ -1116,29 +1244,37 @@ def run_g1_modern_cut64_checks(tessdata_dir, flat_packs, n_jobs=8):
 				continue
 			if not glob.glob(os.path.join(sdir, 'Cut*of64', '*_of64.fits')):
 				continue
+			if (fkey, s_num) in done_map:
+				print(f"\n[G1] Loaded partial checkpoint for {fkey} Sector {s_num}", flush=True)
+				checks.append(done_map[(fkey, s_num)])
+				continue
+			t_g1 = time.perf_counter()
 			print(f"\n[G1] Probing {fkey} on Modern Cut64 Sector {s_num} Cam{cam}-CCD{ccd} (col0={c0}, row0={r0})", flush=True)
 			sub, p_info = load_cut64_subcube(sdir, c0, r0, ny, nx, pad=4)
 			rec = dict(field=fkey, modern_sector=s_num, camera=cam, ccd=ccd, probe=p_info)
 			if sub is None:
-				print(f"  -> Skipped ({p_info})", flush=True)
+				print(f"  -> Skipped in {time.perf_counter()-t_g1:.1f}s ({p_info})", flush=True)
 				checks.append(rec)
-				continue
-			gdf, wcs_sub = _load_donor_gaia_and_wcs(sdir, c0, r0, ny, nx, chip_key=(cam, ccd))
-			e_mod, prec_mod, d_diag = extract_single_donor_prnu_gated(
-				sub['flux_pad'], sub['err_pad'], sub['btjd'], sub['qual'],
-				sub['c0_pad'], sub['r0_pad'], sub['sy0'], sub['sx0'],
-				ny, nx, sub['texp_s'], c0, r0, gaia_df=gdf, wcs_sub=wcs_sub, n_jobs=min(8, n_jobs),
-			)
-			del sub, gdf, wcs_sub
-			gc.collect()
-			rec['donor_diag'] = d_diag
-			if e_mod is not None:
-				cmp_rep = compare_modern_vs_y34_flat(e_mod, prec_mod, flat_packs[fkey]['e_eb_lt4'], c0)
-				rec['vs_gated_eb_lt4'] = cmp_rep
-				print(f"  -> Donor diag: {d_diag}\n  -> vs Gated `<4 px` flat: {cmp_rep}", flush=True)
 			else:
-				print(f"  -> Extraction rejected/skipped: {d_diag}", flush=True)
-			checks.append(rec)
+				gdf, wcs_sub = _load_donor_gaia_and_wcs(sdir, c0, r0, ny, nx, chip_key=(cam, ccd))
+				e_mod, prec_mod, d_diag = extract_single_donor_prnu_gated(
+					sub['flux_pad'], sub['err_pad'], sub['btjd'], sub['qual'],
+					sub['c0_pad'], sub['r0_pad'], sub['sy0'], sub['sx0'],
+					ny, nx, sub['texp_s'], c0, r0, gaia_df=gdf, wcs_sub=wcs_sub, n_jobs=min(8, n_jobs),
+				)
+				del sub, gdf, wcs_sub
+				gc.collect()
+				rec['donor_diag'] = d_diag
+				if e_mod is not None:
+					cmp_rep = compare_modern_vs_y34_flat(e_mod, prec_mod, flat_packs[fkey]['e_eb_lt4'], c0)
+					rec['vs_gated_eb_lt4'] = cmp_rep
+					print(f"  -> ({time.perf_counter()-t_g1:.1f}s) Donor diag: {d_diag}\n  -> vs Gated `<4 px` flat: {cmp_rep}", flush=True)
+				else:
+					print(f"  -> ({time.perf_counter()-t_g1:.1f}s) Extraction rejected/skipped: {d_diag}", flush=True)
+				checks.append(rec)
+			if partial_ckpt:
+				with open(partial_ckpt, 'w') as fp_c:
+					json.dump(checks, fp_c, indent=2)
 	return checks
 
 
@@ -1364,12 +1500,13 @@ def run_ozstar_gated_rebuild():
 
 	print('\n=== STEP 2: `G1` Modern `Sector >= 90` `Cut*of64` Checks (`Cam2-CCD4`, `Cam3-CCD2`) ===', flush=True)
 	g1_ckpt = os.path.join(ckpt_dir, 'g1_modern_cut64_checks.json')
+	g1_partial = os.path.join(ckpt_dir, 'g1_partial_checks.json')
 	if os.path.isfile(g1_ckpt):
 		with open(g1_ckpt, 'r') as f1:
 			results['g1_modern_cut64_checks'] = json.load(f1)
 		print(f"Loaded G1 checkpoint {g1_ckpt}", flush=True)
 	else:
-		g1_checks = run_g1_modern_cut64_checks(tessdata, flat_packs, n_jobs=n_jobs)
+		g1_checks = run_g1_modern_cut64_checks(tessdata, flat_packs, n_jobs=n_jobs, partial_ckpt=g1_partial)
 		results['g1_modern_cut64_checks'] = g1_checks
 		with open(g1_ckpt, 'w') as f1:
 			json.dump(g1_checks, f1, indent=2)
