@@ -62,9 +62,10 @@ def main():
 			f"  ac=$(sacct -j {jid} --format=JobID,State,Elapsed,MaxRSS,TotalCPU -n -P 2>/dev/null | tr '\\n' ';'); "
 			f"  echo \"DONE|$ac\"; "
 			f"else "
+			f"  ss=$(sstat -j {jid}.batch --format=AveCPU,MaxRSS -n -P 2>/dev/null | head -n 1 || true); "
 			f"  nlines=$(wc -l < {remote_log} 2>/dev/null || echo 0); "
 			f"  last=$(tail -n 2 {remote_log} 2>/dev/null | tr '\\n' ' ' || true); "
-			f"  echo \"LIVE|$st|lines=$nlines|$last\"; "
+			f"  echo \"LIVE|$st|sstat=$ss|lines=$nlines|$last\"; "
 			f"fi"
 		)
 		rc, out, err = _ssh(cmd)

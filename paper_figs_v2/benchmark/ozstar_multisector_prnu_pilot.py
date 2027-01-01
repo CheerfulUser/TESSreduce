@@ -130,24 +130,71 @@ def zero_strap5_column_medians(e_2d, w_2d, col0_1based):
 # Strict TPF / Astrocut Cube Slicing & `K2` Verification
 # ---------------------------------------------------------------------------
 
+def _parse_pos_float(val):
+	if val is None or isinstance(val, (bool, fits.card.Undefined)):
+		return None
+	if isinstance(val, (int, float, np.integer, np.floating)):
+		fv = float(val)
+		return fv if (np.isfinite(fv) and fv > 0.0) else None
+	if isinstance(val, (str, bytes)):
+		sv = val.decode('ascii', errors='ignore').strip() if isinstance(val, bytes) else val.strip()
+		if not sv:
+			return None
+		try:
+			fv = float(sv)
+			return fv if (np.isfinite(fv) and fv > 0.0) else None
+		except ValueError:
+			return None
+	return None
+
+
+def _parse_pos_int(val):
+	fv = _parse_pos_float(val)
+	if fv is None:
+		return None
+	iv = int(round(fv))
+	return iv if iv > 0 else None
+
+
+def _resolve_cube_id(h0, tab2, col_names, keys, path_regex, cube_path):
+	for k in keys:
+		if k in h0:
+			iv = _parse_pos_int(h0[k])
+			if iv is not None:
+				return iv
+	for k in keys:
+		if k in col_names:
+			arr = np.asarray(tab2[k])
+			for item in arr[:min(16, len(arr))]:
+				iv = _parse_pos_int(item)
+				if iv is not None:
+					return iv
+	m = re.search(path_regex, str(cube_path), flags=re.IGNORECASE)
+	if m:
+		return int(m.group(1))
+	return 0
+
+
 def _read_crv_and_texp(hdul, label=''):
 	h0 = hdul[0].header
 	h1 = hdul[1].header
 	h2 = hdul[2].header if len(hdul) > 2 else h1
-	c0_v = h1.get('1CRV4P', h1.get('1CRV5P', h2.get('1CRV4P', h2.get('1CRV5P', None))))
-	r0_v = h1.get('2CRV4P', h1.get('2CRV5P', h2.get('2CRV4P', h2.get('2CRV5P', None))))
+	c0_v = _parse_pos_float(h1.get('1CRV4P', h1.get('1CRV5P', h2.get('1CRV4P', h2.get('1CRV5P', None)))))
+	r0_v = _parse_pos_float(h1.get('2CRV4P', h1.get('2CRV5P', h2.get('2CRV4P', h2.get('2CRV5P', None)))))
 	if c0_v is None or r0_v is None:
 		raise KeyError(f'K1: Missing 1CRV4P/2CRV4P in {label}')
-	if 'EXPOSURE' in h1 and h1['EXPOSURE'] is not None:
-		texp_s = float(h1['EXPOSURE']) * 86400.0
-	elif 'TIMEDEL' in h1 and h1['TIMEDEL'] is not None:
-		texp_s = float(h1['TIMEDEL']) * 86400.0 * 0.80
+	exp_d = _parse_pos_float(h1.get('EXPOSURE', None))
+	tdel_d = _parse_pos_float(h1.get('TIMEDEL', None))
+	if exp_d is not None:
+		texp_s = exp_d * 86400.0
+	elif tdel_d is not None:
+		texp_s = tdel_d * 86400.0 * 0.80
 	else:
 		raise KeyError(f'T3: Missing EXPOSURE keyword in {label}')
-	sec = int(h0.get('SECTOR', h1.get('SECTOR', 0)))
-	cam = int(h0.get('CAMERA', h1.get('CAMERA', 0)))
-	ccd = int(h0.get('CCD', h1.get('CCD', 0)))
-	return int(round(float(c0_v))), int(round(float(r0_v))), float(texp_s), sec, cam, ccd
+	sec = _parse_pos_int(h0.get('SECTOR', None)) or _parse_pos_int(h1.get('SECTOR', None)) or 0
+	cam = _parse_pos_int(h0.get('CAMERA', None)) or _parse_pos_int(h1.get('CAMERA', None)) or 0
+	ccd = _parse_pos_int(h0.get('CCD', None)) or _parse_pos_int(h1.get('CCD', None)) or 0
+	return int(round(c0_v)), int(round(r0_v)), float(texp_s), sec, cam, ccd
 
 
 def cut_bbox_from_ozstar_cube(cube_path, wcs_path, col0_1based, row0_1based, ny, nx, pad, jobfs_dir=None):
@@ -192,19 +239,28 @@ def cut_bbox_from_ozstar_cube(cube_path, wcs_path, col0_1based, row0_1based, ny,
 		qual = np.asarray(tab2[q_col], dtype=np.int64) if q_col is not None else np.zeros(len(btjd), dtype=np.int64)
 
 		texp_s = None
-		if 'EXPOSURE' in col_names:
-			ev = np.asarray(tab2['EXPOSURE'], dtype=np.float64)
-			ev = ev[np.isfinite(ev) & (ev > 0)]
+		for tcol in ('EXPOSURE', 'LIVETIME'):
+			if tcol in col_names:
+				ev = np.asarray(tab2[tcol], dtype=np.float64)
+				ev = ev[np.isfinite(ev) & (ev > 0.0)]
+				if ev.size > 0:
+					texp_s = float(np.median(ev)) * 86400.0
+					break
+		if texp_s is None and ('TELAPSE' in col_names and 'DEADC' in col_names):
+			ev = np.asarray(tab2['TELAPSE'], dtype=np.float64) * np.asarray(tab2['DEADC'], dtype=np.float64)
+			ev = ev[np.isfinite(ev) & (ev > 0.0)]
 			if ev.size > 0:
 				texp_s = float(np.median(ev)) * 86400.0
-		if texp_s is None and 'EXPOSURE' in h0 and h0['EXPOSURE'] is not None:
-			texp_s = float(h0['EXPOSURE']) * 86400.0
+		if texp_s is None:
+			exp_h0 = _parse_pos_float(h0.get('EXPOSURE', None))
+			if exp_h0 is not None:
+				texp_s = exp_h0 * 86400.0
 		if texp_s is None:
 			raise KeyError(f'T3: Missing EXPOSURE in {cube_path}')
 
-		sec = int(h0.get('SECTOR', 0))
-		cam = int(h0.get('CAMERA', h0.get('CAMNUM', 0)))
-		ccd = int(h0.get('CCD', h0.get('CCDNUM', 0)))
+		sec = _resolve_cube_id(h0, tab2, col_names, ('SECTOR',), r'sector[_]?(\d+)', cube_path)
+		cam = _resolve_cube_id(h0, tab2, col_names, ('CAMERA', 'CAMNUM'), r'cam[_]?(\d+)', cube_path)
+		ccd = _resolve_cube_id(h0, tab2, col_names, ('CCD', 'CCDNUM'), r'ccd[_]?(\d+)', cube_path)
 
 	c0_act = req_c0
 	r0_act = req_r0
@@ -301,8 +357,10 @@ def probe_donor_sky_swing(cube_path, wcs_path, col0_1based, row0_1based, ny, nx,
 	# Sky pointing center `(RA, Dec)` for `D3` pointing-disjoint split-half grouping
 	ra_c, dec_c = np.nan, np.nan
 	if os.path.isfile(wcs_path):
-		w_ccd = WCS(fits.getheader(wcs_path, 1))
-		ra_v, dec_v = w_ccd.all_pix2world(float(col0_1based - 1 + nx * 0.5), float(row0_1based - 1 + ny * 0.5), 0)
+		with warnings.catch_warnings():
+			warnings.simplefilter('ignore')
+			w_ccd = WCS(fits.getheader(wcs_path, 1))
+			ra_v, dec_v = w_ccd.all_pix2world(float(col0_1based - 1 + nx * 0.5), float(row0_1based - 1 + ny * 0.5), 0)
 		ra_c, dec_c = float(ra_v), float(dec_v)
 	return dict(
 		status='ok',
@@ -436,54 +494,81 @@ def extract_single_donor_prnu(
 	ys_s, xs_s = np.where(sky_donor)
 	use_3p = (np.std(dx_hi) > 0.015) and (np.std(dy_hi) > 0.015) and (len(hi_idx) >= 18)
 
-	for y0, x0 in zip(ys_s, xs_s):
-		m_p = ok_hi[:, y0, x0]
-		if int(np.sum(m_p)) < 12:
-			continue
-		yv = D_hi[m_p, y0, x0]
-		dv = den_hi[m_p, y0, x0]
-		vv = var_hi[m_p, y0, x0]
-		wb = 1.0 / np.maximum(vv, 1e-6)
-		if use_3p:
-			X = np.column_stack([dv, dx_hi[m_p], dy_hi[m_p]])
-			beta = np.zeros(3, dtype=np.float64)
-			cov00 = np.inf
-			for _ in range(4):
-				res = yv - X @ beta
-				tw = _tukey_weights(res / np.sqrt(np.maximum(vv, 1e-6)), c=4.685)
-				w = wb * tw
-				if np.sum(w > 0) < 8:
-					cov00 = np.inf
-					break
-				XtW = X.T * w[None, :]
-				M = XtW @ X
-				# Tiny ridge ONLY on shift nuisance params `(1, 2)`, zero ridge on `e` `(0)`
-				M[1, 1] += 1e-3
-				M[2, 2] += 1e-3
-				try:
-					Minv = np.linalg.inv(M)
-					beta = Minv @ (XtW @ yv)
-					cov00 = float(Minv[0, 0])
-				except np.linalg.LinAlgError:
-					cov00 = np.inf
-					break
-			if np.isfinite(cov00) and cov00 > 1e-16 and abs(beta[0]) < 0.04:
-				e_map[y0, x0] = float(beta[0])
-				prec_map[y0, x0] = 1.0 / cov00
-		else:
-			eh = 0.0
-			den_s = 0.0
-			for _ in range(4):
-				res = yv - eh * dv
-				tw = _tukey_weights(res / np.sqrt(np.maximum(vv, 1e-6)), c=4.685)
-				w = wb * tw
-				den_s = float(np.sum(w * dv * dv))
-				if den_s <= 1e-6:
-					break
-				eh = float(np.sum(w * dv * yv)) / den_s
-			if den_s > 1e-6 and abs(eh) < 0.04:
-				e_map[y0, x0] = eh
-				prec_map[y0, x0] = den_s
+	if len(ys_s) > 0:
+		m_all = ok_hi[:, ys_s, xs_s].T  # (N_sky, T_hi)
+		n_valid_pix = np.sum(m_all, axis=1)
+		keep_p = n_valid_pix >= 12
+		if np.any(keep_p):
+			ys_k = ys_s[keep_p]
+			xs_k = xs_s[keep_p]
+			mp = m_all[keep_p]  # (N_k, T_hi)
+			yv = np.where(mp, D_hi[:, ys_k, xs_k].T, 0.0)
+			dv = np.where(mp, den_hi[:, ys_k, xs_k].T, 0.0)
+			vv = np.where(mp, np.maximum(var_hi[:, ys_k, xs_k].T, 1e-6), 1.0)
+			inv_sig = np.where(mp, 1.0 / np.sqrt(vv), 0.0)
+			wb = np.where(mp, 1.0 / vv, 0.0)
+			n_k, n_t_hi = yv.shape
+
+			if use_3p:
+				X = np.empty((n_k, n_t_hi, 3), dtype=np.float64)
+				X[:, :, 0] = dv
+				X[:, :, 1] = np.where(mp, dx_hi[None, :], 0.0)
+				X[:, :, 2] = np.where(mp, dy_hi[None, :], 0.0)
+				beta = np.zeros((n_k, 3), dtype=np.float64)
+				cov00 = np.full(n_k, np.inf, dtype=np.float64)
+				alive = np.ones(n_k, dtype=bool)
+				eye_ridge = np.diag([0.0, 1e-3, 1e-3])[None, :, :]
+				for _ in range(4):
+					pred = np.einsum('nti,ni->nt', X, beta)
+					res_z = (yv - pred) * inv_sig
+					u2 = (res_z / 4.685) ** 2
+					tw = np.where(mp & (u2 < 1.0), (1.0 - u2) ** 2, 0.0)
+					w = wb * tw
+					act_n = np.sum(w > 0.0, axis=1) >= 8
+					alive &= act_n
+					if not np.any(alive):
+						break
+					XtW = X[alive] * w[alive, :, None]
+					M = np.matmul(XtW.transpose(0, 2, 1), X[alive]) + eye_ridge
+					rhs = np.einsum('nti,nt->ni', XtW, yv[alive])
+					try:
+						Minv = np.linalg.inv(M)
+						beta_a = np.einsum('nij,nj->ni', Minv, rhs)
+						c00_a = Minv[:, 0, 0]
+					except np.linalg.LinAlgError:
+						# Per-pixel fallback only if a single matrix in the batch is singular
+						al_idx = np.flatnonzero(alive)
+						beta_a = np.zeros((len(al_idx), 3), dtype=np.float64)
+						c00_a = np.full(len(al_idx), np.inf, dtype=np.float64)
+						for ii in range(len(al_idx)):
+							try:
+								mi = np.linalg.inv(M[ii])
+								beta_a[ii] = mi @ rhs[ii]
+								c00_a[ii] = float(mi[0, 0])
+							except np.linalg.LinAlgError:
+								alive[al_idx[ii]] = False
+					beta[alive] = beta_a
+					cov00[alive] = c00_a
+				good_b = alive & np.isfinite(cov00) & (cov00 > 1e-16) & (np.abs(beta[:, 0]) < 0.04)
+				if np.any(good_b):
+					e_map[ys_k[good_b], xs_k[good_b]] = beta[good_b, 0]
+					prec_map[ys_k[good_b], xs_k[good_b]] = 1.0 / cov00[good_b]
+			else:
+				eh = np.zeros(n_k, dtype=np.float64)
+				den_s = np.zeros(n_k, dtype=np.float64)
+				alive = np.ones(n_k, dtype=bool)
+				for _ in range(4):
+					res_z = (yv - eh[:, None] * dv) * inv_sig
+					u2 = (res_z / 4.685) ** 2
+					tw = np.where(mp & (u2 < 1.0), (1.0 - u2) ** 2, 0.0)
+					w = wb * tw
+					den_s = np.sum(w * dv * dv, axis=1)
+					alive &= (den_s > 1e-6)
+					eh = np.where(alive, np.sum(w * dv * yv, axis=1) / np.maximum(den_s, 1e-12), 0.0)
+				good_b = alive & (den_s > 1e-6) & (np.abs(eh) < 0.04)
+				if np.any(good_b):
+					e_map[ys_k[good_b], xs_k[good_b]] = eh[good_b]
+					prec_map[ys_k[good_b], xs_k[good_b]] = den_s[good_b]
 
 	if int(np.sum(prec_map > 0)) < 250:
 		return None, None, dict(status='too_few_fitted_sky_pixels', n_pix=int(np.sum(prec_map > 0)))
@@ -987,34 +1072,61 @@ def _eval_end_to_end_q5(fd, dc_base, e_eb, n_jobs=8):
 # OzSTAR Multi-Sector Extraction Driver & Local Self-Test
 # ---------------------------------------------------------------------------
 
-def _load_donor_gaia_and_wcs(sec_dir, col0_1based, row0_1based, ny, nx):
+_CHIP_CAT_WCS_CACHE = {'chip_key': None, 'sectors': {}}
+
+
+def _load_donor_gaia_and_wcs(sec_dir, col0_1based, row0_1based, ny, nx, chip_key=None):
 	wcs_p = os.path.join(sec_dir, 'wcs', 'ref', 'corrected.fits')
 	cat_p = os.path.join(sec_dir, 'ccd_gaia_cat.csv')
 	if not (os.path.isfile(wcs_p) and os.path.isfile(cat_p)):
 		return None, None
-	wcs_ccd = WCS(fits.getheader(wcs_p, 1))
-	# Pre-filter Gaia stars within ~0.9 deg of cutout center before all_world2pix (DATA_PRODUCTS Rule 1)
-	ra_c, dec_c = wcs_ccd.all_pix2world(float(col0_1based - 1 + nx * 0.5), float(row0_1based - 1 + ny * 0.5), 0)
-	df = pd.read_csv(cat_p)
-	ra_col = 'ra' if 'ra' in df.columns else 'RA_ICRS'
-	dec_col = 'dec' if 'dec' in df.columns else 'DE_ICRS'
-	dra = (df[ra_col].to_numpy(dtype=np.float64) - float(ra_c)) * np.cos(np.radians(float(dec_c)))
-	ddec = df[dec_col].to_numpy(dtype=np.float64) - float(dec_c)
+
+	if chip_key is not None and _CHIP_CAT_WCS_CACHE['chip_key'] != chip_key:
+		_CHIP_CAT_WCS_CACHE['chip_key'] = chip_key
+		_CHIP_CAT_WCS_CACHE['sectors'].clear()
+
+	cached = _CHIP_CAT_WCS_CACHE['sectors'].get(sec_dir)
+	if cached is None:
+		with warnings.catch_warnings():
+			warnings.simplefilter('ignore')
+			wcs_ccd = WCS(fits.getheader(wcs_p, 1))
+		wanted = {'Source', 'ra', 'dec', 'RA_ICRS', 'DE_ICRS', 'Gmag', 'BPmag', 'RPmag', 'mag'}
+		df_full = pd.read_csv(cat_p, usecols=lambda c: c in wanted)
+		if 'RA_ICRS' in df_full.columns and 'ra' not in df_full.columns:
+			df_full = df_full.rename(columns={'RA_ICRS': 'ra', 'DE_ICRS': 'dec'})
+		if 'mag' not in df_full.columns:
+			if 'Gmag' in df_full.columns:
+				df_full['mag'] = df_full['Gmag']
+			elif 'RPmag' in df_full.columns:
+				df_full['mag'] = df_full['RPmag'] + 0.3561
+		cached = (df_full, wcs_ccd)
+		if chip_key is not None and len(_CHIP_CAT_WCS_CACHE['sectors']) < 14:
+			_CHIP_CAT_WCS_CACHE['sectors'][sec_dir] = cached
+
+	df_full, wcs_ccd = cached
+	# Pre-filter Gaia stars within ~0.85 deg of cutout center before all_world2pix (DATA_PRODUCTS Rule 1)
+	with warnings.catch_warnings():
+		warnings.simplefilter('ignore')
+		ra_c, dec_c = wcs_ccd.all_pix2world(float(col0_1based - 1 + nx * 0.5), float(row0_1based - 1 + ny * 0.5), 0)
+	dra = (df_full['ra'].to_numpy(dtype=np.float64) - float(ra_c)) * np.cos(np.radians(float(dec_c)))
+	ddec = df_full['dec'].to_numpy(dtype=np.float64) - float(dec_c)
 	near = (dra * dra + ddec * ddec) < (0.85 ** 2)
-	df = df.loc[near].copy()
-	if len(df) == 0:
+	if not np.any(near):
 		return None, None
-	x_ccd, y_ccd = wcs_ccd.all_world2pix(df[ra_col].to_numpy(), df[dec_col].to_numpy(), 0, quiet=True)
+	df = df_full.loc[near].copy()
+	with warnings.catch_warnings():
+		warnings.simplefilter('ignore')
+		x_ccd, y_ccd = wcs_ccd.all_world2pix(df['ra'].to_numpy(), df['dec'].to_numpy(), 0, quiet=True)
 	x_sub = x_ccd - float(col0_1based - 1)
 	y_sub = y_ccd - float(row0_1based - 1)
-	in_box = (x_sub >= -12.0) & (x_sub <= nx + 12.0) & (y_sub >= -12.0) & (y_sub <= ny + 12.0)
-	df = df.loc[in_box].copy()
-	if len(df) == 0:
+	in_box = np.isfinite(x_sub) & np.isfinite(y_sub) & (x_sub >= -12.0) & (x_sub <= nx + 12.0) & (y_sub >= -12.0) & (y_sub <= ny + 12.0)
+	if not np.any(in_box):
 		return None, None
-	if ra_col != 'ra':
-		df['ra'] = df[ra_col]
-		df['dec'] = df[dec_col]
-	# Shift WCS CRPIX so `wcs_sub.all_world2pix(ra, dec, 0)` maps directly onto 0-based `90 x 90` subarray
+	df = df.loc[in_box].copy()
+	# Populate exact full-CCD SIP-projected subarray pixel positions `(x, y)` directly so downstream
+	# `build_spline_static_weights` and `Big_sat` never evaluate SIP polynomials around a shifted CRPIX.
+	df['x'] = x_sub[in_box]
+	df['y'] = y_sub[in_box]
 	wcs_sub = wcs_ccd.deepcopy()
 	wcs_sub.wcs.crpix[0] -= float(col0_1based - 1)
 	wcs_sub.wcs.crpix[1] -= float(row0_1based - 1)
@@ -1060,7 +1172,7 @@ def build_target_multisector_flat_ozstar(key, finfo, tessdata_dir, jobfs_dir, ma
 	for p in picked:
 		d_sec = p['sector']
 		cut_d = cut_bbox_from_ozstar_cube(p['cube_path'], p['wcs_path'], c0, r0, ny, nx, pad=4, jobfs_dir=jobfs_dir)
-		gdf, wcs_sub = _load_donor_gaia_and_wcs(p['sec_dir'], c0, r0, ny, nx)
+		gdf, wcs_sub = _load_donor_gaia_and_wcs(p['sec_dir'], c0, r0, ny, nx, chip_key=(cam, ccd))
 		e_map, prec_map, diag = extract_single_donor_prnu(
 			cut_d['flux_pad'], cut_d['err_pad'], cut_d['btjd'], cut_d['qual'],
 			cut_d['c0_pad'], cut_d['r0_pad'], cut_d['sy0'], cut_d['sx0'],
@@ -1133,8 +1245,37 @@ def run_local_selftest():
 	lag_d = _lag_scan_against_target_stage1(fd, st['e_eb_2band'], n_jobs=4)
 	print(f"[LOCAL SELFTEST] S051->S67_South single-donor: diag={diag}\n  lag_scan={lag_d} ({time.perf_counter()-t0:.1f}s)", flush=True)
 	assert lag_d['best_lag'] == 'dy+0_dx+0' and lag_d['r_00'] > 0.65, f"Unexpected lag scan: {lag_d}"
+	# Verify OzSTAR `cube.fits` empty-SECTOR (`SECTOR  =  / Observing sector`) header parsing & 4D section slicing
+	import shutil
+	mock_root = os.path.join(bkg_dir, '_mock_ozstar_selftest')
+	mock_dir = os.path.join(mock_root, 'Sector45', 'Cam3', 'Ccd2')
+	os.makedirs(mock_dir, exist_ok=True)
+	mock_cube = os.path.join(mock_dir, 'sector45_cam3_ccd2_cube.fits')
+	try:
+		phdu = fits.PrimaryHDU()
+		phdu.header['CAMERA'] = 3
+		phdu.header['CCD'] = 2
+		phdu.header.append(fits.Card.fromstring('SECTOR  =                      / Observing sector'))
+		arr4d = np.ones((16, 20, 5, 2), dtype=np.float32)
+		arr4d[4:10, 6:12, :, 0] = 123.5
+		ihdu = fits.ImageHDU(data=arr4d)
+		cols = [
+			fits.Column(name='TSTART', format='D', array=np.linspace(2525.0, 2525.4, 5)),
+			fits.Column(name='TSTOP', format='D', array=np.linspace(2525.005, 2525.405, 5)),
+			fits.Column(name='EXPOSURE', format='D', array=np.full(5, 0.0055)),
+			fits.Column(name='DQUALITY', format='J', array=np.zeros(5, dtype=np.int32)),
+		]
+		thdu = fits.BinTableHDU.from_columns(cols)
+		fits.HDUList([phdu, ihdu, thdu]).writeto(mock_cube, overwrite=True)
+		mc = cut_bbox_from_ozstar_cube(mock_cube, '', col0_1based=7, row0_1based=5, ny=6, nx=6, pad=1)
+		assert mc['sector'] == 45 and mc['camera'] == 3 and mc['ccd'] == 2, f"Bad mock cube ids: {mc}"
+		sub_mc = mc['flux_pad'][:, mc['sy0']:mc['sy0'] + 6, mc['sx0']:mc['sx0'] + 6]
+		assert np.allclose(sub_mc, 123.5), f"Mock slice mismatch: {sub_mc.mean()}"
+	finally:
+		shutil.rmtree(mock_root, ignore_errors=True)
+
 	_ = json.dumps(dict(diag=diag, eb=st['eb_diag'], lag=lag_d))
-	print("[LOCAL SELFTEST PASS (JSON serialization verified)]", flush=True)
+	print("[LOCAL SELFTEST PASS (mock cube Undefined-header + JSON serialization verified)]", flush=True)
 
 
 def run_ozstar_pilot():
@@ -1150,7 +1291,8 @@ def run_ozstar_pilot():
 	k2_rep = verify_k2_coordinate_equivalence(tessdata, jobfs)
 
 	# Build leave-target-sector-out multi-sector EB flats for all 9 benchmark/video fields
-	target_keys = ['s67_south', 's94_331', 's94_326', 's43_ecl', 's20_c12', 'sn2020fqv', 'ftl', 'sn2020ghq', 'sn2020yzo']
+	# Ordered so footprints sharing `(camera, ccd)` run consecutively (`Cam3-CCD2`, `Cam1-CCD3`).
+	target_keys = ['s67_south', 's94_331', 's94_326', 's43_ecl', 'sn2020fqv', 'ftl', 's20_c12', 'sn2020ghq', 'sn2020yzo']
 	maps_npz = {}
 	results = {'k2_verification': k2_rep, 'fields': {}}
 
