@@ -26,7 +26,8 @@ Implements all six Claude Fable audit requirements (`K1-K5`, `S1-S2`, `T1-T3`, `
 Supports `--local-selftest` on cached `t0_cache/` TPFs before cluster submission.
 """
 import argparse
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
+import gc
 import glob
 import json
 import os
@@ -261,6 +262,8 @@ def cut_bbox_from_ozstar_cube(cube_path, wcs_path, col0_1based, row0_1based, ny,
 		sec = _resolve_cube_id(h0, tab2, col_names, ('SECTOR',), r'sector[_]?(\d+)', cube_path)
 		cam = _resolve_cube_id(h0, tab2, col_names, ('CAMERA', 'CAMNUM'), r'cam[_]?(\d+)', cube_path)
 		ccd = _resolve_cube_id(h0, tab2, col_names, ('CCD', 'CCDNUM'), r'ccd[_]?(\d+)', cube_path)
+		del raw_4d, sec_data, tab2
+	gc.collect()
 
 	c0_act = req_c0
 	r0_act = req_r0
@@ -335,18 +338,21 @@ def verify_k2_coordinate_equivalence(tessdata_dir, jobfs_dir):
 # Donor Sky Probe Ranking (`K5`) & Single-Donor 3-Param PRNU Extraction
 # ---------------------------------------------------------------------------
 
-def probe_donor_sky_swing(cube_path, wcs_path, col0_1based, row0_1based, ny, nx, jobfs_dir):
+def probe_donor_sky_swing(cube_path, wcs_path, col0_1based, row0_1based, ny, nx, jobfs_dir, compute_radec=True):
 	"""Fast `6 x 6` pixel raw-cube probe returning unfiltered Earthshine sky swing `p98 - p20` (`e-/s`)."""
 	cp_c = int(col0_1based) + nx // 2 - 3
 	rp_c = int(row0_1based) + ny // 2 - 3
 	d = cut_bbox_from_ozstar_cube(cube_path, wcs_path, cp_c, rp_c, 6, 6, pad=0, jobfs_dir=jobfs_dir)
 	sub = np.asarray(d['flux_pad'][:, d['sy0']:d['sy0'] + 6, d['sx0']:d['sx0'] + 6], dtype=np.float64)
 	ok_f = np.isfinite(d['btjd']) & ((d['qual'] & 0b001011011111) == 0) & (np.sum(np.isfinite(sub) & (sub > 0), axis=(1, 2)) >= 20)
+	texp_s = d['texp_s']
+	del d
 	if int(np.sum(ok_f)) < 40:
 		return dict(status='too_few_frames', sky_swing=0.0)
 	with warnings.catch_warnings():
 		warnings.simplefilter('ignore', RuntimeWarning)
 		s1d = np.nanmedian(sub[ok_f], axis=(1, 2))
+	del sub
 	s1d = s1d[np.isfinite(s1d) & (s1d > 0.0) & (s1d < 7.5e4)]
 	if len(s1d) < 40:
 		return dict(status='no_valid_sky', sky_swing=0.0)
@@ -354,9 +360,8 @@ def probe_donor_sky_swing(cube_path, wcs_path, col0_1based, row0_1based, ny, nx,
 	p98 = float(np.percentile(s1d, 98.0))
 	pmax = float(np.max(s1d))
 	n_elev = int(np.sum((s1d - p20) > 200.0))
-	# Sky pointing center `(RA, Dec)` for `D3` pointing-disjoint split-half grouping
 	ra_c, dec_c = np.nan, np.nan
-	if os.path.isfile(wcs_path):
+	if compute_radec and os.path.isfile(wcs_path):
 		with warnings.catch_warnings():
 			warnings.simplefilter('ignore')
 			w_ccd = WCS(fits.getheader(wcs_path, 1))
@@ -365,14 +370,14 @@ def probe_donor_sky_swing(cube_path, wcs_path, col0_1based, row0_1based, ny, nx,
 	return dict(
 		status='ok',
 		n_frames=int(len(s1d)),
-		texp_s=round(d['texp_s'], 2),
+		texp_s=round(texp_s, 2),
 		sky_p20=round(p20, 1),
 		sky_p98=round(p98, 1),
 		sky_max=round(pmax, 1),
 		sky_swing=round(p98 - p20, 1),
 		n_elev_gt200=n_elev,
-		ra_deg=round(ra_c, 4),
-		dec_deg=round(dec_c, 4),
+		ra_deg=round(ra_c, 4) if np.isfinite(ra_c) else np.nan,
+		dec_deg=round(dec_c, 4) if np.isfinite(dec_c) else np.nan,
 	)
 
 
@@ -1084,49 +1089,65 @@ def _load_donor_gaia_and_wcs(sec_dir, col0_1based, row0_1based, ny, nx, chip_key
 	if chip_key is not None and _CHIP_CAT_WCS_CACHE['chip_key'] != chip_key:
 		_CHIP_CAT_WCS_CACHE['chip_key'] = chip_key
 		_CHIP_CAT_WCS_CACHE['sectors'].clear()
+		gc.collect()
 
 	cached = _CHIP_CAT_WCS_CACHE['sectors'].get(sec_dir)
 	if cached is None:
 		with warnings.catch_warnings():
 			warnings.simplefilter('ignore')
 			wcs_ccd = WCS(fits.getheader(wcs_p, 1))
-		wanted = {'Source', 'ra', 'dec', 'RA_ICRS', 'DE_ICRS', 'Gmag', 'BPmag', 'RPmag', 'mag'}
-		df_full = pd.read_csv(cat_p, usecols=lambda c: c in wanted)
-		if 'RA_ICRS' in df_full.columns and 'ra' not in df_full.columns:
-			df_full = df_full.rename(columns={'RA_ICRS': 'ra', 'DE_ICRS': 'dec'})
-		if 'mag' not in df_full.columns:
-			if 'Gmag' in df_full.columns:
-				df_full['mag'] = df_full['Gmag']
-			elif 'RPmag' in df_full.columns:
-				df_full['mag'] = df_full['RPmag'] + 0.3561
-		cached = (df_full, wcs_ccd)
-		if chip_key is not None and len(_CHIP_CAT_WCS_CACHE['sectors']) < 14:
+		wanted = {'ra', 'dec', 'RA_ICRS', 'DE_ICRS', 'Gmag', 'RPmag', 'mag'}
+		df_raw = pd.read_csv(cat_p, usecols=lambda c: c in wanted)
+		ra_col = 'ra' if 'ra' in df_raw.columns else 'RA_ICRS'
+		dec_col = 'dec' if 'dec' in df_raw.columns else 'DE_ICRS'
+		ra_arr = np.ascontiguousarray(df_raw[ra_col].to_numpy(dtype=np.float64))
+		dec_arr = np.ascontiguousarray(df_raw[dec_col].to_numpy(dtype=np.float64))
+		if 'mag' in df_raw.columns:
+			mag_arr = np.ascontiguousarray(df_raw['mag'].to_numpy(dtype=np.float32))
+		elif 'Gmag' in df_raw.columns:
+			mag_arr = np.ascontiguousarray(df_raw['Gmag'].to_numpy(dtype=np.float32))
+		else:
+			mag_arr = np.ascontiguousarray(df_raw['RPmag'].to_numpy(dtype=np.float32) + np.float32(0.3561))
+		del df_raw
+		gc.collect()
+		cached = (ra_arr, dec_arr, mag_arr, wcs_ccd)
+		if chip_key is not None and len(_CHIP_CAT_WCS_CACHE['sectors']) < 10:
 			_CHIP_CAT_WCS_CACHE['sectors'][sec_dir] = cached
 
-	df_full, wcs_ccd = cached
+	ra_arr, dec_arr, mag_arr, wcs_ccd = cached
 	# Pre-filter Gaia stars within ~0.85 deg of cutout center before all_world2pix (DATA_PRODUCTS Rule 1)
 	with warnings.catch_warnings():
 		warnings.simplefilter('ignore')
 		ra_c, dec_c = wcs_ccd.all_pix2world(float(col0_1based - 1 + nx * 0.5), float(row0_1based - 1 + ny * 0.5), 0)
-	dra = (df_full['ra'].to_numpy(dtype=np.float64) - float(ra_c)) * np.cos(np.radians(float(dec_c)))
-	ddec = df_full['dec'].to_numpy(dtype=np.float64) - float(dec_c)
-	near = (dra * dra + ddec * ddec) < (0.85 ** 2)
-	if not np.any(near):
+	dra = (ra_arr - float(ra_c)) * np.cos(np.radians(float(dec_c)))
+	ddec = dec_arr - float(dec_c)
+	near = np.flatnonzero((dra * dra + ddec * ddec) < (0.85 ** 2))
+	if near.size == 0:
 		return None, None
-	df = df_full.loc[near].copy()
+	ra_n = ra_arr[near]
+	dec_n = dec_arr[near]
+	mag_n = mag_arr[near].astype(np.float64)
 	with warnings.catch_warnings():
 		warnings.simplefilter('ignore')
-		x_ccd, y_ccd = wcs_ccd.all_world2pix(df['ra'].to_numpy(), df['dec'].to_numpy(), 0, quiet=True)
+		x_ccd, y_ccd = wcs_ccd.all_world2pix(ra_n, dec_n, 0, quiet=True)
 	x_sub = x_ccd - float(col0_1based - 1)
 	y_sub = y_ccd - float(row0_1based - 1)
 	in_box = np.isfinite(x_sub) & np.isfinite(y_sub) & (x_sub >= -12.0) & (x_sub <= nx + 12.0) & (y_sub >= -12.0) & (y_sub <= ny + 12.0)
 	if not np.any(in_box):
 		return None, None
-	df = df.loc[in_box].copy()
 	# Populate exact full-CCD SIP-projected subarray pixel positions `(x, y)` directly so downstream
 	# `build_spline_static_weights` and `Big_sat` never evaluate SIP polynomials around a shifted CRPIX.
-	df['x'] = x_sub[in_box]
-	df['y'] = y_sub[in_box]
+	df = pd.DataFrame({
+		'Source': near[in_box].astype(np.int64),
+		'ra': ra_n[in_box],
+		'dec': dec_n[in_box],
+		'Gmag': mag_n[in_box],
+		'RPmag': mag_n[in_box],
+		'BPmag': mag_n[in_box],
+		'mag': mag_n[in_box],
+		'x': x_sub[in_box],
+		'y': y_sub[in_box],
+	})
 	wcs_sub = wcs_ccd.deepcopy()
 	wcs_sub.wcs.crpix[0] -= float(col0_1based - 1)
 	wcs_sub.wcs.crpix[1] -= float(row0_1based - 1)
@@ -1141,9 +1162,9 @@ def build_target_multisector_flat_ozstar(key, finfo, tessdata_dir, jobfs_dir, ma
 	r0 = int(finfo['row0_1based'])
 	ny, nx = int(finfo['ny']), int(finfo['nx'])
 
-	# Discover all raw-cube donor sectors `S != t_sec` on `(cam, ccd)`
+	# Discover all raw-cube donor sectors `S != t_sec` on `(cam, ccd)` using 4 I/O probe threads
 	cube_glob = sorted(glob.glob(os.path.join(tessdata_dir, 'Sector*', f'Cam{cam}', f'Ccd{ccd}', f'sector*_cam{cam}_ccd{ccd}_cube.fits')))
-	probes = []
+	cand_specs = []
 	for cp in cube_glob:
 		m = re.search(r'Sector(\d+)', cp)
 		if not m:
@@ -1153,9 +1174,27 @@ def build_target_multisector_flat_ozstar(key, finfo, tessdata_dir, jobfs_dir, ma
 			continue
 		sec_dir = os.path.dirname(cp)
 		wcs_p = os.path.join(sec_dir, 'wcs', 'ref', 'corrected.fits')
-		pr = probe_donor_sky_swing(cp, wcs_p, c0, r0, ny, nx, jobfs_dir)
+		cand_specs.append((d_sec, cp, sec_dir, wcs_p))
+
+	def _probe_one(spec):
+		d_sec, cp, sec_dir, wcs_p = spec
+		pr = probe_donor_sky_swing(cp, wcs_p, c0, r0, ny, nx, jobfs_dir, compute_radec=False)
 		pr.update(sector=d_sec, cube_path=cp, sec_dir=sec_dir, wcs_path=wcs_p)
+		return pr
+
+	with ThreadPoolExecutor(max_workers=min(4, max(1, len(cand_specs)))) as ex:
+		raw_probes = list(ex.map(_probe_one, cand_specs))
+
+	probes = []
+	for pr in raw_probes:
 		if pr.get('status') == 'ok' and pr['sky_swing'] >= 140.0 and pr['n_elev_gt200'] >= 12:
+			if os.path.isfile(pr['wcs_path']):
+				with warnings.catch_warnings():
+					warnings.simplefilter('ignore')
+					w_ccd = WCS(fits.getheader(pr['wcs_path'], 1))
+					ra_v, dec_v = w_ccd.all_pix2world(float(c0 - 1 + nx * 0.5), float(r0 - 1 + ny * 0.5), 0)
+				pr['ra_deg'] = round(float(ra_v), 4)
+				pr['dec_deg'] = round(float(dec_v), 4)
 			probes.append(pr)
 
 	probes.sort(key=lambda d: (d['sky_swing'], d['n_elev_gt200']), reverse=True)
@@ -1178,6 +1217,8 @@ def build_target_multisector_flat_ozstar(key, finfo, tessdata_dir, jobfs_dir, ma
 			cut_d['c0_pad'], cut_d['r0_pad'], cut_d['sy0'], cut_d['sx0'],
 			ny, nx, cut_d['texp_s'], c0, r0, gaia_df=gdf, wcs_sub=wcs_sub, n_jobs=n_jobs,
 		)
+		del cut_d, gdf, wcs_sub
+		gc.collect()
 		diag['sector'] = d_sec
 		diag['probe_sky_swing'] = p['sky_swing']
 		donor_diags.append(diag)
@@ -1297,10 +1338,34 @@ def run_ozstar_pilot():
 	results = {'k2_verification': k2_rep, 'fields': {}}
 
 	print('\n=== STEP 1-3: Multi-Sector Donor Extraction & Split-Half 2-Band EB Flats ===', flush=True)
+	ckpt_dir = os.path.join(bench_out, 'per_field_ckpt')
+	os.makedirs(ckpt_dir, exist_ok=True)
 	flat_packs = {}
 	for key in target_keys:
 		finfo = TARGET_FIELDS[key]
-		pack = build_target_multisector_flat_ozstar(key, finfo, tessdata, jobfs, max_donors=10, n_jobs=n_jobs)
+		ckpt_npz = os.path.join(ckpt_dir, f'{key}_flat.npz')
+		ckpt_json = os.path.join(ckpt_dir, f'{key}_meta.json')
+		if os.path.isfile(ckpt_npz) and os.path.isfile(ckpt_json):
+			with np.load(ckpt_npz) as zc, open(ckpt_json, 'r') as fjc:
+				meta_c = json.load(fjc)
+				pack = dict(
+					e_eb_2band=np.asarray(zc['e_eb_2band'], dtype=np.float64),
+					e_eb_lt4=np.asarray(zc['e_eb_lt4'], dtype=np.float64),
+					prec_full=np.asarray(zc['prec_full'], dtype=np.float64),
+					eb_diag=meta_c['eb_diag'],
+					donor_diags=meta_c['donor_diags'],
+				)
+			print(f"\n[{key}] Loaded completed checkpoint {ckpt_npz}", flush=True)
+		else:
+			pack = build_target_multisector_flat_ozstar(key, finfo, tessdata, jobfs, max_donors=10, n_jobs=n_jobs)
+			np.savez_compressed(
+				ckpt_npz,
+				e_eb_2band=pack['e_eb_2band'].astype(np.float32),
+				e_eb_lt4=pack['e_eb_lt4'].astype(np.float32),
+				prec_full=pack['prec_full'].astype(np.float32),
+			)
+			with open(ckpt_json, 'w') as fjc:
+				json.dump(dict(origin=finfo, eb_diag=pack['eb_diag'], donor_diags=pack['donor_diags']), fjc, indent=2)
 		flat_packs[key] = pack
 		maps_npz[f'{key}_eb_2band'] = pack['e_eb_2band'].astype(np.float32)
 		maps_npz[f'{key}_eb_lt4'] = pack['e_eb_lt4'].astype(np.float32)
@@ -1310,6 +1375,10 @@ def run_ozstar_pilot():
 			eb_diag=pack['eb_diag'],
 			donor_diags=pack['donor_diags'],
 		)
+		gc.collect()
+
+	_CHIP_CAT_WCS_CACHE['sectors'].clear()
+	gc.collect()
 
 	# Evaluate end-to-end `a52c881` reductions + lag scans + Q5 on `suite_cache_t1` fields
 	print('\n=== STEP 4: End-to-End a52c881 Verification & Blind Q5_PRF Suite ===', flush=True)
@@ -1348,6 +1417,8 @@ def run_ozstar_pilot():
 			blind_eb_2band=m_2b,
 			end_to_end_q5=q5_rep,
 		)
+		del fd, dc_0, rc_0, B_0, dc_l4, rc_l4, B_l4, dc_2b, rc_2b, B_2b
+		gc.collect()
 		print(
 			f"  [{plan_key:10s}] lag(0,0)={lag_rep.get('r_00')} (best={lag_rep.get('best_lag')}, g_diag={lag_rep.get('diag_gain_on_eb')}) | "
 			f"top15 MAD {m_0['top15_mad_z']:.3f} -> lt4:{m_l4['top15_mad_z']:.3f} | 2b:{m_2b['top15_mad_z']:.3f} "

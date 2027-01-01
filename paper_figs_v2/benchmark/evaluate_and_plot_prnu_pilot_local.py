@@ -96,16 +96,27 @@ def _run_transient_with_flat(t_cfg, prnu_flat=None):
 		)
 	mjd = np.asarray(obj.lc[0], dtype=np.float64)
 	flux = np.asarray(obj.lc[1], dtype=np.float64)
+	eflux = np.asarray(obj.lc[2], dtype=np.float64) if len(obj.lc) > 2 else np.full_like(flux, np.nan)
 	sky_1d = np.nanmedian(obj.bkg, axis=(1, 2)).astype(np.float64)
 	t0, t1 = t_cfg['baseline']
 	m_pre = np.isfinite(mjd) & np.isfinite(flux) & (mjd >= t0) & (mjd <= t1)
 	pre_rms = float(np.std(flux[m_pre])) if int(np.sum(m_pre)) >= 10 else np.nan
+	pre_mad = float(1.4826 * np.median(np.abs(flux[m_pre] - np.median(flux[m_pre])))) if int(np.sum(m_pre)) >= 10 else np.nan
 	# Elevated-glare subset inside pre-SN or Orbit-1 glare window
 	m_gl = np.isfinite(mjd) & np.isfinite(flux) & np.isfinite(sky_1d) & (mjd <= t1 + 1.5) & (sky_1d > np.nanpercentile(sky_1d, 80))
 	gl_rms = float(np.std(flux[m_gl])) if int(np.sum(m_gl)) >= 6 else np.nan
+	max_abs_df = np.nan
 	del obj
 	gc.collect()
-	return dict(mjd=mjd, flux=flux, sky_1d=sky_1d, pre_rms=round(pre_rms, 4), glare_rms=round(gl_rms, 4))
+	return dict(
+		mjd=mjd,
+		flux=flux,
+		eflux=eflux,
+		sky_1d=sky_1d,
+		pre_rms=round(pre_rms, 4),
+		pre_mad=round(pre_mad, 4),
+		glare_rms=round(gl_rms, 4),
+	)
 
 
 def main():
@@ -116,27 +127,29 @@ def main():
 		oz_res = json.load(fh)
 	maps = np.load(oz_npz_p)
 
-	# 1. End-to-end transient light-curve test (`sn2020fqv`, `ftl`, `sn2020ghq`)
+	# 1. End-to-end transient light-curve test (`sn2020ghq`, `sn2020fqv`, `ftl`, `sn2020yzo`)
 	t_by_name = {t['name']: t for t in TARGETS}
 	lc_eval = {}
 	lc_curves = {}
-	for tname in ('sn2020fqv', 'ftl', 'sn2020ghq'):
+	for tname in ('sn2020ghq', 'sn2020fqv', 'ftl', 'sn2020yzo'):
 		t_cfg = t_by_name[tname]
 		e_2b = np.asarray(maps[f'{tname}_eb_2band'], dtype=np.float64)
 		e_l4 = np.asarray(maps[f'{tname}_eb_lt4'], dtype=np.float64)
 		r_0 = _run_transient_with_flat(t_cfg, prnu_flat=None)
 		r_l4 = _run_transient_with_flat(t_cfg, prnu_flat=e_l4)
 		r_2b = _run_transient_with_flat(t_cfg, prnu_flat=e_2b)
+		m_both = np.isfinite(r_0['flux']) & np.isfinite(r_2b['flux'])
+		df_rms = float(np.sqrt(np.mean((r_2b['flux'][m_both] - r_0['flux'][m_both]) ** 2))) if np.any(m_both) else np.nan
 		lc_eval[tname] = dict(
 			label=t_cfg['label'],
-			no_flat=dict(pre_rms=r_0['pre_rms'], glare_rms=r_0['glare_rms']),
-			eb_lt4=dict(pre_rms=r_l4['pre_rms'], glare_rms=r_l4['glare_rms']),
-			eb_2band=dict(pre_rms=r_2b['pre_rms'], glare_rms=r_2b['glare_rms']),
+			no_flat=dict(pre_rms=r_0['pre_rms'], pre_mad=r_0['pre_mad'], glare_rms=r_0['glare_rms']),
+			eb_lt4=dict(pre_rms=r_l4['pre_rms'], pre_mad=r_l4['pre_mad'], glare_rms=r_l4['glare_rms']),
+			eb_2band=dict(pre_rms=r_2b['pre_rms'], pre_mad=r_2b['pre_mad'], glare_rms=r_2b['glare_rms'], delta_flux_rms=round(df_rms, 4)),
 		)
 		lc_curves[tname] = (t_cfg, r_0, r_l4, r_2b)
 		print(
 			f"[LC {tname:10s}] pre_rms: {r_0['pre_rms']:.3f} -> lt4 {r_l4['pre_rms']:.3f} | 2b {r_2b['pre_rms']:.3f} e-/s "
-			f"|| glare_rms: {r_0['glare_rms']:.3f} -> lt4 {r_l4['glare_rms']:.3f} | 2b {r_2b['glare_rms']:.3f} e-/s",
+			f"|| glare_rms: {r_0['glare_rms']:.3f} -> lt4 {r_l4['glare_rms']:.3f} | 2b {r_2b['glare_rms']:.3f} e-/s (dF_rms={df_rms:.3f})",
 			flush=True,
 		)
 
@@ -243,14 +256,13 @@ def main():
 	plt.close(fig)
 	print(f"saved_2d_png={OUT_2D_PNG}", flush=True)
 
-	# Render Figure 2: 2 x 2 Quantitative Summary (Split-Half & Coherent Variance + Transient LCs)
+	# Render Figure 2: 3 x 2 Quantitative Summary (Split-Half & Coherent Variance + 4 Transient LCs)
 	fig2, axes2 = plt.subplots(
-		2, 2,
-		figsize=(3.0 * FIG_WIDTH, 2.05 * FIG_WIDTH),
-		gridspec_kw={'wspace': 0.30, 'hspace': 0.38},
+		3, 2,
+		figsize=(3.0 * FIG_WIDTH, 3.0 * FIG_WIDTH),
+		gridspec_kw={'wspace': 0.30, 'hspace': 0.42},
 	)
 	ax_a, ax_b = axes2[0, 0], axes2[0, 1]
-	ax_c, ax_d = axes2[1, 0], axes2[1, 1]
 
 	eval_keys = ['s67_south', 's94_331', 's94_326', 's43_ecl', 's20_c12', 'sn2020yzo']
 	short_lbls = ['S67', 'S94 331', 'S94 326', 'S43', 'S20 C12', 'YZO']
@@ -266,8 +278,8 @@ def main():
 	ax_a.bar(x_pos + w_bar, r_t00, width=w_bar, color='#1b9e77', label=r'Donor vs Target Stage-1 ($r_{00}$)')
 	ax_a.axhline(0.0, color='0.4', lw=0.8)
 	ax_a.set_xticks(x_pos)
-	ax_a.set_xticklabels(short_lbls, rotation=18)
-	ax_a.set_ylim(-0.15, 1.05)
+	ax_a.set_xticklabels(short_lbls, rotation=15)
+	ax_a.set_ylim(-0.15, 1.08)
 	ax_a.set_ylabel('Spatial Correlation $r$')
 	ax_a.set_title('Cross-Sector Reproducibility \\& Target Registration')
 	ax_a.legend(loc='upper right', frameon=True, borderpad=0.3, labelspacing=0.2)
@@ -277,29 +289,40 @@ def main():
 	ax_b.bar(x_pos - 0.16, w1_0, width=0.30, color='black', label=r'\texttt{a52c881} (No Flat)')
 	ax_b.bar(x_pos + 0.16, w1_1, width=0.30, color='royalblue', label=r'\texttt{a52c881} + Blind PRNU Flat')
 	ax_b.set_xticks(x_pos)
-	ax_b.set_xticklabels(short_lbls, rotation=18)
+	ax_b.set_xticklabels(short_lbls, rotation=15)
 	ax_b.set_ylabel(r'Coherent $1$--$2\,$px Variance ($\sigma^2$)')
 	ax_b.set_title('Elevated-Sky $1$--$2\,$px Coherent Speckle Variance')
 	ax_b.legend(loc='upper right', frameon=True, borderpad=0.3, labelspacing=0.2)
 
-	for ax_lc, tname in ((ax_c, 'sn2020fqv'), (ax_d, 'ftl')):
+	lc_panels = [
+		(axes2[1, 0], 'sn2020ghq'),
+		(axes2[1, 1], 'sn2020fqv'),
+		(axes2[2, 0], 'ftl'),
+		(axes2[2, 1], 'sn2020yzo'),
+	]
+	for idx_p, (ax_lc, tname) in enumerate(lc_panels):
 		t_cfg, r_0, r_l4, r_2b = lc_curves[tname]
 		t0_ref = t_cfg['baseline'][1]
 		dt0 = r_0['mjd'] - t0_ref
 		dt2 = r_2b['mjd'] - t0_ref
-		m0 = np.isfinite(dt0) & np.isfinite(r_0['flux']) & (dt0 <= 4.0)
-		m2 = np.isfinite(dt2) & np.isfinite(r_2b['flux']) & (dt2 <= 4.0)
-		ax_lc.plot(
-			dt0[m0], r_0['flux'][m0], 'o', color='black', ms=2.2, mew=0,
+		m0 = np.isfinite(dt0) & np.isfinite(r_0['flux']) & (dt0 <= 4.5)
+		m2 = np.isfinite(dt2) & np.isfinite(r_2b['flux']) & (dt2 <= 4.5)
+		yerr0 = np.where(np.isfinite(r_0['eflux'][m0]) & (r_0['eflux'][m0] > 0), r_0['eflux'][m0], 0.0)
+		ax_lc.errorbar(
+			dt0[m0], r_0['flux'][m0], yerr=yerr0, fmt='o', color='black',
+			ms=2.0, mew=0, elinewidth=0.5, capsize=0, alpha=0.80,
 			label=f"No Flat (Pre RMS {r_0['pre_rms']:.2f} e$^{{-}}$/s)",
 		)
 		ax_lc.plot(
-			dt2[m2], r_2b['flux'][m2], '-', color='royalblue', lw=1.1,
-			label=f"+ PRNU Flat (Pre RMS {r_2b['pre_rms']:.2f} e$^{{-}}$/s)",
+			dt2[m2], r_2b['flux'][m2], '-', color='royalblue', lw=1.05,
+			label=f"+ Blind PRNU Flat (Pre RMS {r_2b['pre_rms']:.2f} e$^{{-}}$/s)",
 		)
 		ax_lc.axhline(0.0, color='0.5', lw=0.8, ls=':')
-		ax_lc.set_xlabel('Time Relative to Baseline End (d)')
-		ax_lc.set_ylabel(r'Flux ($\mathrm{e^- s^{-1}}$)')
+		ax_lc.axvline(0.0, color='0.65', lw=0.7, ls='--')
+		if idx_p >= 2:
+			ax_lc.set_xlabel(r'Time Relative to Baseline End $t - t_0$ (d)')
+		if idx_p % 2 == 0:
+			ax_lc.set_ylabel(r'Flux ($\mathrm{e^- s^{-1}}$)')
 		ax_lc.set_title(t_cfg['label'])
 		ax_lc.legend(loc='upper left', frameon=True, borderpad=0.3, labelspacing=0.2)
 
