@@ -307,7 +307,7 @@ def main():
 	ax.set_ylim(0.0, 1.38)
 	ax.set_ylabel('Correlation / Fraction')
 	ax.set_title('16-CCD Master PRNU Split-Half Reproducibility and Coverage')
-	ax.legend(loc='lower right', frameon=True, borderpad=0.3, labelspacing=0.2)
+	ax.legend(loc='upper right', ncol=2, frameon=True, borderpad=0.28, labelspacing=0.2, columnspacing=0.8)
 
 	ax = axes1[0, 1]
 	yerr_q = np.vstack([np.maximum(0.0, np.asarray(sig_16) - np.asarray(q_lo)), np.maximum(0.0, np.asarray(q_hi) - np.asarray(sig_16))])
@@ -407,6 +407,8 @@ def main():
 		)
 		ax_lc.axhline(0.0, color='0.5', lw=0.8, ls=':')
 		ax_lc.axvline(0.0, color='0.65', lw=0.7, ls='--')
+		ylo_c, yhi_c = ax_lc.get_ylim()
+		ax_lc.set_ylim(ylo_c, yhi_c + 0.25 * (yhi_c - ylo_c))
 		ax_lc.set_xlabel(r'Time Relative to Baseline End $t - t_0$ (d)')
 		ax_lc.set_ylabel(r'Relative Flux ($\mathrm{e^-\,s^{-1}}$)')
 		ax_lc.set_title(t_cfg['label'])
@@ -419,16 +421,22 @@ def main():
 	# Figure 2: 5 x 4 2D Master-PRNU Slices & Peak-Glare Residual Comparison
 	fig2, axes2 = plt.subplots(
 		len(fig_rows), 4,
-		figsize=(3.0 * FIG_WIDTH, 0.80 * len(fig_rows) * FIG_WIDTH),
-		gridspec_kw={'wspace': 0.42, 'hspace': 0.44},
+		figsize=(3.0 * FIG_WIDTH, 0.85 * len(fig_rows) * FIG_WIDTH),
+		gridspec_kw={'wspace': 0.42, 'hspace': 0.52},
 	)
 	for ri, fr in enumerate(fig_rows):
 		fk = fr['key']
 		sl_d = oz_res['benchmark_9field_slices'][fk]
 		ck_k = f"cam{sl_d['camera']}_ccd{sl_d['ccd']}"
 		md = csum[ck_k]['master_diag']
-		n_don = md['n_donors'] - len(sl_d.get('excluded_sectors', []))
-		r_sh = md['r_splithalf_lt4']
+		excl_cid = sl_d.get('excluded_cluster_id', None)
+		lco_info = csum[ck_k].get('leave_cluster_out', {}).get(f'cluster_{excl_cid}') if excl_cid is not None else None
+		if lco_info is not None:
+			n_don = lco_info['n_remaining_donors']
+			r_sh = lco_info['r_splithalf_lt4']
+		else:
+			n_don = md['n_donors'] - len(sl_d.get('excluded_sectors', []))
+			r_sh = md['r_splithalf_lt4']
 
 		panels = [
 			(

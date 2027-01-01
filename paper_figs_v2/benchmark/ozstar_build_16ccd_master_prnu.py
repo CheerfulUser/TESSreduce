@@ -1813,15 +1813,36 @@ def collect_and_benchmark_ozstar(
 				continue
 			pf_f = slices_payload[f'{fk}_master_lt4'].astype(np.float64)
 			t_off, t_on = [], []
-			# Warmup + 3 interleaved pairs
-			_run_prod(fd_f, None)
-			for _ in range(3):
+			b3_part_p = out_json + f'.b3_{fk}_partial.json'
+			if os.path.isfile(b3_part_p):
+				with open(b3_part_p, 'r') as fp_b:
+					part_b = json.load(fp_b)
+				t_off = list(part_b.get('t_off_s', []))
+				t_on = list(part_b.get('t_on_s', []))
+			# Fast 128-frame warmup (`~1.5 s`) instead of unrecorded full 11k-frame pass
+			n_warm = min(128, int(fd_f['flux_raw'].shape[0]))
+			fd_warm = dict(
+				fd_f,
+				flux_raw=fd_f['flux_raw'][:n_warm],
+				shift=fd_f['shift'][:n_warm],
+				mjd=fd_f['mjd'][:n_warm],
+				raw_nan_mask=fd_f['raw_nan_mask'][:n_warm],
+				ref_rel=int(np.argmin(np.nanmedian(np.where(fd_f['raw_nan_mask'][:n_warm], np.nan, fd_f['flux_raw'][:n_warm]), axis=(1, 2)))),
+			)
+			_run_prod(fd_warm, None)
+			del fd_warm
+			for rep_i in range(min(len(t_off), len(t_on)), 3):
 				t0 = time.perf_counter()
 				_run_prod(fd_f, None)
-				t_off.append(round(time.perf_counter() - t0, 3))
+				dt0 = round(time.perf_counter() - t0, 3)
+				t_off.append(dt0)
 				t0 = time.perf_counter()
 				_run_prod(fd_f, pf_f)
-				t_on.append(round(time.perf_counter() - t0, 3))
+				dt1 = round(time.perf_counter() - t0, 3)
+				t_on.append(dt1)
+				with open(b3_part_p, 'w') as fp_b:
+					json.dump(dict(t_off_s=t_off, t_on_s=t_on), fp_b)
+				print(f"    [B3 {fk} pair {rep_i+1}/3] off={dt0}s on={dt1}s", flush=True)
 			med_off = float(np.median(t_off))
 			med_on = float(np.median(t_on))
 			b3_timings[fk] = dict(
