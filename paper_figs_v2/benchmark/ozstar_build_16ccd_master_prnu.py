@@ -1650,42 +1650,31 @@ def _load_full_tpf_from_astrocut_fits(full_tpf_dir, s1_cache, fk):
 	)
 
 
+def _recover_b3_from_logs(log_dir, fk):
+	"""Parse completed `[B3 <fk>] {...}` record from saved collector log files on disk."""
+	import ast
+	prefix = f'[B3 {fk}] '
+	for lp in sorted(glob.glob(os.path.join(log_dir, 'prnu-16ccd-collect-*.out')), reverse=True):
+		try:
+			with open(lp, 'r') as fh:
+				for line in fh:
+					pos = line.find(prefix)
+					if pos >= 0:
+						rec = ast.literal_eval(line[pos + len(prefix):].strip())
+						if isinstance(rec, dict) and rec.get('n_repeats', 0) >= 3:
+							return rec
+		except Exception:
+			continue
+	return None
+
+
 def collect_and_benchmark_ozstar(
 	tessdata_dir, master_dir, ckpt_root, s1_cache, pilot_npz, gated_npz, full_tpf_dir, out_json,
 ):
 	"""Collect 16-CCD summaries, extract 9 benchmark slices (strictly LCO!), and run `G1 + B2 + B3 + C9`."""
-	chip_summaries = {}
-	for cam in range(1, 5):
-		for ccd in range(1, 5):
-			sp = os.path.join(ckpt_root, f'chip_summary_cam{cam}_ccd{ccd}.json')
-			if not os.path.isfile(sp):
-				raise FileNotFoundError(f'Missing chip summary {sp}')
-			with open(sp, 'r') as fh:
-				chip_summaries[f'cam{cam}_ccd{ccd}'] = json.load(fh)
-
-	# Export compact 9-field strictly-LCO slices (`master_16ccd_9fields_slices.npz`) for local 6-transient figures
-	slices_payload = {}
-	slice_diags = {}
-	for fk, finfo in TARGET_FIELDS.items():
-		pf_s, dg_s = slice_master_prnu_cutout(
-			finfo['camera'], finfo['ccd'], finfo['col0_1based'], finfo['row0_1based'],
-			finfo['ny'], finfo['nx'], sector=finfo['sector'],
-			prnu_spec='auto', prnu_path=master_dir,
-		)
-		if pf_s is None:
-			raise RuntimeError(f'Failed to slice master PRNU for {fk}: {dg_s}')
-		slices_payload[f'{fk}_master_lt4'] = pf_s.astype(np.float32)
-		slice_diags[fk] = dg_s
-		print(f"  [Slice {fk:11s}] file={dg_s['file']} cov={dg_s['frac_covered']} excl_cid={dg_s['excluded_cluster_id']}", flush=True)
-
-	slices_npz_p = os.path.join(os.path.dirname(out_json), 'master_16ccd_9fields_slices.npz')
-	np.savez_compressed(slices_npz_p, **slices_payload)
-
-	# `B2`: 4-arm coverage vs gate ablation across all 6 OzSTAR cubes (`no_flat`, `pilot_full`, `pilot_masked_to_gated`, `gated_nd3`, `master_16ccd_lco`)
-	z_pil = np.load(pilot_npz, allow_pickle=False) if (pilot_npz and os.path.isfile(pilot_npz)) else None
-	z_gat = np.load(gated_npz, allow_pickle=False) if (gated_npz and os.path.isfile(gated_npz)) else None
-
 	n_jobs_use = max(1, int(os.environ.get('SLURM_CPUS_PER_TASK', '16')))
+	slices_npz_p = os.path.join(os.path.dirname(out_json), 'master_16ccd_9fields_slices.npz')
+	pre_b3_p = out_json + '.pre_b3.json'
 
 	def _run_prod(fd, pf):
 		return fit_spline_strap_background(
@@ -1698,75 +1687,127 @@ def collect_and_benchmark_ozstar(
 			refine_shift_outliers=True, prnu_flat=pf, prnu_gain='auto',
 		)
 
-	b2_bench = {}
-	for plan_key, npz_key in (
-		('s67_south', 's67_south'),
-		('s94_331', 's94_331'),
-		('s94_326', 's94_326'),
-		('s43_ecl', 's43_ecl'),
-		('s20_c12', 's20_c12'),
-		('sn2020yzo', 'yzo'),
-	):
-		fd = _load_suite_npz(s1_cache, npz_key)
-		pf_master = slices_payload[f'{plan_key}_master_lt4'].astype(np.float64)
-		arms = [('no_flat', None), ('master_16ccd_lco', pf_master)]
-		if z_pil is not None and z_gat is not None:
-			pf_pil = np.asarray(z_pil[f'{plan_key}_eb_lt4'], dtype=np.float64)
-			pf_gat = np.asarray(z_gat[f'{plan_key}_eb_lt4'], dtype=np.float64)
-			pf_pil_masked = np.where(pf_gat != 0.0, pf_pil, 0.0)
-			arms = [
-				('no_flat', None),
-				('pilot_full', pf_pil),
-				('pilot_masked_to_gated', pf_pil_masked),
-				('gated_nd3', pf_gat),
-				('master_16ccd_lco', pf_master),
-			]
+	if os.path.isfile(pre_b3_p) and os.path.isfile(slices_npz_p):
+		with open(pre_b3_p, 'r') as fh_p:
+			pre_d = json.load(fh_p)
+		chip_summaries = pre_d['chip_summaries']
+		slice_diags = pre_d['benchmark_9field_slices']
+		b2_bench = pre_d['b2_6cube_ablation_and_q5']
+		g1_16ccd = pre_d['g1_16ccd_modern_s109_check']
+		with np.load(slices_npz_p, allow_pickle=False) as z_sl:
+			slices_payload = {k: np.asarray(z_sl[k], dtype=np.float32) for k in z_sl.files}
+		print(f'[RESUME] Loaded {pre_b3_p} and {slices_npz_p} from disk', flush=True)
+	else:
+		chip_summaries = {}
+		for cam in range(1, 5):
+			for ccd in range(1, 5):
+				sp = os.path.join(ckpt_root, f'chip_summary_cam{cam}_ccd{ccd}.json')
+				if not os.path.isfile(sp):
+					raise FileNotFoundError(f'Missing chip summary {sp}')
+				with open(sp, 'r') as fh:
+					chip_summaries[f'cam{cam}_ccd{ccd}'] = json.load(fh)
 
-		arm_out = {}
-		dc_0 = dc_m = None
-		for aname, pf_a in arms:
-			dc, rc, B, dg = _run_prod(fd, pf_a)
-			m = _evaluate_arm_metrics(fd, dc, rc, B, dg)
-			m['near_star_3x3_mad_e_s'] = _near_star_lc_rms(fd, dc, rc)
-			m['prnu_gain_diag'] = dg.get('prnu_gain_diag')
-			m['frac_flat_nonzero'] = round(float(np.mean(pf_a != 0.0)), 4) if pf_a is not None else 0.0
-			arm_out[aname] = m
-			if aname == 'no_flat':
-				dc_0 = dc
-			elif aname == 'master_16ccd_lco':
-				dc_m = dc
+		slices_payload = {}
+		slice_diags = {}
+		for fk, finfo in TARGET_FIELDS.items():
+			pf_s, dg_s = slice_master_prnu_cutout(
+				finfo['camera'], finfo['ccd'], finfo['col0_1based'], finfo['row0_1based'],
+				finfo['ny'], finfo['nx'], sector=finfo['sector'],
+				prnu_spec='auto', prnu_path=master_dir,
+			)
+			if pf_s is None:
+				raise RuntimeError(f'Failed to slice master PRNU for {fk}: {dg_s}')
+			slices_payload[f'{fk}_master_lt4'] = pf_s.astype(np.float32)
+			slice_diags[fk] = dg_s
+			print(f"  [Slice {fk:11s}] file={dg_s['file']} cov={dg_s['frac_covered']} excl_cid={dg_s['excluded_cluster_id']}", flush=True)
 
-		# Reference-clean 3-spot `Q5` on the 4 glare/strap test cubes (`C9`)
-		q5_rep = None
-		if plan_key in ('s67_south', 's94_331', 's94_326', 's20_c12') and dc_0 is not None and dc_m is not None:
-			q5_rep = _eval_end_to_end_q5(fd, dc_0, pf_master, dc_on_0=dc_m, n_jobs=n_jobs_use)
+		os.makedirs(os.path.dirname(out_json), exist_ok=True)
+		np.savez_compressed(slices_npz_p, **slices_payload)
 
-		b2_bench[plan_key] = dict(slice_diag=slice_diags[plan_key], arms=arm_out, refclean_q5=q5_rep)
-		print(
-			f"  [B2 {plan_key:10s}] no_flat={arm_out['no_flat']['top15_mad_z']} | "
-			f"master_16ccd_lco={arm_out['master_16ccd_lco']['top15_mad_z']} "
-			f"(alpha={arm_out['master_16ccd_lco']['prnu_gain_diag'].get('alpha')}, "
-			f"r00={arm_out['master_16ccd_lco']['prnu_gain_diag'].get('r_00')}, "
-			f"cov={arm_out['master_16ccd_lco']['frac_flat_nonzero']})",
-			flush=True,
-		)
+		z_pil = np.load(pilot_npz, allow_pickle=False) if (pilot_npz and os.path.isfile(pilot_npz)) else None
+		z_gat = np.load(gated_npz, allow_pickle=False) if (gated_npz and os.path.isfile(gated_npz)) else None
 
-	# `G1`: 16-CCD modern `Sector 109-111` `Cut*of64` verification (run & checkpoint before `B3` 10k-frame loop)
-	g1_16ccd = run_16ccd_modern_s109_g1_check(tessdata_dir, master_dir)
-	os.makedirs(os.path.dirname(out_json), exist_ok=True)
-	with open(out_json + '.pre_b3.json', 'w') as fh_p:
-		json.dump(dict(
-			git_commit=_git_head_short(),
-			chip_summaries={k: {sk: sv for sk, sv in v.items() if sk != 'per_donor'} for k, v in chip_summaries.items()},
-			benchmark_9field_slices=slice_diags,
-			b2_6cube_ablation_and_q5=b2_bench,
-			g1_16ccd_modern_s109_check=g1_16ccd,
-		), fh_p, indent=2)
+		b2_bench = {}
+		for plan_key, npz_key in (
+			('s67_south', 's67_south'),
+			('s94_331', 's94_331'),
+			('s94_326', 's94_326'),
+			('s43_ecl', 's43_ecl'),
+			('s20_c12', 's20_c12'),
+			('sn2020yzo', 'yzo'),
+		):
+			fd = _load_suite_npz(s1_cache, npz_key)
+			pf_master = slices_payload[f'{plan_key}_master_lt4'].astype(np.float64)
+			arms = [('no_flat', None), ('master_16ccd_lco', pf_master)]
+			if z_pil is not None and z_gat is not None:
+				pf_pil = np.asarray(z_pil[f'{plan_key}_eb_lt4'], dtype=np.float64)
+				pf_gat = np.asarray(z_gat[f'{plan_key}_eb_lt4'], dtype=np.float64)
+				pf_pil_masked = np.where(pf_gat != 0.0, pf_pil, 0.0)
+				arms = [
+					('no_flat', None),
+					('pilot_full', pf_pil),
+					('pilot_masked_to_gated', pf_pil_masked),
+					('gated_nd3', pf_gat),
+					('master_16ccd_lco', pf_master),
+				]
+
+			arm_out = {}
+			dc_0 = dc_m = None
+			for aname, pf_a in arms:
+				dc, rc, B, dg = _run_prod(fd, pf_a)
+				m = _evaluate_arm_metrics(fd, dc, rc, B, dg)
+				m['near_star_3x3_mad_e_s'] = _near_star_lc_rms(fd, dc, rc)
+				m['prnu_gain_diag'] = dg.get('prnu_gain_diag')
+				m['frac_flat_nonzero'] = round(float(np.mean(pf_a != 0.0)), 4) if pf_a is not None else 0.0
+				arm_out[aname] = m
+				if aname == 'no_flat':
+					dc_0 = dc
+				elif aname == 'master_16ccd_lco':
+					dc_m = dc
+
+			q5_rep = None
+			if plan_key in ('s67_south', 's94_331', 's94_326', 's20_c12') and dc_0 is not None and dc_m is not None:
+				q5_rep = _eval_end_to_end_q5(fd, dc_0, pf_master, dc_on_0=dc_m, n_jobs=n_jobs_use)
+
+			b2_bench[plan_key] = dict(slice_diag=slice_diags[plan_key], arms=arm_out, refclean_q5=q5_rep)
+			print(
+				f"  [B2 {plan_key:10s}] no_flat={arm_out['no_flat']['top15_mad_z']} | "
+				f"master_16ccd_lco={arm_out['master_16ccd_lco']['top15_mad_z']} "
+				f"(alpha={arm_out['master_16ccd_lco']['prnu_gain_diag'].get('alpha')}, "
+				f"r00={arm_out['master_16ccd_lco']['prnu_gain_diag'].get('r_00')}, "
+				f"cov={arm_out['master_16ccd_lco']['frac_flat_nonzero']})",
+				flush=True,
+			)
+
+		g1_16ccd = run_16ccd_modern_s109_g1_check(tessdata_dir, master_dir)
+		os.makedirs(os.path.dirname(out_json), exist_ok=True)
+		with open(pre_b3_p, 'w') as fh_p:
+			json.dump(dict(
+				git_commit=_git_head_short(),
+				chip_summaries={k: {sk: sv for sk, sv in v.items() if sk != 'per_donor'} for k, v in chip_summaries.items()},
+				benchmark_9field_slices=slice_diags,
+				b2_6cube_ablation_and_q5=b2_bench,
+				g1_16ccd_modern_s109_check=g1_16ccd,
+			), fh_p, indent=2)
 
 	# `B3`: `>= 3` repeat full `10k`-frame sector timings (`prnu_flat=None` vs `master_16ccd_lco`, interleaved)
 	b3_timings = {}
+	log_dir_guess = os.path.abspath(os.path.join(os.path.dirname(out_json), '..', 'logs'))
 	if full_tpf_dir and os.path.isdir(full_tpf_dir):
 		for fk in ('s94_331', 's67_south'):
+			b3_fk_p = out_json + f'.b3_{fk}.json'
+			if os.path.isfile(b3_fk_p):
+				with open(b3_fk_p, 'r') as f_b3:
+					b3_timings[fk] = json.load(f_b3)
+				print(f"  [B3 {fk} (ckpt)] {b3_timings[fk]}", flush=True)
+				continue
+			rec_log = _recover_b3_from_logs(log_dir_guess, fk)
+			if rec_log is not None:
+				b3_timings[fk] = rec_log
+				with open(b3_fk_p, 'w') as f_b3:
+					json.dump(rec_log, f_b3, indent=2)
+				print(f"  [B3 {fk} (log-ckpt)] {b3_timings[fk]}", flush=True)
+				continue
 			fd_f = _load_full_tpf_from_astrocut_fits(full_tpf_dir, s1_cache, fk)
 			if fd_f is None:
 				continue
@@ -1793,6 +1834,8 @@ def collect_and_benchmark_ozstar(
 				median_on_s=round(med_on, 3),
 				overhead_pct=round(100.0 * (med_on - med_off) / max(med_off, 1e-6), 2),
 			)
+			with open(b3_fk_p, 'w') as f_b3:
+				json.dump(b3_timings[fk], f_b3, indent=2)
 			print(f"  [B3 {fk}] {b3_timings[fk]}", flush=True)
 			del fd_f
 			gc.collect()

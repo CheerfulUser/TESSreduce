@@ -118,22 +118,37 @@ def main():
 	ap = argparse.ArgumentParser()
 	ap.add_argument('--prnu-dir', default=None)
 	ap.add_argument('--all-lco', action='store_true', help='Mirror all ~210 excl_cluster .npz variants (~1.7 GB)')
+	ap.add_argument('--allow-pre-b3', action='store_true', help='Pull .pre_b3.json while B3 10k-frame timing finishes')
 	args = ap.parse_args()
 
 	prnu_dir = os.path.abspath(args.prnu_dir or cache_dir('prnu'))
 	_require_cm()
 
 	chk = subprocess.run(
-		['ssh', '-o', 'BatchMode=yes', HOST, f'test -f {REMOTE_RES}/master_16ccd_prnu_results.json && du -sh {REMOTE_MASTER}'],
+		[
+			'ssh', '-o', 'BatchMode=yes', HOST,
+			f'if [ -f {REMOTE_RES}/master_16ccd_prnu_results.json ]; then echo FINAL; '
+			f'elif [ -f {REMOTE_RES}/master_16ccd_prnu_results.json.pre_b3.json ]; then echo PRE_B3; '
+			f'else echo NONE; fi; du -sh {REMOTE_MASTER}',
+		],
 		capture_output=True, text=True,
 	)
-	if chk.returncode != 0:
-		raise RuntimeError(f'Remote collector outputs not ready yet: {chk.stderr.strip()}')
-	print(f'remote_master_size={chk.stdout.strip()}', flush=True)
+	lines = [ln.strip() for ln in chk.stdout.splitlines() if ln.strip()]
+	state = lines[0] if lines else 'NONE'
+	if state == 'NONE' or (state == 'PRE_B3' and not args.allow_pre_b3):
+		raise RuntimeError(f'Remote collector final JSON not ready yet (state={state})')
+	print(f'remote_state={state} remote_master_size={lines[-1] if len(lines) > 1 else "?"}', flush=True)
 
-	_rsync(f'{REMOTE_RES}/master_16ccd_prnu_results.json', LOCAL_OUT)
+	if state == 'FINAL':
+		_rsync(f'{REMOTE_RES}/master_16ccd_prnu_results.json', LOCAL_OUT)
+	else:
+		_rsync(f'{REMOTE_RES}/master_16ccd_prnu_results.json.pre_b3.json', LOCAL_OUT)
+		os.replace(
+			os.path.join(LOCAL_OUT, 'master_16ccd_prnu_results.json.pre_b3.json'),
+			os.path.join(LOCAL_OUT, 'master_16ccd_prnu_results.json'),
+		)
 	_rsync(f'{REMOTE_RES}/master_16ccd_9fields_slices.npz', LOCAL_OUT)
-	print(f'pulled_results={LOCAL_OUT}', flush=True)
+	print(f'pulled_results={LOCAL_OUT} ({state})', flush=True)
 
 	if args.all_lco:
 		_rsync(
