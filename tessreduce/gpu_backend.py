@@ -2741,6 +2741,7 @@ def gpu_match_kernels_spatial_eb(
 	prf_9x9=None, size=5, target_radius=6.0, min_ref=0.0, radius=None, clip=5.0, smooth=1,
 	spatial_order=1, spatial_grad_size=3, star_cap_px=4500.0, star_budget_mult=3.5,
 	wiener_spatial=3.0, extrap_guard=True, use_eb_state=True, two_step_static=True, chunk=512,
+	fit_flux_nokernel=None,
 ):
 	"""Batched GPU execution of delta_function_fitting.match_kernels_spatial_eb()."""
 	cp, cpx_ndi, _ = _require_gpu()
@@ -2753,6 +2754,9 @@ def gpu_match_kernels_spatial_eb(
 	)
 
 	flux_nok = np.asarray(flux_nokernel, dtype=np.float64)
+	fit_nok = flux_nok if fit_flux_nokernel is None else np.asarray(fit_flux_nokernel, dtype=np.float64)
+	if fit_nok.shape != flux_nok.shape:
+		raise ValueError(f'fit_flux_nokernel shape {fit_nok.shape} does not match flux_nokernel shape {flux_nok.shape}')
 	ref = np.asarray(reference, dtype=np.float64)
 	T, ny, nx = flux_nok.shape
 	mask2d = np.zeros((ny, nx), dtype=int) if mask is None else np.asarray(mask, dtype=int)
@@ -2896,7 +2900,7 @@ def gpu_match_kernels_spatial_eb(
 			A_mat, Aw_mat, sw_p, A_g, Aw_g, sw_g, Q_g, R_g = _build_design_gpu(pix_mask, False)
 			diag_r = cp.abs(cp.diag(R_g))
 
-		Y_g = cp.asarray(flux_nok[:, pix_mask].T, dtype=cp.float64)
+		Y_g = cp.asarray(fit_nok[:, pix_mask].T, dtype=np.float64)
 		coef_g = cp.full((T, A_mat.shape[1]), cp.nan, dtype=cp.float64)
 		good_g = cp.all(cp.isfinite(Y_g), axis=0)
 		full_rank = diag_r.size > 0 and float(cp.min(diag_r)) >= 1e-10 * max(float(cp.max(diag_r)), 1e-30)

@@ -1345,6 +1345,168 @@ class TestSplineTwoStage(unittest.TestCase):
 		self.assertEqual(d_null['n_active_frames'], 0)
 		self.assertEqual(float(np.max(np.abs(B_null))), 0.0)
 
+	def test_prnu_auto_gain_recovery_and_lag_noise_rejection(self):
+		"""Lag-verified `prnu_gain='auto'` recovers 0.55x scaled PRNU while gating shifted or white-noise maps to 0.0."""
+		rng = np.random.default_rng(9191)
+		T, ny, nx = 28, 48, 48
+		sky = np.concatenate([np.full(14, 100.0), np.linspace(600.0, 2200.0, 14)])
+		pf_map = rng.normal(0.0, 3.5e-3, (ny, nx))
+		pf_map = np.clip(pf_map - np.mean(pf_map), -0.012, 0.012)
+		true_gain = 0.55
+		flux_raw = sky[:, None, None] * (1.0 + (true_gain * pf_map)[None, :, :]) + rng.normal(0.0, 0.7, (T, ny, nx))
+		prf = _gauss_prf9(0.85)
+		flux_raw[:, 20:29, 20:29] += 250.0 * prf[None, :, :]
+		eflux = np.full((ny, nx), 0.7, dtype=np.float64)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+		mjd = np.linspace(60000.0, 60004.0, T)
+
+		dc_no, _, b_no, d_no = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 2, None, None, 0, None,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+			stage2_refine=False, prnu_flat=None,
+		)
+		dc_auto, _, _, d_auto = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 2, None, None, 0, None,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+			stage2_refine=False, prnu_flat=pf_map, prnu_gain='auto',
+		)
+		self.assertTrue(d_auto['prnu_flat_applied'])
+		alpha_hat = d_auto['prnu_gain_diag']['alpha']
+		self.assertGreaterEqual(alpha_hat, 0.45)
+		self.assertLessEqual(alpha_hat, 0.68)
+		sky_m = np.ones((ny, nx), dtype=bool)
+		sky_m[18:31, 18:31] = False
+		rms_no = float(np.sqrt(np.mean(dc_no[16:, sky_m] ** 2)))
+		rms_auto = float(np.sqrt(np.mean(dc_auto[16:, sky_m] ** 2)))
+		self.assertLess(rms_auto, 0.35 * rms_no)
+
+		# Misregistered (+3 px shift) and independent white-noise maps must gate cleanly to alpha == 0.0
+		for bad_pf, exp_reason in (
+			(np.roll(pf_map, 3, axis=0), 'lag_gate_rejected'),
+			(rng.normal(0.0, 3.5e-3, (ny, nx)), 'lag_gate_rejected'),
+		):
+			dc_bad, _, b_bad, d_bad = fit_spline_strap_background(
+				flux_raw, eflux, shifts, mjd, 2, None, None, 0, None,
+				center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+				stage2_refine=False, prnu_flat=bad_pf, prnu_gain='auto',
+			)
+			self.assertFalse(d_bad['prnu_flat_applied'])
+			self.assertEqual(d_bad['prnu_gain_diag']['alpha'], 0.0)
+			self.assertEqual(d_bad['prnu_gain_diag']['reason'], exp_reason)
+			assert_allclose(dc_bad, dc_no, rtol=0, atol=0)
+			assert_allclose(b_bad, b_no, rtol=0, atol=0)
+
+		for bad_gain in ('bad', -0.1, np.nan):
+			with self.assertRaises(ValueError):
+				fit_spline_strap_background(
+					flux_raw, eflux, shifts, mjd, 2, None, None, 0, None,
+					prnu_flat=pf_map, prnu_gain=bad_gain,
+				)
+			with self.assertRaises(ValueError):
+				tr.tessreduce(reduce=False, bkg_method='spline', bkg_prnu_gain=bad_gain)
+
+	def test_orthogonal_post_stage2_prnu_no_double_subtraction_and_q5(self):
+		"""Post-Stage-2 `gamma_s2` projection avoids double-subtracting OrbitSVD `t_flat` PRNU while keeping |dQ5| < 1e-3."""
+		rng = np.random.default_rng(9292)
+		T, ny, nx = 110, 56, 56
+		mjd = 60000.0 + np.arange(T, dtype=np.float64) * (0.5 / 24.0)
+		t_hr = (mjd - mjd[0]) * 24.0
+		sky = 100.0 + 3800.0 * np.exp(-0.5 * ((t_hr - 30.0) / 7.5) ** 2)
+		pf_map = rng.normal(0.0, 3.2e-3, (ny, nx))
+		pf_map -= np.mean(pf_map)
+		prf = _gauss_prf9(0.85)
+		prf11 = np.zeros((11, 11), dtype=np.float64)
+		prf11[1:10, 1:10] = prf
+
+		flux_base = sky[:, None, None] * (1.0 + pf_map[None, :, :]) + rng.normal(0.0, 0.8, (T, ny, nx))
+		flux_base[:, 12:21, 12:21] += 400.0 * prf[None, :, :]
+		eflux = np.full((ny, nx), 0.8, dtype=np.float64)
+		shifts = np.zeros((T, 2), dtype=np.float64)
+
+		kw = dict(
+			center_xy=None, center_half=0, enable_hunt=True, texp_seconds=1425.6,
+			stage2_refine=True, stage2_mode='radon', stage2_streamline=True,
+			stage2_orbit_template=True,
+		)
+		dc0, _, _, dg0 = fit_spline_strap_background(
+			flux_base.copy(), eflux, shifts, mjd, 4, None, None, 0, prf11, prnu_flat=None, **kw,
+		)
+		dc1, _, _, dg1 = fit_spline_strap_background(
+			flux_base.copy(), eflux, shifts, mjd, 4, None, None, 0, prf11,
+			prnu_flat=pf_map, prnu_gain='auto', return_prnu_diff=True, **kw,
+		)
+		self.assertTrue(dg1['prnu_flat_applied'])
+		self.assertIn('_prnu_diff_3d', dg1)
+		self.assertGreater(dg1['stage2_diag']['orbit_svd']['n_intra_frames'], 15)
+		self.assertGreater(dg1['prnu_gain_diag']['gamma_s2_med_hi'], 0.10)
+
+		pk_f = np.flatnonzero(sky > 2500.0)
+		sky_m = np.ones((ny, nx), dtype=bool)
+		sky_m[10:23, 10:23] = False
+		sky_m[30:43, 30:43] = False
+		rms0 = float(np.sqrt(np.mean(dc0[pk_f][:, sky_m] ** 2)))
+		rms1 = float(np.sqrt(np.mean(dc1[pk_f][:, sky_m] ** 2)))
+		self.assertLessEqual(rms1, rms0)
+
+		# 3-frame 200 e-/s peak-glare flare Q5 invariance (|dQ5| < 1e-3)
+		pk_i = int(np.argmax(sky))
+		inj_frames = [pk_i - 1, pk_i, pk_i + 1]
+		flux_inj = flux_base.copy()
+		flux_inj[inj_frames, 32:41, 32:41] += 200.0 * prf[None, :, :]
+		dci0, _, _, _ = fit_spline_strap_background(
+			flux_inj.copy(), eflux, shifts, mjd, 4, None, None, 0, prf11, prnu_flat=None, **kw,
+		)
+		dci1, _, _, _ = fit_spline_strap_background(
+			flux_inj.copy(), eflux, shifts, mjd, 4, None, None, 0, prf11, prnu_flat=pf_map, **kw,
+		)
+		bare_ann = _bare_ann_frac(prf)
+		q0_p, _ = _q5_prf_and_ann(dci0, dc0, prf, bare_ann, 36, 36, inj_frames, 200.0)
+		q1_p, _ = _q5_prf_and_ann(dci1, dc1, prf, bare_ann, 36, 36, inj_frames, 200.0)
+		self.assertGreater(q1_p, 0.96)
+		self.assertLess(abs(q1_p - q0_p), 1e-3)
+
+	def test_match_kernels_spatial_eb_fit_flux_nokernel_prevents_host_dipole(self):
+		"""Passing `fit_flux_nokernel` decouples the `(dK0, dKx, dKy)` kernel solve from PRNU perturbations."""
+		from tessreduce.delta_function_fitting import match_kernels_spatial_eb
+		rng = np.random.default_rng(9393)
+		T, ny, nx = 40, 48, 48
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		ref = np.zeros((ny, nx), dtype=np.float64)
+		stars = [(10.3, 11.2, 6500.0), (36.7, 12.4, 5800.0), (11.6, 37.1, 6100.0), (37.4, 36.5, 5400.0)]
+		for sx, sy, amp in stars:
+			ref += amp * np.exp(-0.5 * ((xx - sx) ** 2 + (yy - sy) ** 2) / (1.05 ** 2)) / (2.0 * np.pi * 1.05 ** 2)
+		# Steep vertical host-galaxy gradient across target at (24, 24)
+		ref += 9000.0 * np.exp(-0.5 * ((xx - 24.0) ** 2 + (yy - 21.2) ** 2) / (2.1 ** 2))
+		mask = (ref > 25.0).astype(int)
+		mjd = 60000.0 + np.arange(T, dtype=np.float64) * (10.0 / 1440.0)
+		bkg_1d = np.concatenate([np.full(20, 100.0), np.linspace(1200.0, 4000.0, 20)])
+
+		flux_unpert = rng.normal(0.0, 0.6, (T, ny, nx))
+		# Perturb star upper/lower wings proportionally to glare (mimicking raw PRNU dipole on star pixels)
+		prnu_delta = np.zeros((T, ny, nx), dtype=np.float64)
+		g_ramp = (bkg_1d[20:] - 100.0) / 3900.0
+		for sx, sy, _ in stars:
+			iy, ix = int(round(sy)), int(round(sx))
+			prnu_delta[20:, iy - 1, ix - 1:ix + 2] = 28.0 * g_ramp[:, None]
+			prnu_delta[20:, iy + 1, ix - 1:ix + 2] = -28.0 * g_ramp[:, None]
+		flux_pert = flux_unpert - prnu_delta
+
+		d_clean, k_clean, _, _ = match_kernels_spatial_eb(
+			flux_unpert, ref, bkg=bkg_1d, mask=mask, mjd=mjd, target_xy=(24.0, 24.0),
+		)
+		d_coupled, k_coupled, _, _ = match_kernels_spatial_eb(
+			flux_pert, ref, bkg=bkg_1d, mask=mask, mjd=mjd, target_xy=(24.0, 24.0),
+		)
+		d_decoupled, k_decoupled, _, _ = match_kernels_spatial_eb(
+			flux_pert, ref, bkg=bkg_1d, mask=mask, mjd=mjd, target_xy=(24.0, 24.0),
+			fit_flux_nokernel=flux_pert + prnu_delta,
+		)
+		assert_allclose(k_decoupled, k_clean, rtol=0, atol=1e-12)
+		self.assertGreater(float(np.max(np.abs(k_coupled - k_clean))), 1e-3)
+		tar_coupled = float(np.std(np.sum(d_coupled[:, 23:26, 23:26], axis=(1, 2))))
+		tar_decoupled = float(np.std(np.sum(d_decoupled[:, 23:26, 23:26], axis=(1, 2))))
+		self.assertLess(tar_decoupled, 0.4 * tar_coupled)
+
 
 if __name__ == '__main__':
 	unittest.main()

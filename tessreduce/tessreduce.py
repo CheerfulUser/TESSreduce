@@ -154,7 +154,7 @@ class tessreduce():
 				 bkg_conv_strap=True,bkg_glare_flat=False,bkg_strap_jackknife=True,
 				 bkg_stage2=True,bkg_stage2_mode='radon',bkg_stage2_streamline=True,
 				 bkg_stage2_orbit_template=True,bkg_stage2_rolling_2d=False,
-				 bkg_refine_shift_outliers=True,bkg_prnu_flat=None):
+				 bkg_refine_shift_outliers=True,bkg_prnu_flat=None,bkg_prnu_gain='auto'):
 
 		"""
 		Class for extracting reduced TESS photometry around a target coordinate or event. 
@@ -288,6 +288,16 @@ class tessreduce():
 		self._bkg_stage2_rolling_2d = bool(bkg_stage2_rolling_2d)
 		self._bkg_refine_shift_outliers = bool(bkg_refine_shift_outliers)
 		self._bkg_prnu_flat = bkg_prnu_flat
+		if isinstance(bkg_prnu_gain, str):
+			if bkg_prnu_gain.lower() != 'auto':
+				raise ValueError(f"bkg_prnu_gain must be 'auto' or a non-negative finite float, got {bkg_prnu_gain!r}")
+			self._bkg_prnu_gain = 'auto'
+		else:
+			_pg = float(bkg_prnu_gain)
+			if (not np.isfinite(_pg)) or (_pg < 0.0):
+				raise ValueError(f"bkg_prnu_gain must be 'auto' or a non-negative finite float, got {bkg_prnu_gain!r}")
+			self._bkg_prnu_gain = _pg
+		self._prnu_diff_3d = None
 		self._bkg_gauss_sigma = bkg_gauss_sigma
 		# Gaussian smoothing (px) of the pass-2 background in high scattered-light frames (Earth/Moon angle < 30 deg or
 		# background > 300 counts); None (default) = bkg_gauss_sigma. The former 2 px made the background under masked
@@ -3573,6 +3583,10 @@ class tessreduce():
 					warnings.warn(f'kernel_matching: PRF lookup failed ({err}); falling back to Gaussian PRF.')
 					prf_9x9 = None
 			eff_tr = 6.0 if target_radius is None else float(target_radius)
+			fit_flux_nok = None
+			prnu_diff = getattr(self, '_prnu_diff_3d', None)
+			if diff and prnu_diff is not None and prnu_diff.shape == flux_nok.shape:
+				fit_flux_nok = np.where(np.isfinite(flux_nok), flux_nok + np.nan_to_num(prnu_diff, nan=0.0), np.nan)
 			d, kernel, bkg, d_ref = match_kernels_spatial_eb(
 				flux_nok, self.ref,
 				bkg=getattr(self,'bkg',None),
@@ -3586,6 +3600,7 @@ class tessreduce():
 				min_ref=min_ref,
 				radius=radius,
 				smooth=smooth,
+				fit_flux_nokernel=fit_flux_nok,
 				use_gpu=bool(getattr(self,'gpu',False)),
 			)
 			self.delta_kernel = kernel
@@ -3734,6 +3749,7 @@ class tessreduce():
 						_times['kernel matching'] = time.perf_counter() - _t
 						if self.verbose > 0:
 							print(f'kernels matched ({_times["kernel matching"]:.2f}s)')
+					self._prnu_diff_3d = None
 					if self.orbit_ref:
 						if self._ref_image is not None:
 							warnings.warn('orbit_ref=True replaces the difference baseline with per-orbit medians, overriding ref_image')

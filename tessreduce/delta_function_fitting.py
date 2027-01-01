@@ -533,7 +533,7 @@ def match_kernels_spatial_eb(
 	prf_9x9=None, size=5, target_radius=6.0, min_ref=0.0, radius=None, clip=5.0, smooth=1,
 	spatial_order=1, spatial_grad_size=3, star_cap_px=4500.0, star_budget_mult=3.5,
 	wiener_spatial=3.0, extrap_guard=True, use_eb_state=True, two_step_static=True,
-	chunk=512, use_gpu=False,
+	chunk=512, fit_flux_nokernel=None, use_gpu=False,
 ):
 	"""Two-step spatially varying flux-conserving delta-function kernel homogenization.
 
@@ -553,11 +553,15 @@ def match_kernels_spatial_eb(
 				star_cap_px=star_cap_px, star_budget_mult=star_budget_mult,
 				wiener_spatial=wiener_spatial, extrap_guard=extrap_guard,
 				use_eb_state=use_eb_state, two_step_static=two_step_static, chunk=chunk,
+				fit_flux_nokernel=fit_flux_nokernel,
 			)
 
 	from scipy.ndimage import gaussian_filter, median_filter
 
 	flux_nok = np.asarray(flux_nokernel, dtype=np.float64)
+	fit_nok = flux_nok if fit_flux_nokernel is None else np.asarray(fit_flux_nokernel, dtype=np.float64)
+	if fit_nok.shape != flux_nok.shape:
+		raise ValueError(f'fit_flux_nokernel shape {fit_nok.shape} does not match flux_nokernel shape {flux_nok.shape}')
 	ref = np.asarray(reference, dtype=np.float64)
 	T, ny, nx = flux_nok.shape
 	mask2d = np.zeros((ny, nx), dtype=int) if mask is None else np.asarray(mask, dtype=int)
@@ -657,7 +661,7 @@ def match_kernels_spatial_eb(
 			p_tot = 1 + n_k0
 			A_mat, Aw_mat, sw_p, Q_m, R_m = _build_design(pix_mask, False)
 			diag_r = np.abs(np.diag(R_m))
-		Y_mat = flux_nok[:, pix_mask].T
+		Y_mat = fit_nok[:, pix_mask].T
 		c_out = np.full((T, A_mat.shape[1]), np.nan, dtype=np.float64)
 		good_f = np.all(np.isfinite(Y_mat), axis=0)
 		full_rank = diag_r.size > 0 and float(diag_r.min()) >= 1e-10 * max(float(diag_r.max()), 1e-30)

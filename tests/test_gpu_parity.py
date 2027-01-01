@@ -1486,6 +1486,27 @@ class TestGpuKernelParity(unittest.TestCase):
 		fin = np.isfinite(d_cpu)
 		assert_allclose(d_gpu[fin], d_cpu[fin], rtol=5e-3, atol=0.35)
 
+		# Also verify CPU/GPU parity with post-Stage-2 orthogonal PRNU flat + auto gain enabled
+		pf_2d = rng.normal(0.0, 3.0e-3, (NY, NX))
+		pf_2d -= np.mean(pf_2d)
+		flux_pf = flux_raw.copy() + (sky[:, None, None] - 110.0) * (0.8 * pf_2d)[None, :, :]
+		dp_cpu, rp_cpu, bp_cpu, dgp_cpu = fit_spline_strap_background(
+			flux_pf.copy(), eflux, shifts.copy(), mjd, ref_ind, gaia_df, wcs, col1, prf_2d,
+			use_gpu=False, prnu_flat=pf_2d, prnu_gain='auto', return_prnu_diff=True, **kw,
+		)
+		dp_gpu, rp_gpu, bp_gpu, dgp_gpu = fit_spline_strap_background(
+			flux_pf.copy(), eflux, shifts.copy(), mjd, ref_ind, gaia_df, wcs, col1, prf_2d,
+			use_gpu=True, prnu_flat=pf_2d, prnu_gain='auto', return_prnu_diff=True, **kw,
+		)
+		self.assertTrue(dgp_cpu['prnu_flat_applied'])
+		self.assertTrue(dgp_gpu['prnu_flat_applied'])
+		assert_allclose(dgp_gpu['prnu_gain_diag']['alpha'], dgp_cpu['prnu_gain_diag']['alpha'], atol=1e-3)
+		assert_allclose(bp_gpu, bp_cpu, rtol=5e-5, atol=5e-3)
+		assert_allclose(rp_gpu, rp_cpu, rtol=5e-5, atol=5e-3)
+		fin_p = np.isfinite(dp_cpu)
+		assert_allclose(dp_gpu[fin_p], dp_cpu[fin_p], rtol=5e-3, atol=0.35)
+		assert_allclose(dgp_gpu['_prnu_diff_3d'], dgp_cpu['_prnu_diff_3d'], rtol=5e-4, atol=5e-3)
+
 
 if __name__ == '__main__':
 	unittest.main()
