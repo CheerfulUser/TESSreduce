@@ -6,7 +6,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=32
 #SBATCH --mem=56G
-#SBATCH --time=01:15:00
+#SBATCH --time=01:35:00
 #SBATCH --tmp=8G
 #SBATCH --output=/fred/oz335/rridden/tessreduce_bkg_bench/logs/%x-%A_%a.out
 #SBATCH --error=/fred/oz335/rridden/tessreduce_bkg_bench/logs/%x-%A_%a.err

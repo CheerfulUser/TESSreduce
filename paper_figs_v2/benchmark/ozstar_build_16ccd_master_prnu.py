@@ -1579,6 +1579,77 @@ def _near_star_lc_rms(fd, dc, rc):
 	return round(float(np.median(rms_list)), 3) if rms_list else None
 
 
+def _load_full_tpf_from_astrocut_fits(full_tpf_dir, s1_cache, fk):
+	"""Load full `10k+`-frame continuous-sector cutout (`s67_south` `T~11,490`, `s94_331` `T~10,356`)
+	from `inputs_full_tpf/*.fits` paired with offline `suite_cache_t1` Gaia/WCS/PRF and interpolated
+	non-zero subpixel shifts so every frame exercises the full `order=5`/`order=1` shift loops."""
+	fits_map = {
+		's67_south': 'tess-s0067-2-4_303.115500_-55.356300_90x90_astrocut.fits',
+		's94_331': 'tess-s0094-3-2_331.873750_-80.109583_90x90_astrocut.fits',
+	}
+	npz_full = os.path.join(full_tpf_dir, f'{fk}_full.npz')
+	if os.path.isfile(npz_full):
+		return _load_suite_npz(full_tpf_dir, f'{fk}_full')
+	fn = fits_map.get(fk)
+	if not fn:
+		return None
+	fp = os.path.join(full_tpf_dir, fn)
+	if not os.path.isfile(fp):
+		return None
+
+	fd_sub = _load_suite_npz(s1_cache, fk)
+	with fits.open(fp, mode='denywrite', memmap=False) as hdul:
+		tbl = hdul[1].data
+		qual = np.asarray(tbl['QUALITY'], dtype=np.int64)
+		btjd = np.asarray(tbl['TIME'], dtype=np.float64)
+		keep = ((qual & 175) == 0) & np.isfinite(btjd)
+		fl = np.asarray(tbl['FLUX'][keep], dtype=np.float64)
+		er = np.asarray(tbl['FLUX_ERR'][keep], dtype=np.float64)
+		mjd_f = btjd[keep] + 56999.5
+
+	on_ccd = np.asarray(fd_sub['on_ccd_2d'], dtype=bool)
+	fin_on = np.isfinite(fl[:, on_ccd]) & (fl[:, on_ccd] != 0.0)
+	ok_f = np.mean(fin_on, axis=1) >= 0.75
+	fl = fl[ok_f]
+	er = er[ok_f]
+	mjd_f = mjd_f[ok_f]
+	raw_nan = (~np.isfinite(fl)) | ((fl == 0.0) & on_ccd[None, :, :]) | (~on_ccd[None, :, :])
+	with warnings.catch_warnings():
+		warnings.simplefilter('ignore', RuntimeWarning)
+		ef_2d = np.nanmedian(np.where(raw_nan, np.nan, er), axis=0).astype(np.float64)
+		med_1d = np.nanmedian(np.where(raw_nan, np.nan, fl), axis=(1, 2))
+	del er
+	ref_rel = int(np.argmin(np.where(np.isfinite(med_1d), med_1d, 1e18)))
+
+	m_sub = np.asarray(fd_sub['mjd'], dtype=np.float64)
+	sh_sub = np.asarray(fd_sub['shift'], dtype=np.float64)
+	ok_s = np.isfinite(m_sub) & np.all(np.isfinite(sh_sub), axis=1)
+	ord_s = np.argsort(m_sub[ok_s])
+	ms_o = m_sub[ok_s][ord_s]
+	sy_o = sh_sub[ok_s, 0][ord_s]
+	sx_o = sh_sub[ok_s, 1][ord_s]
+	sh_f = np.column_stack([
+		np.interp(mjd_f, ms_o, sy_o),
+		np.interp(mjd_f, ms_o, sx_o),
+	])
+	# Add tiny deterministic 1e-4 px break on exact zeros so zero-shift fast-path never triggers
+	sh_f = np.where(sh_f == 0.0, 1e-4, sh_f)
+	return dict(
+		flux_raw=np.where(raw_nan, 0.0, fl),
+		eflux=ef_2d,
+		shift=sh_f,
+		mjd=mjd_f,
+		ref_rel=ref_rel,
+		gaia_df=fd_sub['gaia_df'],
+		wcs=fd_sub['wcs'],
+		column=fd_sub['column'],
+		prf_2d=fd_sub['prf_2d'],
+		raw_nan_mask=raw_nan,
+		texp_s=fd_sub['texp_s'],
+		on_ccd_2d=on_ccd,
+	)
+
+
 def collect_and_benchmark_ozstar(
 	tessdata_dir, master_dir, ckpt_root, s1_cache, pilot_npz, gated_npz, full_tpf_dir, out_json,
 ):
@@ -1614,11 +1685,13 @@ def collect_and_benchmark_ozstar(
 	z_pil = np.load(pilot_npz, allow_pickle=False) if (pilot_npz and os.path.isfile(pilot_npz)) else None
 	z_gat = np.load(gated_npz, allow_pickle=False) if (gated_npz and os.path.isfile(gated_npz)) else None
 
+	n_jobs_use = max(1, int(os.environ.get('SLURM_CPUS_PER_TASK', '16')))
+
 	def _run_prod(fd, pf):
 		return fit_spline_strap_background(
 			fd['flux_raw'], fd['eflux'], fd['shift'].copy(), fd['mjd'], fd['ref_rel'],
 			fd['gaia_df'], fd['wcs'], fd['column'], fd['prf_2d'],
-			enable_hunt=True, n_jobs=16, raw_nan_mask=fd['raw_nan_mask'],
+			enable_hunt=True, n_jobs=n_jobs_use, raw_nan_mask=fd['raw_nan_mask'],
 			texp_seconds=fd['texp_s'], conv_strap=True, glare_flat=False,
 			strap_jackknife=True, stage2_refine=True, stage2_mode='radon',
 			stage2_streamline=True, stage2_orbit_template=True, stage2_rolling_2d=True,
@@ -1666,7 +1739,7 @@ def collect_and_benchmark_ozstar(
 		# Reference-clean 3-spot `Q5` on the 4 glare/strap test cubes (`C9`)
 		q5_rep = None
 		if plan_key in ('s67_south', 's94_331', 's94_326', 's20_c12') and dc_0 is not None and dc_m is not None:
-			q5_rep = _eval_end_to_end_q5(fd, dc_0, pf_master, dc_on_0=dc_m, n_jobs=16)
+			q5_rep = _eval_end_to_end_q5(fd, dc_0, pf_master, dc_on_0=dc_m, n_jobs=n_jobs_use)
 
 		b2_bench[plan_key] = dict(slice_diag=slice_diags[plan_key], arms=arm_out, refclean_q5=q5_rep)
 		print(
@@ -1678,14 +1751,25 @@ def collect_and_benchmark_ozstar(
 			flush=True,
 		)
 
+	# `G1`: 16-CCD modern `Sector 109-111` `Cut*of64` verification (run & checkpoint before `B3` 10k-frame loop)
+	g1_16ccd = run_16ccd_modern_s109_g1_check(tessdata_dir, master_dir)
+	os.makedirs(os.path.dirname(out_json), exist_ok=True)
+	with open(out_json + '.pre_b3.json', 'w') as fh_p:
+		json.dump(dict(
+			git_commit=_git_head_short(),
+			chip_summaries={k: {sk: sv for sk, sv in v.items() if sk != 'per_donor'} for k, v in chip_summaries.items()},
+			benchmark_9field_slices=slice_diags,
+			b2_6cube_ablation_and_q5=b2_bench,
+			g1_16ccd_modern_s109_check=g1_16ccd,
+		), fh_p, indent=2)
+
 	# `B3`: `>= 3` repeat full `10k`-frame sector timings (`prnu_flat=None` vs `master_16ccd_lco`, interleaved)
 	b3_timings = {}
 	if full_tpf_dir and os.path.isdir(full_tpf_dir):
-		for fk in ('s67_south', 's94_331'):
-			npz_full = os.path.join(full_tpf_dir, f'{fk}_full.npz')
-			if not os.path.isfile(npz_full):
+		for fk in ('s94_331', 's67_south'):
+			fd_f = _load_full_tpf_from_astrocut_fits(full_tpf_dir, s1_cache, fk)
+			if fd_f is None:
 				continue
-			fd_f = _load_suite_npz(full_tpf_dir, f'{fk}_full')
 			pf_f = slices_payload[f'{fk}_master_lt4'].astype(np.float64)
 			t_off, t_on = [], []
 			# Warmup + 3 interleaved pairs
@@ -1702,6 +1786,7 @@ def collect_and_benchmark_ozstar(
 			b3_timings[fk] = dict(
 				n_frames=int(fd_f['flux_raw'].shape[0]),
 				n_repeats=3,
+				n_jobs=n_jobs_use,
 				t_off_s=t_off,
 				t_on_s=t_on,
 				median_off_s=round(med_off, 3),
@@ -1711,9 +1796,6 @@ def collect_and_benchmark_ozstar(
 			print(f"  [B3 {fk}] {b3_timings[fk]}", flush=True)
 			del fd_f
 			gc.collect()
-
-	# `G1`: 16-CCD modern `Sector 109-111` `Cut*of64` verification
-	g1_16ccd = run_16ccd_modern_s109_g1_check(tessdata_dir, master_dir)
 
 	full_report = dict(
 		git_commit=_git_head_short(),
@@ -1821,7 +1903,7 @@ def main():
 	ap.add_argument('--tessdata-dir', default='/fred/oz335/TESSdata')
 	ap.add_argument('--master-dir', default='/fred/oz335/rridden/tessreduce_master_prnu')
 	ap.add_argument('--ckpt-root', default='/fred/oz335/rridden/tessreduce_bkg_bench/master_prnu_16ccd_ckpt')
-	ap.add_argument('--s1-cache', default='/fred/oz335/rridden/tessreduce_bkg_bench/s1_suite_cache')
+	ap.add_argument('--s1-cache', default='/fred/oz335/rridden/tessreduce_bkg_bench/inputs/suite_cache_t1')
 	ap.add_argument('--full-tpf-dir', default='/fred/oz335/rridden/tessreduce_bkg_bench/inputs_full_tpf')
 	ap.add_argument('--pilot-npz', default='/fred/oz335/rridden/tessreduce_bkg_bench/results_prnu_pilot/multisector_prnu_pilot_maps.npz')
 	ap.add_argument('--gated-npz', default='/fred/oz335/rridden/tessreduce_bkg_bench/results_prnu_gated/gated_multisector_prnu_maps.npz')

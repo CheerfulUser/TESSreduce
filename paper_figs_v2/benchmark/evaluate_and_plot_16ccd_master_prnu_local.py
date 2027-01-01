@@ -299,6 +299,7 @@ def main():
 	q_hi = [max(csum[k]['master_diag']['sig_true_pct_quadrants']) for k in chips]
 
 	ax = axes1[0, 0]
+	ax.axhline(1.0, color='0.55', lw=0.7, ls=':')
 	ax.bar(xc - 0.18, r_sh_16, width=0.34, color='black', label=r'Split-Half $r_{\mathrm{AB}}$ ($<4\,$px)')
 	ax.bar(xc + 0.18, cov_16, width=0.34, color='royalblue', label='Active Pixel Coverage')
 	ax.set_xticks(xc)
@@ -346,12 +347,13 @@ def main():
 
 	arm_defs = [
 		('no_flat', 'No Flat', 'black'),
-		('gated_nd3', r'Gated ($n\ge 3$, 10-Cap)', '0.58'),
+		('gated_nd3', r'Gated ($n\ge 3$, 10-Cap)', '0.62'),
+		('pilot_masked_to_gated', r'Pilot Masked ($n\ge 3$)', '#d95f02'),
 		('pilot_full', 'Pilot Cutout (10-Cap)', '#1b9e77'),
 		('master_16ccd_lco', '16-CCD Master (LCO)', 'royalblue'),
 	]
 	avail_arms = [(ak, al, ac) for (ak, al, ac) in arm_defs if ak in b2['s67_south']['arms']]
-	wb = 0.78 / max(len(avail_arms), 1)
+	wb = 0.82 / max(len(avail_arms), 1)
 
 	ax = axes1[1, 0]
 	all_m = []
@@ -363,10 +365,10 @@ def main():
 	ax.axhline(1.0, color='0.45', lw=0.8, ls=':')
 	ax.set_xticks(xp)
 	ax.set_xticklabels(short_lbls, rotation=15)
-	ax.set_ylim(0.0, 1.48 * max(all_m))
+	ax.set_ylim(0.0, 1.58 * max(all_m))
 	ax.set_ylabel(r'Peak-Glare Sky MAD ($\sigma$)')
 	ax.set_title('Coverage and Donor-Gate Ablation: Peak-Glare Sky MAD')
-	ax.legend(loc='upper left', frameon=True, borderpad=0.25, labelspacing=0.18)
+	ax.legend(loc='upper left', ncol=2, frameon=True, borderpad=0.25, labelspacing=0.18, columnspacing=0.7)
 
 	ax = axes1[1, 1]
 	all_w = []
@@ -377,10 +379,10 @@ def main():
 		ax.bar(xp + off, vals, width=wb * 0.92, color=ac, label=al)
 	ax.set_xticks(xp)
 	ax.set_xticklabels(short_lbls, rotation=15)
-	ax.set_ylim(0.0, 1.45 * max([0.25] + all_w))
+	ax.set_ylim(0.0, 1.58 * max([0.25] + all_w))
 	ax.set_ylabel(r'Coherent $1$--$2\,$px Variance ($\sigma^2$)')
 	ax.set_title(r'Elevated-Sky $1$--$2\,$px Coherent Speckle Variance')
-	ax.legend(loc='upper left', frameon=True, borderpad=0.25, labelspacing=0.18)
+	ax.legend(loc='upper left', ncol=2, frameon=True, borderpad=0.25, labelspacing=0.18, columnspacing=0.7)
 
 	for ci_lc, (ax_lc, tname, post_days) in enumerate((
 		(axes1[2, 0], 'sn2020ghq', 2.5),
@@ -406,8 +408,7 @@ def main():
 		ax_lc.axhline(0.0, color='0.5', lw=0.8, ls=':')
 		ax_lc.axvline(0.0, color='0.65', lw=0.7, ls='--')
 		ax_lc.set_xlabel(r'Time Relative to Baseline End $t - t_0$ (d)')
-		if ci_lc == 0:
-			ax_lc.set_ylabel(r'Relative Flux ($\mathrm{e^-\,s^{-1}}$)')
+		ax_lc.set_ylabel(r'Relative Flux ($\mathrm{e^-\,s^{-1}}$)')
 		ax_lc.set_title(t_cfg['label'])
 		ax_lc.legend(loc='upper left', frameon=True, borderpad=0.3, labelspacing=0.2)
 
@@ -438,13 +439,13 @@ def main():
 			),
 			(
 				fr['z0'], (-4.0, 4.0),
-				(r'(b) Spline + Stage-2 No Flat' + '\n' if ri == 0 else '')
+				(r'(b) Spline + Stage-2 No Flat ($\sigma$)' + '\n' if ri == 0 else '')
 				+ f"MAD {fr['pk_mad_0']:.2f}, Blk6 {fr['pk_blk_0']:.2f}",
 				None,
 			),
 			(
 				fr['z1'], (-4.0, 4.0),
-				(r'(c) + 16-CCD Post-S2 PRNU' + '\n' if ri == 0 else '')
+				(r'(c) + 16-CCD Post-S2 PRNU ($\sigma$)' + '\n' if ri == 0 else '')
 				+ f"MAD {fr['pk_mad_1']:.2f}, Blk6 {fr['pk_blk_1']:.2f}",
 				None,
 			),
