@@ -4,7 +4,7 @@
 #SBATCH --partition=milan
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
+#SBATCH --cpus-per-task=32
 #SBATCH --mem=12G
 #SBATCH --tmp=6G
 #SBATCH --time=00:25:00
@@ -27,7 +27,7 @@ mkdir -p "${NUMBA_CACHE_DIR}" "${MPLCONFIGDIR}" /fred/oz335/rridden/tessreduce_b
 export TESSDATA="/fred/oz335/TESSdata"
 export BENCH_IN="/fred/oz335/rridden/tessreduce_bkg_bench/inputs"
 export BENCH_OUT="/fred/oz335/rridden/tessreduce_bkg_bench/results_prnu_gated"
-export N_JOBS=16
+export N_JOBS="${SLURM_CPUS_PER_TASK:-16}"
 
 cd /fred/oz335/rridden/code/tessreduce
 echo "Host=$(hostname) CPUs=${SLURM_CPUS_PER_TASK} GitSHA=$(git rev-parse --short HEAD) Start=$(date -Is)"

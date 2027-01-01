@@ -6870,6 +6870,15 @@ def _estimate_prnu_scalar_gain_eb(
 	sl_proj = _project_out_spline_2d(sl_2d, p_2d, By, Bx, P_pen)
 	pf_fit_2d = _project_out_spline_2d(np.where(p_2d > 0.0, pf_proj, np.nan), p_2d, By, Bx, P_pen)
 
+	# Symmetrically match both slope and flat in the `< 4 px` B3 Starlet band (after rejecting
+	# `|sl_proj| >= 0.020` star-edge shift dipoles) so `4-10 px` scattered-light mounds cannot
+	# attenuate `r_00` or bias `alpha`.
+	valid_sl = (p_2d > 0.0) & np.isfinite(sl_proj) & np.isfinite(pf_fit_2d) & (np.abs(sl_proj) < 0.020)
+	if int(np.sum(valid_sl)) < min_pix:
+		valid_sl = (p_2d > 0.0) & np.isfinite(sl_proj) & np.isfinite(pf_fit_2d) & (np.abs(sl_proj) < 0.045)
+	sl_lt4_2d = np.where(valid_sl, _b3_atrous_lt4(np.where(valid_sl, sl_proj, 0.0)), np.nan)
+	pf_lt4_2d = np.where(valid_sl, _b3_atrous_lt4(np.where(valid_sl, pf_fit_2d, 0.0)), np.nan)
+
 	min_lag_pix = min(120, max(36, int(0.12 * ny * nx)))
 	lags = {}
 	for dy in (-1, 0, 1):
@@ -6878,9 +6887,9 @@ def _estimate_prnu_scalar_gain_eb(
 			xa0, xa1 = max(0, dx), min(nx, nx + dx)
 			yb0, yb1 = max(0, -dy), min(ny, ny - dy)
 			xb0, xb1 = max(0, -dx), min(nx, nx - dx)
-			a = pf_fit_2d[ya0:ya1, xa0:xa1]
-			b = sl_proj[yb0:yb1, xb0:xb1]
-			m = np.isfinite(a) & np.isfinite(b) & (np.abs(a) > 1e-7) & (np.abs(b) < 0.045)
+			a = pf_lt4_2d[ya0:ya1, xa0:xa1]
+			b = sl_lt4_2d[yb0:yb1, xb0:xb1]
+			m = np.isfinite(a) & np.isfinite(b) & (np.abs(a) > 1e-7) & (np.abs(b) < 0.020)
 			if int(np.sum(m)) >= min_lag_pix:
 				sa = float(np.std(a[m]))
 				sb_v = float(np.std(b[m]))
@@ -6896,15 +6905,15 @@ def _estimate_prnu_scalar_gain_eb(
 			max_off_r=round(float(max_off), 4), reason='lag_gate_rejected',
 		)
 
-	sl_v = sl_proj[ys[good_p], xs[good_p]]
-	pf_g = pf_fit_2d[ys[good_p], xs[good_p]]
+	sl_v = sl_lt4_2d[ys[good_p], xs[good_p]]
+	pf_g = pf_lt4_2d[ys[good_p], xs[good_p]]
 	wp_g = den_p[good_p]
-	ok_g = np.isfinite(sl_v) & np.isfinite(pf_g) & (np.abs(sl_v) < 0.045)
+	ok_g = np.isfinite(sl_v) & np.isfinite(pf_g) & (np.abs(pf_g) > 1e-8) & (np.abs(sl_v) < 0.020)
 	if int(np.sum(ok_g)) < min_pix:
 		return 0.0, dict(mode='auto', alpha=0.0, reason='no_clean_slopes')
 
 	sl_c, pf_c, wp_c = sl_v[ok_g], pf_g[ok_g], wp_g[ok_g]
-	sig_sl = np.sqrt(1.0 / np.maximum(wp_c, 1.0) + (2.5e-4) ** 2)
+	sig_sl = np.sqrt(0.8553 / np.maximum(wp_c, 1.0) + (2.5e-4) ** 2)
 	alpha = 1.0
 	s_xx = 0.0
 	for _ in range(4):
@@ -6919,18 +6928,18 @@ def _estimate_prnu_scalar_gain_eb(
 
 	se_a = 1.0 / float(np.sqrt(max(s_xx, 1e-18)))
 	snr_a = alpha / max(se_a, 1e-9)
-	if alpha <= 0.0 or snr_a < 4.0 or alpha > 1.65:
+	if alpha <= 0.0 or snr_a < 4.0 or alpha > 2.60:
 		return 0.0, dict(
 			mode='auto', alpha=0.0, raw_alpha=round(float(alpha), 4),
 			snr=round(float(snr_a), 2), r_00=round(float(r00), 4),
 			reason='snr_or_mismatch_rejected',
 		)
 
-	tau2 = 0.35 ** 2
+	tau2 = 0.45 ** 2
 	var_a = se_a ** 2
 	alpha_eb = (alpha / var_a + 1.0 / tau2) / (1.0 / var_a + 1.0 / tau2)
 	ramp = _c1_hermite_ramp(r00, 0.25, 0.40) * _c1_hermite_ramp(snr_a, 4.0, 7.0)
-	alpha_use = float(np.clip(ramp * alpha_eb, 0.0, 1.40))
+	alpha_use = float(np.clip(ramp * alpha_eb, 0.0, 2.30))
 
 	# Measure residual scalar sky-slope offset `beta0` (one-sided `R_emp` bias when Stage-2 is off)
 	sl_raw_c = sl_2d[ys[good_p], xs[good_p]][ok_g]

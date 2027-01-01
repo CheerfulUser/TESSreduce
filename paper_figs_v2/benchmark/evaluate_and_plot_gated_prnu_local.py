@@ -14,11 +14,13 @@ and renders:
   - `../data/benchmark/bkg_review/ozstar_prnu_gated/fig_multisector_prnu_gated_summary_and_lcs.png`
   - `../data/benchmark/bkg_review/ozstar_prnu_gated/local_gated_prnu_full_eval.json`
 """
+import argparse
 import contextlib
 import gc
 import io
 import json
 import os
+import pickle
 import shutil
 import sys
 import time
@@ -155,10 +157,15 @@ def _run_transient_arm(t_cfg, prnu_flat=None):
 
 
 def main():
+	ap = argparse.ArgumentParser()
+	ap.add_argument('--replot-only', action='store_true')
+	args = ap.parse_args()
+
 	t0 = time.perf_counter()
 	os.makedirs(GATED_DIR, exist_ok=True)
 	oz_json_p = os.path.join(GATED_DIR, 'gated_multisector_prnu_results.json')
 	oz_npz_p = os.path.join(GATED_DIR, 'gated_multisector_prnu_maps.npz')
+	cache_pkl_p = os.path.join(GATED_DIR, 'local_curves_and_2d_cache.pkl')
 	with open(oz_json_p, 'r') as fh:
 		oz_res = json.load(fh)
 	maps = np.load(oz_npz_p)
@@ -166,109 +173,121 @@ def main():
 	mod_ffi_p = os.path.join(PILOT_DIR, 'modern_epoch_samechip_prnu_check.json')
 	mod_ffi = json.load(open(mod_ffi_p, 'r')) if os.path.isfile(mod_ffi_p) else {'checks': []}
 
-	# 1. Run all 6 transient benchmark targets
-	t_by_name = {t['name']: t for t in TARGETS}
-	lc_eval = {}
-	lc_curves = {}
-	for tname in ('sn2020ghq', 'sn2020fqv', 'ftl', 'sn2020yzo', 'sn2020cdj', 'sn2020adw'):
-		t_cfg = t_by_name[tname]
-		r_0 = _run_transient_arm(t_cfg, prnu_flat=None)
-		if f'{tname}_eb_lt4' in maps.files:
-			pf_use = np.asarray(maps[f'{tname}_eb_lt4'], dtype=np.float64)
-			arm_mode = 'matched_gated_lt4'
-		else:
-			# Verify mismatched-chip flat is cleanly gated to alpha == 0.0 on `sn2020cdj` / `sn2020adw`
-			pf_raw_m = np.asarray(maps['sn2020fqv_eb_lt4'], dtype=np.float64)
-			with fits.open(t_cfg['tpf'], memmap=True) as h_t:
-				fl_sh = h_t[1].data['FLUX'].shape[1:]
-			pf_use = np.zeros(fl_sh, dtype=np.float64)
-			hy = min(fl_sh[0], pf_raw_m.shape[0])
-			hx = min(fl_sh[1], pf_raw_m.shape[1])
-			pf_use[:hy, :hx] = pf_raw_m[:hy, :hx]
-			arm_mode = 'mismatched_flat_null_gate_check'
+	if args.replot_only and os.path.isfile(cache_pkl_p):
+		with open(cache_pkl_p, 'rb') as fpk:
+			ck_local = pickle.load(fpk)
+		lc_eval = ck_local['lc_eval']
+		lc_curves = ck_local['lc_curves']
+		fig_rows = ck_local['fig_rows']
+		for fr in fig_rows:
+			fr['f_res'] = oz_res['fields'][fr['key']]
+		print(f"Loaded local transient & 2D cache from {cache_pkl_p}", flush=True)
+	else:
+		# 1. Run all 6 transient benchmark targets
+		t_by_name = {t['name']: t for t in TARGETS}
+		lc_eval = {}
+		lc_curves = {}
+		for tname in ('sn2020ghq', 'sn2020fqv', 'ftl', 'sn2020yzo', 'sn2020cdj', 'sn2020adw'):
+			t_cfg = t_by_name[tname]
+			r_0 = _run_transient_arm(t_cfg, prnu_flat=None)
+			if f'{tname}_eb_lt4' in maps.files:
+				pf_use = np.asarray(maps[f'{tname}_eb_lt4'], dtype=np.float64)
+				arm_mode = 'matched_gated_lt4'
+			else:
+				# Verify mismatched-chip flat is cleanly gated to alpha == 0.0 on `sn2020cdj` / `sn2020adw`
+				pf_raw_m = np.asarray(maps['sn2020fqv_eb_lt4'], dtype=np.float64)
+				with fits.open(t_cfg['tpf'], memmap=True) as h_t:
+					fl_sh = h_t[1].data['FLUX'].shape[1:]
+				pf_use = np.zeros(fl_sh, dtype=np.float64)
+				hy = min(fl_sh[0], pf_raw_m.shape[0])
+				hx = min(fl_sh[1], pf_raw_m.shape[1])
+				pf_use[:hy, :hx] = pf_raw_m[:hy, :hx]
+				arm_mode = 'mismatched_flat_null_gate_check'
 
-		r_1 = _run_transient_arm(t_cfg, prnu_flat=pf_use)
-		m_both = np.isfinite(r_0['flux']) & np.isfinite(r_1['flux'])
-		df_rms = float(np.sqrt(np.mean((r_1['flux'][m_both] - r_0['flux'][m_both]) ** 2))) if np.any(m_both) else 0.0
-		lc_eval[tname] = dict(
-			label=t_cfg['label'],
-			mode=arm_mode,
-			no_flat=dict(
-				pre_rms=r_0['pre_rms'], pre_mad=r_0['pre_mad'],
-				nokernel_pre_rms=r_0['nokernel_pre_rms'], nokernel_pre_mad=r_0['nokernel_pre_mad'],
-				glare_rms=r_0['glare_rms'],
-			),
-			gated_a_exact_lt4=dict(
-				prnu_flat_applied=r_1['prnu_flat_applied'],
-				prnu_gain_diag=r_1['prnu_gain_diag'],
-				pre_rms=r_1['pre_rms'], pre_mad=r_1['pre_mad'],
-				nokernel_pre_rms=r_1['nokernel_pre_rms'], nokernel_pre_mad=r_1['nokernel_pre_mad'],
-				glare_rms=r_1['glare_rms'],
-				delta_flux_rms=round(df_rms, 5),
-			),
-		)
-		lc_curves[tname] = (t_cfg, r_0, r_1)
-		print(
-			f"[LC {tname:10s}] ({arm_mode}) applied={r_1['prnu_flat_applied']} alpha={r_1['prnu_gain_diag'].get('alpha')} | "
-			f"pre_rms: {r_0['pre_rms']:.4f} -> {r_1['pre_rms']:.4f} | pre_mad: {r_0['pre_mad']:.4f} -> {r_1['pre_mad']:.4f} | "
-			f"nokern_mad: {r_0['nokernel_pre_mad']:.4f} -> {r_1['nokernel_pre_mad']:.4f} | "
-			f"glare_rms: {r_0['glare_rms']:.4f} -> {r_1['glare_rms']:.4f} e-/s",
-			flush=True,
-		)
+			r_1 = _run_transient_arm(t_cfg, prnu_flat=pf_use)
+			m_both = np.isfinite(r_0['flux']) & np.isfinite(r_1['flux'])
+			df_rms = float(np.sqrt(np.mean((r_1['flux'][m_both] - r_0['flux'][m_both]) ** 2))) if np.any(m_both) else 0.0
+			lc_eval[tname] = dict(
+				label=t_cfg['label'],
+				mode=arm_mode,
+				no_flat=dict(
+					pre_rms=r_0['pre_rms'], pre_mad=r_0['pre_mad'],
+					nokernel_pre_rms=r_0['nokernel_pre_rms'], nokernel_pre_mad=r_0['nokernel_pre_mad'],
+					glare_rms=r_0['glare_rms'],
+				),
+				gated_a_exact_lt4=dict(
+					prnu_flat_applied=r_1['prnu_flat_applied'],
+					prnu_gain_diag=r_1['prnu_gain_diag'],
+					pre_rms=r_1['pre_rms'], pre_mad=r_1['pre_mad'],
+					nokernel_pre_rms=r_1['nokernel_pre_rms'], nokernel_pre_mad=r_1['nokernel_pre_mad'],
+					glare_rms=r_1['glare_rms'],
+					delta_flux_rms=round(df_rms, 5),
+				),
+			)
+			lc_curves[tname] = (t_cfg, r_0, r_1)
+			print(
+				f"[LC {tname:10s}] ({arm_mode}) applied={r_1['prnu_flat_applied']} alpha={r_1['prnu_gain_diag'].get('alpha')} | "
+				f"pre_rms: {r_0['pre_rms']:.4f} -> {r_1['pre_rms']:.4f} | pre_mad: {r_0['pre_mad']:.4f} -> {r_1['pre_mad']:.4f} | "
+				f"nokern_mad: {r_0['nokernel_pre_mad']:.4f} -> {r_1['nokernel_pre_mad']:.4f} | "
+				f"glare_rms: {r_0['glare_rms']:.4f} -> {r_1['glare_rms']:.4f} e-/s",
+				flush=True,
+			)
 
-	# 2. Extract peak-glare 2D residual frames for 5 representative benchmark cubes
-	row_specs = [
-		('s67_south', 'S67 South (200 s)'),
-		('s94_331', 'S94 331 (200 s)'),
-		('s94_326', 'S94 326 (200 s)'),
-		('s43_ecl', 'S43 Ecliptic (600 s)'),
-		('s20_c12', 'S20 C12 (1800 s)'),
-	]
-	fig_rows = []
-	for key, title in row_specs:
-		fd = _load_suite_npz(S1_CACHE, key)
-		e_l4 = np.asarray(maps[f'{key}_eb_lt4'], dtype=np.float64)
-		dc_0, rc_0, B_0, _ = _run_production_arm(fd, prnu_flat=None, n_jobs=8)
-		dc_1, _, _, dg_1 = _run_production_arm(fd, prnu_flat=e_l4, n_jobs=8)
+		# 2. Extract peak-glare 2D residual frames for 5 representative benchmark cubes
+		row_specs = [
+			('s67_south', 'S67 South (200 s)'),
+			('s94_331', 'S94 331 (200 s)'),
+			('s94_326', 'S94 326 (200 s)'),
+			('s43_ecl', 'S43 Ecliptic (600 s)'),
+			('s20_c12', 'S20 C12 (1800 s)'),
+		]
+		fig_rows = []
+		for key, title in row_specs:
+			fd = _load_suite_npz(S1_CACHE, key)
+			e_l4 = np.asarray(maps[f'{key}_eb_lt4'], dtype=np.float64)
+			dc_0, rc_0, B_0, _ = _run_production_arm(fd, prnu_flat=None, n_jobs=8)
+			dc_1, _, _, dg_1 = _run_production_arm(fd, prnu_flat=e_l4, n_jobs=8)
 
-		ef_2d = np.nanmedian(fd['eflux'], axis=0) if fd['eflux'].ndim == 3 else fd['eflux']
-		s1_cols = physical_strap_columns(dc_0.shape[2], fd['column'], expand=1)
-		s5_cols = physical_strap_columns(dc_0.shape[2], fd['column'], expand=5)
-		w_st, _, sig_q, sat_m, _ = build_spline_static_weights(
-			np.where(fd['on_ccd_2d'], rc_0, np.nan), ef_2d, fd['gaia_df'], fd['wcs'], s1_cols
-		)
-		sky_mask = fd['on_ccd_2d'] & (~sat_m) & (w_st > 0.55)
-		off_2d = sky_mask.copy()
-		if len(s5_cols):
-			off_2d[:, s5_cols] = False
+			ef_2d = np.nanmedian(fd['eflux'], axis=0) if fd['eflux'].ndim == 3 else fd['eflux']
+			s1_cols = physical_strap_columns(dc_0.shape[2], fd['column'], expand=1)
+			s5_cols = physical_strap_columns(dc_0.shape[2], fd['column'], expand=5)
+			w_st, _, sig_q, sat_m, _ = build_spline_static_weights(
+				np.where(fd['on_ccd_2d'], rc_0, np.nan), ef_2d, fd['gaia_df'], fd['wcs'], s1_cols
+			)
+			sky_mask = fd['on_ccd_2d'] & (~sat_m) & (w_st > 0.55)
+			off_2d = sky_mask.copy()
+			if len(s5_cols):
+				off_2d[:, s5_cols] = False
 
-		sky_1d = np.nanmedian(B_0, axis=(1, 2))
-		pk = int(np.nanargmax(np.where(np.isfinite(sky_1d), sky_1d, -1e18)))
-		sig_pk = np.sqrt(np.maximum(B_0[pk], 0.0) / max(float(fd['texp_s']), 1.0) + float(sig_q) ** 2)
-		z0 = np.where(fd['on_ccd_2d'], dc_0[pk] / np.maximum(sig_pk, 0.4), np.nan)
-		z1 = np.where(fd['on_ccd_2d'], dc_1[pk] / np.maximum(sig_pk, 0.4), np.nan)
+			sky_1d = np.nanmedian(B_0, axis=(1, 2))
+			pk = int(np.nanargmax(np.where(np.isfinite(sky_1d), sky_1d, -1e18)))
+			sig_pk = np.sqrt(np.maximum(B_0[pk], 0.0) / max(float(fd['texp_s']), 1.0) + float(sig_q) ** 2)
+			z0 = np.where(fd['on_ccd_2d'], dc_0[pk] / np.maximum(sig_pk, 0.4), np.nan)
+			z1 = np.where(fd['on_ccd_2d'], dc_1[pk] / np.maximum(sig_pk, 0.4), np.nan)
 
-		fig_rows.append(dict(
-			key=key,
-			title=title,
-			e_pct=np.where(fd['on_ccd_2d'], 100.0 * e_l4, np.nan),
-			z0=z0,
-			z1=z1,
-			dz=z0 - z1,
-			pk_mad_0=_mad_sigma(z0[sky_mask]),
-			pk_mad_1=_mad_sigma(z1[sky_mask]),
-			pk_blk_0=_blk6_rms(z0, off_2d),
-			pk_blk_1=_blk6_rms(z1, off_2d),
-			alpha_hat=dg_1.get('prnu_gain_diag', {}).get('alpha', 0.0),
-			f_res=oz_res['fields'][key],
-		))
+			fig_rows.append(dict(
+				key=key,
+				title=title,
+				e_pct=np.where(fd['on_ccd_2d'], 100.0 * e_l4, np.nan),
+				z0=z0,
+				z1=z1,
+				dz=z0 - z1,
+				pk_mad_0=_mad_sigma(z0[sky_mask]),
+				pk_mad_1=_mad_sigma(z1[sky_mask]),
+				pk_blk_0=_blk6_rms(z0, off_2d),
+				pk_blk_1=_blk6_rms(z1, off_2d),
+				alpha_hat=dg_1.get('prnu_gain_diag', {}).get('alpha', 0.0),
+				f_res=oz_res['fields'][key],
+			))
+		with open(cache_pkl_p, 'wb') as fpk:
+			pickle.dump(dict(lc_eval=lc_eval, lc_curves=lc_curves, fig_rows=fig_rows), fpk)
 
 	# 3. Render Figure 1: 5 x 4 2D Gated `< 4 px` PRNU Flat & Peak-Glare Residual Comparison
 	_apply_house_rc()
 	fig, axes = plt.subplots(
 		len(fig_rows), 4,
 		figsize=(3.0 * FIG_WIDTH, 0.80 * len(fig_rows) * FIG_WIDTH),
-		gridspec_kw={'wspace': 0.34, 'hspace': 0.44},
+		gridspec_kw={'wspace': 0.42, 'hspace': 0.44},
 	)
 	for ri, fr in enumerate(fig_rows):
 		f_res = fr['f_res']
@@ -281,7 +300,7 @@ def main():
 				fr['e_pct'], (-0.20, 0.20),
 				(r'(a) Gated $<4\,$px PRNU (\%)' + '\n' if ri == 0 else '')
 				+ f"$N={n_don}$, $r_{{\\mathrm{{AB}}}}={r_sh:.2f}$, $\\hat{{\\alpha}}={fr['alpha_hat']:.2f}$",
-				r'PRNU (\%)',
+				None,
 			),
 			(
 				fr['z0'], (-4.0, 4.0),
@@ -345,7 +364,7 @@ def main():
 	ax_a.set_xticks(x_pos)
 	ax_a.set_xticklabels(short_lbls, rotation=15)
 	ymax_a = max([1.15] + r_lt4 + r_t00 + a_hat)
-	ax_a.set_ylim(-0.05, 1.32 * ymax_a)
+	ax_a.set_ylim(-0.05, 1.56 * ymax_a)
 	ax_a.set_ylabel('Correlation / Scalar Gain')
 	ax_a.set_title(r'Multi-Sector Split-Half $r_{\mathrm{AB}}$, Target $r_{00}$, and Gain $\hat{\alpha}$')
 	ax_a.legend(loc='upper right', frameon=True, borderpad=0.3, labelspacing=0.2)
@@ -357,7 +376,7 @@ def main():
 	ax_b.set_xticks(x_pos)
 	ax_b.set_xticklabels(short_lbls, rotation=15)
 	ymax_b = max([0.25] + w1_0 + w1_1)
-	ax_b.set_ylim(0.0, 1.30 * ymax_b)
+	ax_b.set_ylim(0.0, 1.42 * ymax_b)
 	ax_b.set_ylabel(r'Coherent $1$--$2\,$px Variance ($\sigma^2$)')
 	ax_b.set_title(r'Elevated-Sky $1$--$2\,$px Coherent Speckle Variance')
 	ax_b.legend(loc='upper left', frameon=True, borderpad=0.3, labelspacing=0.2)
