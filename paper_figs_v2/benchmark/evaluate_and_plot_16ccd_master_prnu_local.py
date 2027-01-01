@@ -211,6 +211,7 @@ def main():
 	ap = argparse.ArgumentParser()
 	ap.add_argument('--replot-only', action='store_true')
 	ap.add_argument('--refresh-targets', default='', help='Comma-separated target names to recompute in cache')
+	ap.add_argument('--refresh-mismatch', action='store_true', help='Recompute wrong-chip mismatch null control on sn2020ghq')
 	ap.add_argument('--prnu-dir', default=None)
 	args = ap.parse_args()
 
@@ -232,7 +233,7 @@ def main():
 		head_sha = oz_res.get('git_commit')
 
 	refresh_set = {s.strip() for s in args.refresh_targets.split(',') if s.strip()}
-	if (args.replot_only or refresh_set) and os.path.isfile(cache_pkl_p):
+	if (args.replot_only or refresh_set or args.refresh_mismatch) and os.path.isfile(cache_pkl_p):
 		with open(cache_pkl_p, 'rb') as fpk:
 			ck = pickle.load(fpk)
 		lc_eval = ck['lc_eval']
@@ -240,7 +241,7 @@ def main():
 		mismatch_ctrl = ck['mismatch_ctrl']
 		fig_rows = ck['fig_rows']
 		print(f'Loaded cache {cache_pkl_p}', flush=True)
-		if refresh_set:
+		if refresh_set or args.refresh_mismatch:
 			t_by_name = {t['name']: t for t in TARGETS}
 			for tname in sorted(refresh_set):
 				t_cfg = dict(t_by_name[tname])
@@ -275,22 +276,24 @@ def main():
 					f"pre_mad: {r_0['pre_mad']:.4f} -> {r_1['pre_mad']:.4f}",
 					flush=True,
 				)
-			if 'sn2020cdj' in refresh_set:
-				t_cdj = t_by_name['sn2020cdj']
+			if args.refresh_mismatch or ('sn2020ghq' in refresh_set):
+				t_ctrl = t_by_name['sn2020ghq']
 				pf_wrong_src = np.asarray(slices['s94_331_master_lt4'], dtype=np.float64)
-				with fits.open(t_cdj['tpf'], memmap=True) as h_t:
-					sh_cdj = h_t[1].data['FLUX'].shape[1:]
-				pf_wrong = np.zeros(sh_cdj, dtype=np.float64)
-				hy, hx = min(sh_cdj[0], pf_wrong_src.shape[0]), min(sh_cdj[1], pf_wrong_src.shape[1])
+				with fits.open(t_ctrl['tpf'], memmap=True) as h_t:
+					sh_ctrl = h_t[1].data['FLUX'].shape[1:]
+				pf_wrong = np.zeros(sh_ctrl, dtype=np.float64)
+				hy, hx = min(sh_ctrl[0], pf_wrong_src.shape[0]), min(sh_ctrl[1], pf_wrong_src.shape[1])
 				pf_wrong[:hy, :hx] = pf_wrong_src[:hy, :hx]
-				r_cdj_0 = lc_curves['sn2020cdj'][1]
-				r_cdj_bad = _run_transient_arm(t_cdj, prnu_flat=pf_wrong)
-				m_b = np.isfinite(r_cdj_0['flux']) & np.isfinite(r_cdj_bad['flux'])
+				r_ctrl_0 = lc_curves['sn2020ghq'][1]
+				r_ctrl_bad = _run_transient_arm(t_ctrl, prnu_flat=pf_wrong)
+				m_b = np.isfinite(r_ctrl_0['flux']) & np.isfinite(r_ctrl_bad['flux'])
 				mismatch_ctrl = dict(
+					target='sn2020ghq',
+					wrong_flat='s94_331_master_lt4',
 					computed_at_commit=head_sha,
-					applied=r_cdj_bad['prnu_flat_applied'],
-					prnu_gain_diag=r_cdj_bad['prnu_gain_diag'],
-					delta_flux_rms=round(float(np.sqrt(np.mean((r_cdj_bad['flux'][m_b] - r_cdj_0['flux'][m_b]) ** 2))), 6),
+					applied=r_ctrl_bad['prnu_flat_applied'],
+					prnu_gain_diag=r_ctrl_bad['prnu_gain_diag'],
+					delta_flux_rms=round(float(np.sqrt(np.mean((r_ctrl_bad['flux'][m_b] - r_ctrl_0['flux'][m_b]) ** 2))), 6),
 				)
 			if 'sn2020adw' in lc_eval:
 				lc_eval['sn2020adw']['label'] = 'SN 2020adw (S20)'
@@ -309,7 +312,8 @@ def main():
 			m_both = np.isfinite(r_0['flux']) & np.isfinite(r_1['flux'])
 			df_rms = float(np.sqrt(np.mean((r_1['flux'][m_both] - r_0['flux'][m_both]) ** 2))) if np.any(m_both) else 0.0
 			lc_eval[tname] = dict(
-				label=t_cfg['label'],
+				label='SN 2020adw (S20)' if tname == 'sn2020adw' else t_cfg['label'],
+				computed_at_commit=head_sha,
 				no_flat=dict(
 					pre_rms=r_0['pre_rms'], pre_mad=r_0['pre_mad'],
 					nokernel_pre_rms=r_0['nokernel_pre_rms'], nokernel_pre_mad=r_0['nokernel_pre_mad'],
@@ -334,21 +338,24 @@ def main():
 				flush=True,
 			)
 
-		# Explicit wrong-chip mismatch null control on `sn2020cdj`
-		t_cdj = t_by_name['sn2020cdj']
+		# Explicit wrong-chip mismatch null control on high-glare `sn2020ghq` (`n_hi = 285`)
+		t_ctrl = t_by_name['sn2020ghq']
 		pf_wrong_src = np.asarray(slices['s94_331_master_lt4'], dtype=np.float64)
-		with fits.open(t_cdj['tpf'], memmap=True) as h_t:
-			sh_cdj = h_t[1].data['FLUX'].shape[1:]
-		pf_wrong = np.zeros(sh_cdj, dtype=np.float64)
-		hy, hx = min(sh_cdj[0], pf_wrong_src.shape[0]), min(sh_cdj[1], pf_wrong_src.shape[1])
+		with fits.open(t_ctrl['tpf'], memmap=True) as h_t:
+			sh_ctrl = h_t[1].data['FLUX'].shape[1:]
+		pf_wrong = np.zeros(sh_ctrl, dtype=np.float64)
+		hy, hx = min(sh_ctrl[0], pf_wrong_src.shape[0]), min(sh_ctrl[1], pf_wrong_src.shape[1])
 		pf_wrong[:hy, :hx] = pf_wrong_src[:hy, :hx]
-		r_cdj_0 = lc_curves['sn2020cdj'][1]
-		r_cdj_bad = _run_transient_arm(t_cdj, prnu_flat=pf_wrong)
-		m_b = np.isfinite(r_cdj_0['flux']) & np.isfinite(r_cdj_bad['flux'])
+		r_ctrl_0 = lc_curves['sn2020ghq'][1]
+		r_ctrl_bad = _run_transient_arm(t_ctrl, prnu_flat=pf_wrong)
+		m_b = np.isfinite(r_ctrl_0['flux']) & np.isfinite(r_ctrl_bad['flux'])
 		mismatch_ctrl = dict(
-			applied=r_cdj_bad['prnu_flat_applied'],
-			prnu_gain_diag=r_cdj_bad['prnu_gain_diag'],
-			delta_flux_rms=round(float(np.sqrt(np.mean((r_cdj_bad['flux'][m_b] - r_cdj_0['flux'][m_b]) ** 2))), 6),
+			target='sn2020ghq',
+			wrong_flat='s94_331_master_lt4',
+			computed_at_commit=head_sha,
+			applied=r_ctrl_bad['prnu_flat_applied'],
+			prnu_gain_diag=r_ctrl_bad['prnu_gain_diag'],
+			delta_flux_rms=round(float(np.sqrt(np.mean((r_ctrl_bad['flux'][m_b] - r_ctrl_0['flux'][m_b]) ** 2))), 6),
 		)
 
 		row_specs = [
