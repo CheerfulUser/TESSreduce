@@ -177,8 +177,13 @@ def _check_header_vs_tesswcs_origins():
 				sec = int(h0['SECTOR'])
 				cam = int(h0['CAMERA'])
 				ccd = int(h0['CCD'])
-				c_hdr = int(round(float(h1.get('1CRV4P') or h1.get('1CRV5P'))))
-				r_hdr = int(round(float(h1.get('2CRV4P') or h1.get('2CRV5P'))))
+				raw_c1 = h1.get('1CRV4P', h1.get('1CRV5P', None))
+				raw_r1 = h1.get('2CRV4P', h1.get('2CRV5P', None))
+				raw_c2 = h2.get('CRVAL1P', None)
+				raw_r2 = h2.get('CRVAL2P', None)
+				c_hdr = int(round(float(raw_c1))) if raw_c1 is not None else (int(round(float(raw_c2))) if raw_c2 is not None else None)
+				r_hdr = int(round(float(raw_r1))) if raw_r1 is not None else (int(round(float(raw_r2))) if raw_r2 is not None else None)
+				hdr_src = 'HDU1_1CRV4P' if raw_c1 is not None else ('HDU2_CRVAL1P' if raw_c2 is not None else 'none')
 				with warnings.catch_warnings():
 					warnings.simplefilter('ignore')
 					w_cut = WCS(h2)
@@ -189,12 +194,13 @@ def _check_header_vs_tesswcs_origins():
 				r_wcs = int(np.round(float(y0))) + 1
 				checks[t_cfg['name']] = dict(
 					sector=sec, camera=cam, ccd=ccd,
-					header_1crv4p_col=c_hdr, header_2crv4p_row=r_hdr,
+					header_source=hdr_src,
+					header_col=c_hdr, header_row=r_hdr,
 					tesswcs_col=c_wcs, tesswcs_row=r_wcs,
 					tesswcs_exact_col=round(float(x0) + 1.0, 4),
 					tesswcs_exact_row=round(float(y0) + 1.0, 4),
-					dcol_int=int(c_hdr - c_wcs),
-					drow_int=int(r_hdr - r_wcs),
+					dcol_int=(int(c_hdr - c_wcs) if c_hdr is not None else None),
+					drow_int=(int(r_hdr - r_wcs) if r_hdr is not None else None),
 				)
 	finally:
 		tesswcs.log.setLevel(lvl)
