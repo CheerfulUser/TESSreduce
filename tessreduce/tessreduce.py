@@ -154,7 +154,8 @@ class tessreduce():
 				 bkg_conv_strap=True,bkg_glare_flat=False,bkg_strap_jackknife=True,
 				 bkg_stage2=True,bkg_stage2_mode='radon',bkg_stage2_streamline=True,
 				 bkg_stage2_orbit_template=True,bkg_stage2_rolling_2d=False,
-				 bkg_refine_shift_outliers=True,bkg_prnu_flat=None,bkg_prnu_gain='auto'):
+				 bkg_refine_shift_outliers=True,bkg_prnu_flat=None,bkg_prnu_gain='auto',
+				 bkg_prnu_path=None):
 
 		"""
 		Class for extracting reduced TESS photometry around a target coordinate or event. 
@@ -288,6 +289,7 @@ class tessreduce():
 		self._bkg_stage2_rolling_2d = bool(bkg_stage2_rolling_2d)
 		self._bkg_refine_shift_outliers = bool(bkg_refine_shift_outliers)
 		self._bkg_prnu_flat = bkg_prnu_flat
+		self._bkg_prnu_path = os.fspath(bkg_prnu_path) if bkg_prnu_path is not None else None
 		if isinstance(bkg_prnu_gain, str):
 			if bkg_prnu_gain.lower() != 'auto':
 				raise ValueError(f"bkg_prnu_gain must be 'auto' or a non-negative finite float, got {bkg_prnu_gain!r}")
@@ -297,6 +299,8 @@ class tessreduce():
 			if (not np.isfinite(_pg)) or (_pg < 0.0):
 				raise ValueError(f"bkg_prnu_gain must be 'auto' or a non-negative finite float, got {bkg_prnu_gain!r}")
 			self._bkg_prnu_gain = _pg
+		if isinstance(bkg_prnu_flat, (str, os.PathLike)) and self._bkg_prnu_gain != 'auto':
+			raise ValueError("bkg_prnu_gain must be 'auto' when bkg_prnu_flat is 'auto' or a master flat path")
 		self._prnu_diff_3d = None
 		self._bkg_gauss_sigma = bkg_gauss_sigma
 		# Gaussian smoothing (px) of the pass-2 background in high scattered-light frames (Earth/Moon angle < 30 deg or
@@ -487,6 +491,7 @@ class tessreduce():
 			self.row = self.tpf.row
 			self.camera = self.tpf.camera
 			self.ccd = self.tpf.ccd
+			self._extract_tpf_ccd_origin(self.tpf)
 			self._fix_cutout_position()
 			self.quality = self.tpf.quality
 			self.flux_raw = deepcopy(self.flux)
@@ -553,14 +558,40 @@ class tessreduce():
 		"""joblib Parallel verbosity: 0 unless self.verbose requests joblib output (>=3)."""
 		return 1 if self.verbose >= 3 else 0
 
+	def _extract_tpf_ccd_origin(self, tpf_obj):
+		"""Recover exact 1-based FFI cutout origin from TESScut 1CRV4P/2CRV4P headers when lightkurve reports 0."""
+		if getattr(self, 'column', 0) and getattr(self, 'row', 0):
+			return
+		try:
+			hdrs = [tpf_obj.hdu[1].header]
+			if len(tpf_obj.hdu) > 2:
+				hdrs.append(tpf_obj.hdu[2].header)
+			for hdr in hdrs:
+				if not getattr(self, 'column', 0):
+					for k in ('1CRV4P', '1CRV5P'):
+						v = hdr.get(k, None)
+						if isinstance(v, (int, float, np.integer, np.floating)) and (not isinstance(v, bool)) and np.isfinite(float(v)) and float(v) >= 1.0:
+							self.column = int(np.round(float(v)))
+							break
+				if not getattr(self, 'row', 0):
+					for k in ('2CRV4P', '2CRV5P'):
+						v = hdr.get(k, None)
+						if isinstance(v, (int, float, np.integer, np.floating)) and (not isinstance(v, bool)) and np.isfinite(float(v)) and float(v) >= 1.0:
+							self.row = int(np.round(float(v)))
+							break
+		except Exception:
+			pass
+
 	def _fix_cutout_position(self):
 		"""
 		TESScut cutouts carry no CCD position keywords, so lightkurve reports column = row = 0, which misplaces
-		the strap mask and the PRF. Recover the position from the sector's tesswcs WCS: the CCD pixel of the
+		the strap mask and the PRF. Recover any missing axis from the sector's tesswcs WCS: the CCD pixel of the
 		cutout's first pixel is column = x + 1, row = y + 1, with (x, y) the 0-based FFI array position from
 		tesswcs (checked against a SPOC TPF with known column/row, to 0.02 px).
 		"""
-		if self.column or self.row or self._col_offset:
+		has_col = bool(self.column or self._col_offset)
+		has_row = bool(self.row)
+		if has_col and has_row:
 			return
 		try:
 			import logging
@@ -572,8 +603,10 @@ class tessreduce():
 				x0, y0 = w.world_to_pixel(SkyCoord(float(ra0),float(dec0),unit='deg'))
 			finally:
 				tesswcs.log.setLevel(level)
-			self.column = int(np.round(float(x0))) + 1
-			self.row = int(np.round(float(y0))) + 1
+			if not has_col:
+				self.column = int(np.round(float(x0))) + 1
+			if not has_row:
+				self.row = int(np.round(float(y0))) + 1
 			if self.verbose > 0:
 				print(f'cutout CCD position from tesswcs: column {self.column}, row {self.row}')
 		except Exception as err:
@@ -770,6 +803,7 @@ class tessreduce():
 		self.row = tpf.row
 		self.camera = self.tpf.camera
 		self.ccd = self.tpf.ccd
+		self._extract_tpf_ccd_origin(self.tpf)
 		self._fix_cutout_position()
 		self.quality = self.tpf.quality
 		self.flux_raw = deepcopy(self.flux)

@@ -6883,17 +6883,20 @@ def _estimate_prnu_scalar_gain_eb(
 				lags[(dy, dx)] = None
 
 	r00 = lags[(0, 0)]
+	valid_lags = {k: v for k, v in lags.items() if v is not None and np.isfinite(v)}
+	best_k = max(valid_lags, key=valid_lags.get) if valid_lags else None
+	best_lag_str = f'dy{best_k[0]:+d}_dx{best_k[1]:+d}' if best_k is not None else None
 	off_vals = [v for k, v in lags.items() if k != (0, 0) and v is not None and np.isfinite(v)]
 	if (r00 is None) or (not np.isfinite(r00)) or (len(off_vals) < 4):
 		return 0.0, dict(
 			mode='auto', alpha=0.0, r_00=(round(float(r00), 4) if (r00 is not None and np.isfinite(r00)) else None),
-			n_valid_off_lags=len(off_vals), reason='lag_gate_rejected',
+			best_lag=best_lag_str, n_valid_off_lags=len(off_vals), reason='lag_gate_rejected',
 		)
 	max_off = max(off_vals)
 	if r00 <= 0.25 or r00 < max(2.0 * max_off, max_off + 0.10):
 		return 0.0, dict(
 			mode='auto', alpha=0.0, r_00=round(float(r00), 4),
-			max_off_r=round(float(max_off), 4), reason='lag_gate_rejected',
+			max_off_r=round(float(max_off), 4), best_lag=best_lag_str, reason='lag_gate_rejected',
 		)
 
 	sl_v = sl_lt4_2d[ys[good_p], xs[good_p]]
@@ -6962,9 +6965,284 @@ def _estimate_prnu_scalar_gain_eb(
 		snr=round(float(snr_a), 2),
 		r_00=round(float(r00), 4),
 		max_off_r=round(float(max_off), 4),
+		best_lag=best_lag_str,
 		ramp=round(float(ramp), 4),
 		n_hi=int(len(hi)),
 		n_pix=int(np.sum(ok_g)),
+	)
+
+
+MASTER_PRNU_NO_DATA_I16 = -32768
+_MASTER_PRNU_CACHE = {}
+_WARNED_MISSING_MASTER_PRNU = set()
+
+
+def _ang_sep_deg_prnu(ra1, dec1, ra2, dec2):
+	if not (np.isfinite(ra1) and np.isfinite(dec1) and np.isfinite(ra2) and np.isfinite(dec2)):
+		return 180.0
+	r1, d1, r2, d2 = map(np.radians, (float(ra1), float(dec1), float(ra2), float(dec2)))
+	cos_d = np.sin(d1) * np.sin(d2) + np.cos(d1) * np.cos(d2) * np.cos(r1 - r2)
+	return float(np.degrees(np.arccos(np.clip(cos_d, -1.0, 1.0))))
+
+
+def _load_master_prnu_npz(npz_path, exp_cam=None, exp_ccd=None):
+	"""Load and cache one `2048 x 2048` master PRNU `.npz` per process (`A2, A3, A4`)."""
+	import hashlib
+	abs_p = os.path.abspath(os.fspath(npz_path))
+	st_mtime = os.path.getmtime(abs_p)
+	cached = _MASTER_PRNU_CACHE.get(abs_p)
+	if cached is not None and cached['mtime'] == st_mtime:
+		entry = cached
+	else:
+		h_sha = hashlib.sha256()
+		with open(abs_p, 'rb') as fh:
+			while True:
+				blk = fh.read(1 << 20)
+				if not blk:
+					break
+				h_sha.update(blk)
+		sha12 = h_sha.hexdigest()[:12]
+		with np.load(abs_p, allow_pickle=False) as z:
+			if 'prnu_ppm_i16' in z.files:
+				prnu_i16 = np.asarray(z['prnu_ppm_i16'], dtype=np.int16)
+				scale = float(z['scale_ppm']) if 'scale_ppm' in z.files else 1e-6
+			elif 'prnu_lt4' in z.files:
+				f_arr = np.asarray(z['prnu_lt4'], dtype=np.float64)
+				prnu_i16 = np.where(
+					np.isfinite(f_arr),
+					np.clip(np.round(f_arr * 1e6), -32767, 32767),
+					MASTER_PRNU_NO_DATA_I16,
+				).astype(np.int16)
+				scale = 1e-6
+			else:
+				raise ValueError(f'Master PRNU file {abs_p} lacks prnu_ppm_i16 or prnu_lt4 array')
+			if prnu_i16.shape != (2048, 2048):
+				raise ValueError(f'Master PRNU array in {abs_p} has shape {prnu_i16.shape}, expected (2048, 2048)')
+			n_don = np.asarray(z['n_donors_u8'], dtype=np.uint8) if 'n_donors_u8' in z.files else None
+			f_cam = int(z['camera']) if 'camera' in z.files else None
+			f_ccd = int(z['ccd']) if 'ccd' in z.files else None
+			don_sec = np.asarray(z['donor_sectors'], dtype=np.int64) if 'donor_sectors' in z.files else np.empty(0, dtype=np.int64)
+			don_cid = np.asarray(z['donor_cluster_ids'], dtype=np.int64) if 'donor_cluster_ids' in z.files else np.empty(0, dtype=np.int64)
+			cl_ra = np.asarray(z['cluster_ra_deg'], dtype=np.float64) if 'cluster_ra_deg' in z.files else np.empty(0, dtype=np.float64)
+			cl_dec = np.asarray(z['cluster_dec_deg'], dtype=np.float64) if 'cluster_dec_deg' in z.files else np.empty(0, dtype=np.float64)
+			excl_sec = np.asarray(z['excluded_sectors'], dtype=np.int64) if 'excluded_sectors' in z.files else np.empty(0, dtype=np.int64)
+			excl_cid = int(z['excluded_cluster_id']) if 'excluded_cluster_id' in z.files else None
+		if len(_MASTER_PRNU_CACHE) >= 32:
+			_MASTER_PRNU_CACHE.pop(next(iter(_MASTER_PRNU_CACHE)))
+		entry = dict(
+			mtime=st_mtime, sha256_12=sha12, prnu_i16=prnu_i16, scale=scale, n_donors_u8=n_don,
+			camera=f_cam, ccd=f_ccd, donor_sectors=don_sec, donor_cluster_ids=don_cid,
+			cluster_ra_deg=cl_ra, cluster_dec_deg=cl_dec, excluded_sectors=excl_sec,
+			excluded_cluster_id=excl_cid,
+		)
+		_MASTER_PRNU_CACHE[abs_p] = entry
+
+	if exp_cam is not None and entry['camera'] is not None and int(entry['camera']) != int(exp_cam):
+		raise ValueError(f"Master PRNU file {abs_p} camera={entry['camera']} does not match camera={exp_cam}")
+	if exp_ccd is not None and entry['ccd'] is not None and int(entry['ccd']) != int(exp_ccd):
+		raise ValueError(f"Master PRNU file {abs_p} ccd={entry['ccd']} does not match ccd={exp_ccd}")
+	return entry
+
+
+def slice_master_prnu_cutout(
+	camera, ccd, col_1based, row_1based, ny, nx,
+	sector=None, wcs=None, prnu_spec='auto', prnu_path=None,
+):
+	"""Slice active-CCD `(2048, 2048)` master PRNU flat at 1-based FFI `(col_1based, row_1based)`
+	(`idx_y = row_1based - 1`, `idx_x = col_1based - 45`, collateral zero-filled) with automatic
+	pointing-cluster out-of-sample lookup (`Q1-Q5, O1-O2, A1-A4`)."""
+	from .catalog_tools import cache_dir
+	is_auto = isinstance(prnu_spec, str) and (prnu_spec.strip().lower() == 'auto')
+	explicit = not is_auto
+
+	try:
+		cam = int(camera) if camera is not None else 0
+		ccd_i = int(ccd) if ccd is not None else 0
+	except (TypeError, ValueError):
+		cam, ccd_i = 0, 0
+	if cam not in (1, 2, 3, 4) or ccd_i not in (1, 2, 3, 4):
+		if explicit:
+			raise ValueError(f'Valid camera (1..4) and ccd (1..4) required for master PRNU slice, got ({camera}, {ccd})')
+		return None, dict(status='missing_camera_or_ccd', camera=camera, ccd=ccd)
+
+	col_1b = int(col_1based or 0)
+	row_1b = int(row_1based or 0)
+	sec_int = None
+	if sector is not None:
+		try:
+			sv = int(np.ravel(sector)[0])
+			if 0 < sv < 999:
+				sec_int = sv
+		except (TypeError, ValueError, IndexError):
+			sec_int = None
+
+	if (col_1b < 1 or row_1b < 1) and sec_int is not None and wcs is not None:
+		try:
+			import logging
+			import tesswcs
+			from astropy.coordinates import SkyCoord
+			lvl = tesswcs.log.level
+			tesswcs.log.setLevel(logging.ERROR)
+			try:
+				w_full = tesswcs.WCS.from_sector(sec_int, cam, ccd_i)
+				ra0, dec0 = wcs.all_pix2world(0, 0, 0)
+				x0, y0 = w_full.world_to_pixel(SkyCoord(float(ra0), float(dec0), unit='deg'))
+			finally:
+				tesswcs.log.setLevel(lvl)
+			if col_1b < 1 and np.isfinite(float(x0)):
+				col_1b = int(np.round(float(x0))) + 1
+			if row_1b < 1 and np.isfinite(float(y0)):
+				row_1b = int(np.round(float(y0))) + 1
+		except Exception:
+			pass
+
+	if col_1b < 1 or row_1b < 1:
+		if explicit:
+			raise ValueError(
+				f'Master PRNU slice requires col_1based >= 1 and row_1based >= 1, got ({col_1b}, {row_1b})'
+			)
+		return None, dict(status='missing_ccd_origin', col_1based=col_1b, row_1based=row_1b)
+
+	base_npz = None
+	search_dir = None
+	if explicit:
+		p_exp = os.fspath(prnu_spec)
+		if os.path.isfile(p_exp):
+			base_npz = os.path.abspath(p_exp)
+			search_dir = os.path.dirname(base_npz)
+		elif os.path.isdir(p_exp):
+			search_dir = os.path.abspath(p_exp)
+			base_npz = os.path.join(search_dir, f'master_prnu_cam{cam}_ccd{ccd_i}.npz')
+			if not os.path.isfile(base_npz):
+				raise FileNotFoundError(f'Master PRNU flat not found for Cam{cam}-CCD{ccd_i} in {search_dir}')
+		else:
+			raise FileNotFoundError(f'Master PRNU path does not exist: {p_exp}')
+	else:
+		cand_dirs = []
+		if prnu_path is not None:
+			pp = os.fspath(prnu_path)
+			if os.path.isfile(pp):
+				base_npz = os.path.abspath(pp)
+				search_dir = os.path.dirname(base_npz)
+			elif os.path.isdir(pp):
+				cand_dirs.append(os.path.abspath(pp))
+			else:
+				raise FileNotFoundError(f'bkg_prnu_path does not exist: {pp}')
+		if base_npz is None:
+			env_d = os.environ.get('TESSREDUCE_PRNU_DIR', '').strip()
+			if env_d:
+				cand_dirs.append(os.path.abspath(env_d))
+			cand_dirs.append(os.path.abspath(cache_dir('prnu')))
+			for d in cand_dirs:
+				fp = os.path.join(d, f'master_prnu_cam{cam}_ccd{ccd_i}.npz')
+				if os.path.isfile(fp):
+					base_npz = fp
+					search_dir = d
+					break
+		if base_npz is None:
+			key_w = (cam, ccd_i)
+			if key_w not in _WARNED_MISSING_MASTER_PRNU:
+				_WARNED_MISSING_MASTER_PRNU.add(key_w)
+				warnings.warn(
+					f"bkg_prnu_flat='auto': no master PRNU map found for Cam{cam}-CCD{ccd_i}; proceeding without PRNU flat.",
+					UserWarning,
+				)
+			return None, dict(status='master_not_found', camera=cam, ccd=ccd_i)
+
+	entry = _load_master_prnu_npz(base_npz, exp_cam=cam, exp_ccd=ccd_i)
+	used_npz = base_npz
+	don_sec = entry['donor_sectors']
+	don_cid = entry['donor_cluster_ids']
+	cl_ra = entry['cluster_ra_deg']
+	cl_dec = entry['cluster_dec_deg']
+
+	sector_in_donors = bool(sec_int is not None and len(don_sec) > 0 and np.any(don_sec == sec_int))
+	matched_cid = None
+	if sector_in_donors and len(don_cid) == len(don_sec):
+		idx_m = int(np.flatnonzero(don_sec == sec_int)[0])
+		matched_cid = int(don_cid[idx_m])
+	elif len(cl_ra) > 0 and len(cl_dec) == len(cl_ra):
+		ra_chip, dec_chip = np.nan, np.nan
+		if sec_int is not None:
+			try:
+				import logging
+				import tesswcs
+				lvl = tesswcs.log.level
+				tesswcs.log.setLevel(logging.ERROR)
+				try:
+					wf = tesswcs.WCS.from_sector(sec_int, cam, ccd_i)
+					sc = wf.pixel_to_world(1067.5, 1023.5)
+					ra_chip, dec_chip = float(sc.ra.deg), float(sc.dec.deg)
+				finally:
+					tesswcs.log.setLevel(lvl)
+			except Exception:
+				pass
+		if (not np.isfinite(ra_chip)) and wcs is not None:
+			try:
+				rc, dc = wcs.all_pix2world(float(1068 - col_1b), float(1024 - row_1b), 0)
+				ra_chip, dec_chip = float(rc), float(dc)
+			except Exception:
+				pass
+		if np.isfinite(ra_chip) and np.isfinite(dec_chip):
+			seps = [_ang_sep_deg_prnu(ra_chip, dec_chip, cl_ra[k], cl_dec[k]) for k in range(len(cl_ra))]
+			if seps and min(seps) <= 4.0:
+				matched_cid = int(np.argmin(seps))
+
+	if matched_cid is not None and entry['excluded_cluster_id'] != matched_cid and search_dir is not None:
+		lco_p = os.path.join(search_dir, f'master_prnu_cam{cam}_ccd{ccd_i}_excl_cluster{matched_cid}.npz')
+		if os.path.isfile(lco_p):
+			entry = _load_master_prnu_npz(lco_p, exp_cam=cam, exp_ccd=ccd_i)
+			used_npz = lco_p
+			sector_in_donors = bool(
+				sec_int is not None and len(entry['donor_sectors']) > 0 and np.any(entry['donor_sectors'] == sec_int)
+			)
+
+	if sector_in_donors:
+		warnings.warn(
+			f'Master PRNU flat {os.path.basename(used_npz)} includes target Sector {sec_int} with no leave-cluster-out file; skipping flat.',
+			UserWarning,
+		)
+		return None, dict(
+			status='in_sample_donor_rejected',
+			file=os.path.basename(used_npz),
+			sector=sec_int,
+			cluster_id=matched_cid,
+			in_sample=True,
+		)
+
+	pf_cut = np.zeros((int(ny), int(nx)), dtype=np.float64)
+	r0_m = row_1b - 1
+	c0_m = col_1b - 45
+	r1_m = r0_m + int(ny)
+	c1_m = c0_m + int(nx)
+
+	ir0 = max(0, r0_m)
+	ir1 = min(2048, r1_m)
+	ic0 = max(0, c0_m)
+	ic1 = min(2048, c1_m)
+	n_cov = 0
+	if ir1 > ir0 and ic1 > ic0:
+		sub_i16 = entry['prnu_i16'][ir0:ir1, ic0:ic1]
+		valid_m = sub_i16 != MASTER_PRNU_NO_DATA_I16
+		n_cov = int(np.sum(valid_m))
+		oy0, oy1 = ir0 - r0_m, ir1 - r0_m
+		ox0, ox1 = ic0 - c0_m, ic1 - c0_m
+		pf_cut[oy0:oy1, ox0:ox1] = np.where(valid_m, sub_i16.astype(np.float64) * entry['scale'], 0.0)
+
+	return pf_cut, dict(
+		status='ok',
+		file=os.path.basename(used_npz),
+		sha256_12=entry['sha256_12'],
+		camera=cam,
+		ccd=ccd_i,
+		sector=sec_int,
+		slice_bbox_1based=[col_1b, col_1b + int(nx) - 1, row_1b, row_1b + int(ny) - 1],
+		n_covered_pix=n_cov,
+		frac_covered=round(float(n_cov) / max(float(int(ny) * int(nx)), 1.0), 4),
+		matched_cluster_id=matched_cid,
+		excluded_cluster_id=entry['excluded_cluster_id'],
+		excluded_sectors=entry['excluded_sectors'].tolist(),
+		in_sample=False,
 	)
 
 
@@ -7124,7 +7402,8 @@ def run_spline_background_reduce(tess, mask_scale=1, ref_start=None, ref_stop=No
 	use_gpu = bool(getattr(tess, 'gpu', False))
 	n_jobs = tess.num_cores if tess.parallel else 1
 	T, ny, nx = tess.flux_raw.shape
-	col_1based = int(getattr(tess, 'column', 0) or 0) + int(getattr(tess, '_col_offset', 0) or 0)
+	col_1based = int(getattr(tess, 'column', 0) or getattr(tess, '_col_offset', 0) or 0)
+	row_1based = int(getattr(tess, 'row', 0) or 0)
 
 	# 1. Source mask + deep Gaia catalogue (evaluated on 1-frame reference rather than scanning full 3D cube)
 	_t = time.perf_counter()
@@ -7238,6 +7517,21 @@ def run_spline_background_reduce(tess, mask_scale=1, ref_start=None, ref_stop=No
 	_t = time.perf_counter()
 	if tess.verbose > 0:
 		print('fitting spline + physical strap background...')
+	raw_prnu_spec = getattr(tess, '_bkg_prnu_flat', None)
+	prnu_gain_cfg = getattr(tess, '_bkg_prnu_gain', 'auto')
+	master_prnu_diag = None
+	if isinstance(raw_prnu_spec, (str, os.PathLike)):
+		if not (isinstance(prnu_gain_cfg, str) and prnu_gain_cfg.lower() == 'auto'):
+			raise ValueError("bkg_prnu_gain must be 'auto' when bkg_prnu_flat is 'auto' or a master flat path")
+		pf_use, master_prnu_diag = slice_master_prnu_cutout(
+			getattr(tess, 'camera', None), getattr(tess, 'ccd', None),
+			col_1based, row_1based, ny, nx,
+			sector=getattr(tess, 'sector', None), wcs=getattr(tess, 'wcs', None),
+			prnu_spec=raw_prnu_spec, prnu_path=getattr(tess, '_bkg_prnu_path', None),
+		)
+	else:
+		pf_use = raw_prnu_spec
+
 	prf_2d = _load_cutout_prf(tess, ny, nx) if tess._sourcehunt else None
 	flux_out, ref_clean, bkg_final, diag = fit_spline_strap_background(
 		tess.flux_raw,
@@ -7276,10 +7570,12 @@ def run_spline_background_reduce(tess, mask_scale=1, ref_start=None, ref_stop=No
 		stage2_orbit_template=bool(getattr(tess, '_bkg_stage2_orbit_template', True)),
 		stage2_rolling_2d=bool(getattr(tess, '_bkg_stage2_rolling_2d', False)),
 		refine_shift_outliers=bool(getattr(tess, '_bkg_refine_shift_outliers', True)),
-		prnu_flat=getattr(tess, '_bkg_prnu_flat', None),
-		prnu_gain=getattr(tess, '_bkg_prnu_gain', 'auto'),
-		return_prnu_diff=bool(tess.diff and tess.kernel_match and getattr(tess, '_bkg_prnu_flat', None) is not None),
+		prnu_flat=pf_use,
+		prnu_gain=prnu_gain_cfg,
+		return_prnu_diff=bool(tess.diff and tess.kernel_match and pf_use is not None),
 	)
+	if master_prnu_diag is not None:
+		diag['master_prnu_diag'] = master_prnu_diag
 	if test_seed is not None:
 		flux_out = flux_out + test_seed
 

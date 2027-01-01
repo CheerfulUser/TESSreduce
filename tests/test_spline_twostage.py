@@ -1423,6 +1423,7 @@ class TestSplineTwoStage(unittest.TestCase):
 			self.assertFalse(d_bad['prnu_flat_applied'])
 			self.assertEqual(d_bad['prnu_gain_diag']['alpha'], 0.0)
 			self.assertEqual(d_bad['prnu_gain_diag']['reason'], exp_reason)
+			self.assertIsNotNone(d_bad['prnu_gain_diag'].get('best_lag'))
 			assert_allclose(dc_bad, dc_no, rtol=0, atol=0)
 			assert_allclose(b_bad, b_no, rtol=0, atol=0)
 
@@ -1536,6 +1537,88 @@ class TestSplineTwoStage(unittest.TestCase):
 		tar_coupled = float(np.std(np.sum(d_coupled[:, 23:26, 23:26], axis=(1, 2))))
 		tar_decoupled = float(np.std(np.sum(d_decoupled[:, 23:26, 23:26], axis=(1, 2))))
 		self.assertLess(tar_decoupled, 0.4 * tar_coupled)
+
+	def test_master_prnu_slicer_coords_collateral_and_cluster_oos(self):
+		"""Master PRNU slicer enforces 1-based FFI coordinates, collateral zero-fill, OOS cluster lookup, and API guards."""
+		import tempfile
+		import warnings
+		import tessreduce as tr
+		from tessreduce.spline_background import MASTER_PRNU_NO_DATA_I16, slice_master_prnu_cutout
+
+		rng = np.random.default_rng(7711)
+		with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(__file__))) as tdir:
+			i16_all = rng.integers(-2500, 2500, size=(2048, 2048), dtype=np.int16)
+			i16_all[10:15, 20:25] = MASTER_PRNU_NO_DATA_I16
+			i16_lco = (i16_all // 2).astype(np.int16)
+			i16_lco[10:15, 20:25] = MASTER_PRNU_NO_DATA_I16
+
+			p_main = os.path.join(tdir, 'master_prnu_cam3_ccd2.npz')
+			np.savez_compressed(
+				p_main,
+				prnu_ppm_i16=i16_all,
+				scale_ppm=np.float64(1e-6),
+				n_donors_u8=np.full((2048, 2048), 8, dtype=np.uint8),
+				camera=np.int32(3),
+				ccd=np.int32(2),
+				donor_sectors=np.array([42, 43, 69], dtype=np.int32),
+				donor_cluster_ids=np.array([0, 1, 0], dtype=np.int32),
+				cluster_ra_deg=np.array([120.0, 210.0], dtype=np.float64),
+				cluster_dec_deg=np.array([-30.0, 15.0], dtype=np.float64),
+			)
+
+			# 1. Cutout straddling prescan cols 40..44 (5 cols -> 0.0) and active cols 45..84, rows 11..50
+			pf_c, dg_c = slice_master_prnu_cutout(
+				3, 2, col_1based=40, row_1based=11, ny=40, nx=45, sector=94, prnu_spec=tdir,
+			)
+			self.assertEqual(dg_c['status'], 'ok')
+			self.assertFalse(dg_c['in_sample'])
+			assert_allclose(pf_c[:, :5], 0.0, rtol=0, atol=0)
+			exp_act = np.where(i16_all[10:50, 0:40] != MASTER_PRNU_NO_DATA_I16, i16_all[10:50, 0:40] * 1e-6, 0.0)
+			assert_allclose(pf_c[:, 5:], exp_act, rtol=0, atol=1e-12)
+			self.assertEqual(dg_c['n_covered_pix'], 40 * 40 - 25)
+
+			# 2. Missing row_1based (e.g. _col_offset != 0 with row == 0 and no WCS) must NOT silently slice row 1
+			pf_miss, dg_miss = slice_master_prnu_cutout(
+				3, 2, col_1based=100, row_1based=0, ny=32, nx=32, sector=None, prnu_spec='auto', prnu_path=tdir,
+			)
+			self.assertIsNone(pf_miss)
+			self.assertEqual(dg_miss['status'], 'missing_ccd_origin')
+
+			# 3. In-sample target sector (S42 -> cluster 0) rejected without LCO file, switches cleanly once LCO exists
+			with warnings.catch_warnings(record=True):
+				warnings.simplefilter('always')
+				pf_in, dg_in = slice_master_prnu_cutout(
+					3, 2, col_1based=50, row_1based=20, ny=30, nx=30, sector=42, prnu_spec='auto', prnu_path=tdir,
+				)
+			self.assertIsNone(pf_in)
+			self.assertEqual(dg_in['status'], 'in_sample_donor_rejected')
+
+			p_lco = os.path.join(tdir, 'master_prnu_cam3_ccd2_excl_cluster0.npz')
+			np.savez_compressed(
+				p_lco,
+				prnu_ppm_i16=i16_lco,
+				scale_ppm=np.float64(1e-6),
+				camera=np.int32(3),
+				ccd=np.int32(2),
+				donor_sectors=np.array([43], dtype=np.int32),
+				donor_cluster_ids=np.array([1], dtype=np.int32),
+				excluded_cluster_id=np.int32(0),
+				excluded_sectors=np.array([42, 69], dtype=np.int32),
+			)
+			pf_lco, dg_lco = slice_master_prnu_cutout(
+				3, 2, col_1based=50, row_1based=20, ny=30, nx=30, sector=42, prnu_spec='auto', prnu_path=tdir,
+			)
+			self.assertEqual(dg_lco['status'], 'ok')
+			self.assertEqual(dg_lco['excluded_cluster_id'], 0)
+			assert_allclose(pf_lco, i16_lco[19:49, 5:35] * 1e-6, rtol=0, atol=1e-12)
+
+			# 4. API guards: fixed gain with master flat raises ValueError; explicit missing path raises; wrong cam raises
+			with self.assertRaises(ValueError):
+				tr.tessreduce(reduce=False, bkg_method='spline', bkg_prnu_flat='auto', bkg_prnu_gain=1.0)
+			with self.assertRaises(FileNotFoundError):
+				slice_master_prnu_cutout(3, 2, 50, 20, 30, 30, prnu_spec=os.path.join(tdir, 'nonexistent.npz'))
+			with self.assertRaises(ValueError):
+				slice_master_prnu_cutout(1, 2, 50, 20, 30, 30, prnu_spec=p_main)
 
 
 if __name__ == '__main__':
