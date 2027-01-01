@@ -1612,6 +1612,26 @@ class TestSplineTwoStage(unittest.TestCase):
 			self.assertEqual(dg_lco['excluded_cluster_id'], 0)
 			assert_allclose(pf_lco, i16_lco[19:49, 5:35] * 1e-6, rtol=0, atol=1e-12)
 
+			# 3b. Repeat-visit pointing match (non-donor sector whose WCS sits within <=4 deg of cluster 1)
+			# must ALSO reject when excl_cluster1.npz is absent (O1 repeat-visit guard)
+			from astropy.wcs import WCS
+			w_rep = WCS(naxis=2)
+			w_rep.wcs.crpix = [1069.0 - 50.0, 1025.0 - 20.0]
+			w_rep.wcs.cdelt = [-0.0058, 0.0058]
+			w_rep.wcs.crval = [210.4, 15.3]
+			w_rep.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+			with warnings.catch_warnings(record=True):
+				warnings.simplefilter('always')
+				pf_rep, dg_rep = slice_master_prnu_cutout(
+					3, 2, col_1based=50, row_1based=20, ny=30, nx=30,
+					sector=None, wcs=w_rep, prnu_spec='auto', prnu_path=tdir,
+				)
+			self.assertIsNone(pf_rep)
+			self.assertEqual(dg_rep['status'], 'in_sample_donor_rejected')
+			self.assertEqual(dg_rep['cluster_id'], 1)
+			self.assertTrue(dg_rep['in_sample'])
+			self.assertLessEqual(dg_rep['min_cluster_sep_deg'], 4.0)
+
 			# 4. API guards: fixed gain with master flat raises ValueError; explicit missing path raises; wrong cam raises
 			with self.assertRaises(ValueError):
 				tr.tessreduce(reduce=False, bkg_method='spline', bkg_prnu_flat='auto', bkg_prnu_gain=1.0)

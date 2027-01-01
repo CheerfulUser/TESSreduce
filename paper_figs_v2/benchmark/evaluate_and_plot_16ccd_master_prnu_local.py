@@ -159,6 +159,7 @@ def _run_transient_arm(t_cfg, prnu_flat=None, prnu_path=None):
 def main():
 	ap = argparse.ArgumentParser()
 	ap.add_argument('--replot-only', action='store_true')
+	ap.add_argument('--refresh-targets', default='', help='Comma-separated target names to recompute in cache')
 	ap.add_argument('--prnu-dir', default=None)
 	args = ap.parse_args()
 
@@ -173,7 +174,8 @@ def main():
 		oz_res = json.load(fh)
 	slices = np.load(oz_npz_p, allow_pickle=False)
 
-	if args.replot_only and os.path.isfile(cache_pkl_p):
+	refresh_set = {s.strip() for s in args.refresh_targets.split(',') if s.strip()}
+	if (args.replot_only or refresh_set) and os.path.isfile(cache_pkl_p):
 		with open(cache_pkl_p, 'rb') as fpk:
 			ck = pickle.load(fpk)
 		lc_eval = ck['lc_eval']
@@ -181,6 +183,46 @@ def main():
 		mismatch_ctrl = ck['mismatch_ctrl']
 		fig_rows = ck['fig_rows']
 		print(f'Loaded cache {cache_pkl_p}', flush=True)
+		if refresh_set:
+			t_by_name = {t['name']: t for t in TARGETS}
+			for tname in sorted(refresh_set):
+				t_cfg = dict(t_by_name[tname])
+				if tname == 'sn2020adw':
+					t_cfg['label'] = 'SN 2020adw (S20)'
+				r_0 = _run_transient_arm(t_cfg, prnu_flat=None)
+				r_1 = _run_transient_arm(t_cfg, prnu_flat='auto', prnu_path=prnu_dir)
+				m_both = np.isfinite(r_0['flux']) & np.isfinite(r_1['flux'])
+				df_rms = float(np.sqrt(np.mean((r_1['flux'][m_both] - r_0['flux'][m_both]) ** 2))) if np.any(m_both) else 0.0
+				lc_eval[tname] = dict(
+					label=t_cfg['label'],
+					no_flat=dict(
+						pre_rms=r_0['pre_rms'], pre_mad=r_0['pre_mad'],
+						nokernel_pre_rms=r_0['nokernel_pre_rms'], nokernel_pre_mad=r_0['nokernel_pre_mad'],
+						glare_rms=r_0['glare_rms'],
+					),
+					master_auto=dict(
+						prnu_flat_applied=r_1['prnu_flat_applied'],
+						prnu_gain_diag=r_1['prnu_gain_diag'],
+						master_prnu_diag=r_1['master_prnu_diag'],
+						pre_rms=r_1['pre_rms'], pre_mad=r_1['pre_mad'],
+						nokernel_pre_rms=r_1['nokernel_pre_rms'], nokernel_pre_mad=r_1['nokernel_pre_mad'],
+						glare_rms=r_1['glare_rms'],
+						delta_flux_rms=round(df_rms, 5),
+					),
+				)
+				lc_curves[tname] = (t_cfg, r_0, r_1)
+				print(
+					f"[REFRESH-LC {tname:10s}] applied={r_1['prnu_flat_applied']} alpha={r_1['prnu_gain_diag'].get('alpha')} "
+					f"file={(r_1['master_prnu_diag'] or {}).get('file')} | "
+					f"pre_mad: {r_0['pre_mad']:.4f} -> {r_1['pre_mad']:.4f}",
+					flush=True,
+				)
+			if 'sn2020adw' in lc_eval:
+				lc_eval['sn2020adw']['label'] = 'SN 2020adw (S20)'
+			with open(cache_pkl_p, 'wb') as fpk:
+				pickle.dump(dict(lc_eval=lc_eval, lc_curves=lc_curves, mismatch_ctrl=mismatch_ctrl, fig_rows=fig_rows), fpk)
+		elif 'sn2020adw' in lc_eval:
+			lc_eval['sn2020adw']['label'] = 'SN 2020adw (S20)'
 	else:
 		t_by_name = {t['name']: t for t in TARGETS}
 		lc_eval = {}
@@ -483,8 +525,14 @@ def main():
 	plt.close(fig2)
 	print(f'saved_2d_png={OUT_2D_PNG}', flush=True)
 
+	import subprocess
+	try:
+		head_sha = subprocess.check_output(['git', '-C', REPO_DIR, 'rev-parse', '--short', 'HEAD'], timeout=5).decode().strip()
+	except Exception:
+		head_sha = oz_res.get('git_commit')
 	out_payload = dict(
-		git_commit=oz_res.get('git_commit'),
+		git_commit=head_sha,
+		ozstar_collector_commit=oz_res.get('git_commit'),
 		local_auto_transient_lcs=lc_eval,
 		wrong_chip_mismatch_null_control=mismatch_ctrl,
 		elapsed_s=round(time.perf_counter() - t0, 2),

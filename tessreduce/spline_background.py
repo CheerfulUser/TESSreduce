@@ -6807,7 +6807,7 @@ def _estimate_prnu_scalar_gain_eb(
 	d1d = np.asarray(sky_med_1d, dtype=np.float64) - b_ref_med
 	hi_cut = max(120.0, 5.0 * float(sigma_q))
 	hi = np.flatnonzero(valid_f & np.isfinite(d1d) & (d1d > hi_cut))
-	if len(hi) < 4:
+	if len(hi) < 12:
 		return 0.0, dict(mode='auto', alpha=0.0, reason='quiet_sector', n_hi=int(len(hi)))
 	if len(hi) > 360:
 		top_sub = np.argsort(d1d[hi])[::-1][:360]
@@ -7179,9 +7179,11 @@ def slice_master_prnu_cutout(
 
 	sector_in_donors = bool(sec_int is not None and len(don_sec) > 0 and np.any(don_sec == sec_int))
 	matched_cid = None
+	min_cluster_sep_deg = None
 	if sector_in_donors and len(don_cid) == len(don_sec):
 		idx_m = int(np.flatnonzero(don_sec == sec_int)[0])
 		matched_cid = int(don_cid[idx_m])
+		min_cluster_sep_deg = 0.0
 	elif len(cl_ra) > 0 and len(cl_dec) == len(cl_ra):
 		ra_chip, dec_chip = np.nan, np.nan
 		if sec_int is not None:
@@ -7206,8 +7208,10 @@ def slice_master_prnu_cutout(
 				pass
 		if np.isfinite(ra_chip) and np.isfinite(dec_chip):
 			seps = [_ang_sep_deg_prnu(ra_chip, dec_chip, cl_ra[k], cl_dec[k]) for k in range(len(cl_ra))]
-			if seps and min(seps) <= 4.0:
-				matched_cid = int(np.argmin(seps))
+			if seps:
+				min_cluster_sep_deg = round(float(min(seps)), 3)
+				if min_cluster_sep_deg <= 4.0:
+					matched_cid = int(np.argmin(seps))
 
 	if matched_cid is not None and entry['excluded_cluster_id'] != matched_cid and search_dir is not None:
 		lco_p = os.path.join(search_dir, f'master_prnu_cam{cam}_ccd{ccd_i}_excl_cluster{matched_cid}.npz')
@@ -7218,9 +7222,11 @@ def slice_master_prnu_cutout(
 				sec_int is not None and len(entry['donor_sectors']) > 0 and np.any(entry['donor_sectors'] == sec_int)
 			)
 
-	if sector_in_donors:
+	cluster_in_sample = bool(matched_cid is not None and entry['excluded_cluster_id'] != matched_cid)
+	if sector_in_donors or cluster_in_sample:
 		warnings.warn(
-			f'Master PRNU flat {os.path.basename(used_npz)} includes target Sector {sec_int} with no leave-cluster-out file; skipping flat.',
+			f'Master PRNU flat {os.path.basename(used_npz)} overlaps target pointing cluster {matched_cid} '
+			f'(Sector {sec_int}) with no leave-cluster-out file; skipping flat.',
 			UserWarning,
 		)
 		return None, dict(
@@ -7228,6 +7234,7 @@ def slice_master_prnu_cutout(
 			file=os.path.basename(used_npz),
 			sector=sec_int,
 			cluster_id=matched_cid,
+			min_cluster_sep_deg=min_cluster_sep_deg,
 			in_sample=True,
 		)
 
@@ -7261,6 +7268,7 @@ def slice_master_prnu_cutout(
 		n_covered_pix=n_cov,
 		frac_covered=round(float(n_cov) / max(float(int(ny) * int(nx)), 1.0), 4),
 		matched_cluster_id=matched_cid,
+		min_cluster_sep_deg=min_cluster_sep_deg,
 		excluded_cluster_id=entry['excluded_cluster_id'],
 		excluded_sectors=entry['excluded_sectors'].tolist(),
 		in_sample=False,
