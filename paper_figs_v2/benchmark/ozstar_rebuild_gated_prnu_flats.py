@@ -582,13 +582,79 @@ def run_g3_donor_sky_bin_contrast(donor_info, other_donor_records, col0_1based):
 # `G1`: `TESSELLATE direct cutter` `Cut*of64` Tile Stitching for Sectors >= 90
 # ---------------------------------------------------------------------------
 
+_FITS_BINTABLE_CODES = {
+	'D': '>f8', 'E': '>f4', 'J': '>i4', 'I': '>i2', 'K': '>i8',
+	'B': 'u1', 'L': 'S1',
+}
+
+
+def _open_cut64_headers_and_memmap(fp):
+	"""Read `HDU 1` & `HDU 2` headers (`< 12 KB` I/O) and return `(h1, h2, mm, n_rows)`
+	where `mm` is a zero-copy big-endian `np.memmap` over `HDU 1`'s raw BINTABLE rows
+	(avoiding `astropy` 6.4 GB BINTABLE column deserialization across Lustre)."""
+	with fits.open(fp, mode='denywrite', memmap=True, lazy_load_hdus=True) as hdul:
+		h1 = hdul[1].header.copy()
+		data_off = int(hdul[1]._data_offset)
+		h2 = hdul[2].header.copy()
+
+	n_bytes_row = int(h1['NAXIS1'])
+	n_rows = int(h1['NAXIS2'])
+	n_fields = int(h1['TFIELDS'])
+	fields = []
+	for i in range(1, n_fields + 1):
+		name = str(h1[f'TTYPE{i}']).strip()
+		tform = str(h1[f'TFORM{i}']).strip()
+		m = re.match(r'^(\d*)([A-Z])', tform)
+		if not m:
+			raise RuntimeError(f'G1: Unsupported TFORM{i}={tform!r} in {fp}')
+		rep = int(m.group(1)) if m.group(1) else 1
+		code = m.group(2)
+		if code == 'A':
+			fields.append((name, f'S{max(rep, 1)}'))
+		else:
+			if code not in _FITS_BINTABLE_CODES:
+				raise RuntimeError(f'G1: Unsupported TFORM code {code!r} in {fp}')
+			bdt = _FITS_BINTABLE_CODES[code]
+			tdim = h1.get(f'TDIM{i}', None)
+			if tdim is not None:
+				dims_c = tuple(int(v) for v in reversed(re.findall(r'\d+', str(tdim))))
+				fields.append((name, bdt, dims_c))
+			elif rep > 1:
+				fields.append((name, bdt, (rep,)))
+			else:
+				fields.append((name, bdt))
+
+	row_dt = np.dtype(fields)
+	if row_dt.itemsize != n_bytes_row:
+		raise RuntimeError(f'G1: BINTABLE itemsize {row_dt.itemsize} != NAXIS1 {n_bytes_row} in {fp}')
+	mm = np.memmap(fp, dtype=row_dt, mode='r', offset=data_off, shape=(n_rows,))
+	return h1, h2, mm, n_rows
+
+
+def _tile_bounds_from_h2(fp, crp1_full, crp2_full):
+	h1, h2, mm, n_rows = _open_cut64_headers_and_memmap(fp)
+	nc_t = int(h2['NAXIS1'])
+	nr_t = int(h2['NAXIS2'])
+	crp1_c = float(h2['CRPIX1'])
+	crp2_c = float(h2['CRPIX2'])
+	wdx = float(h2.get('WCS_DX', 0.0) or 0.0)
+	wdy = float(h2.get('WCS_DY', 0.0) or 0.0)
+	off_x = crp1_full + wdx - crp1_c
+	off_y = crp2_full + wdy - crp2_c
+	if abs(off_x - round(off_x)) > 2e-3 or abs(off_y - round(off_y)) > 2e-3:
+		raise RuntimeError(f'G1: Non-integer Cut64 CRPIX offset ({off_x}, {off_y}) in {fp}')
+	c0_t = int(round(off_x)) + 1
+	r0_t = int(round(off_y)) + 1
+	return (fp, c0_t, r0_t, nc_t, nr_t, h1, mm, n_rows)
+
+
 def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60, max_hi=220):
 	"""Stitch exact 1-based FFI subcube `[row0-pad..row0+ny+pad-1, col0-pad..col0+nx+pad-1]`
-	from `Cut*of64/sector*_cut*_of64.fits` using `wcs/ref/corrected.fits` `CRPIX + WCS_DXY` (`G1`)."""
+	from `Cut*of64/sector*_cut*_of64.fits` via direct grid-indexed `np.memmap` BINTABLE row reads (`G1`)."""
 	wcs_p = os.path.join(sec_dir, 'wcs', 'ref', 'corrected.fits')
-	cut_files = sorted(glob.glob(os.path.join(sec_dir, 'Cut*of64', '*_of64.fits')))
-	if (not os.path.isfile(wcs_p)) or len(cut_files) == 0:
-		return None, dict(status='no_cut64_files', n_cuts=len(cut_files))
+	all_cuts = sorted(glob.glob(os.path.join(sec_dir, 'Cut*of64', '*_of64.fits')))
+	if (not os.path.isfile(wcs_p)) or len(all_cuts) == 0:
+		return None, dict(status='no_cut64_files', n_cuts=len(all_cuts))
 
 	hdr_full = fits.getheader(wcs_p, 1)
 	crp1_full = float(hdr_full['CRPIX1'])
@@ -601,99 +667,156 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 	out_ny = req_r1 - req_r0 + 1
 	out_nx = req_c1 - req_c0 + 1
 
+	# Fast 8x8 tile index lookup (`col_start = 45 + 251*ix`, `row_start = 1 + 251*iy`, `k = iy*8 + ix + 1`),
+	# falling back to scanning remaining files only if the 8x8 prediction misses any pixel.
+	by_num = {}
+	for fp in all_cuts:
+		m = re.search(r'Cut(\d+)of64', fp)
+		if m:
+			by_num[int(m.group(1))] = fp
+
+	cand_fps = []
+	ix_lo = max(0, (req_c0 - 45 - 20) // 251)
+	ix_hi = min(7, max(0, (req_c1 - 45) // 251))
+	iy_lo = max(0, (req_r0 - 1 - 20) // 251)
+	iy_hi = min(7, max(0, (req_r1 - 1) // 251))
+	for iy in range(iy_lo, iy_hi + 1):
+		for ix in range(ix_lo, ix_hi + 1):
+			k_id = iy * 8 + ix + 1
+			if k_id in by_num:
+				cand_fps.append(by_num[k_id])
+	if not cand_fps:
+		cand_fps = list(all_cuts)
+
+	checked = set()
 	overlapping = []
-	for fp in cut_files:
-		with fits.open(fp, mode='denywrite', memmap=True, lazy_load_hdus=True) as hdul:
-			h2 = hdul[2].header
-			nc_t = int(h2['NAXIS1'])
-			nr_t = int(h2['NAXIS2'])
-			crp1_c = float(h2['CRPIX1'])
-			crp2_c = float(h2['CRPIX2'])
-			wdx = float(h2.get('WCS_DX', 0.0) or 0.0)
-			wdy = float(h2.get('WCS_DY', 0.0) or 0.0)
-		off_x = crp1_full + wdx - crp1_c
-		off_y = crp2_full + wdy - crp2_c
-		if abs(off_x - round(off_x)) > 2e-3 or abs(off_y - round(off_y)) > 2e-3:
-			raise RuntimeError(f'G1: Non-integer Cut64 CRPIX offset ({off_x}, {off_y}) in {fp}')
-		c0_t = int(round(off_x)) + 1
-		r0_t = int(round(off_y)) + 1
-		c1_t = c0_t + nc_t - 1
-		r1_t = r0_t + nr_t - 1
-		if c1_t >= req_c0 and c0_t <= req_c1 and r1_t >= req_r0 and r0_t <= req_r1:
-			overlapping.append((fp, c0_t, r0_t, nc_t, nr_t))
+	cov_test = np.zeros((out_ny, out_nx), dtype=bool)
+
+	def _check_list(fps):
+		for fp in fps:
+			if fp in checked:
+				continue
+			checked.add(fp)
+			rec = _tile_bounds_from_h2(fp, crp1_full, crp2_full)
+			_, c0_t, r0_t, nc_t, nr_t, _, _, _ = rec
+			c1_t = c0_t + nc_t - 1
+			r1_t = r0_t + nr_t - 1
+			if c1_t >= req_c0 and c0_t <= req_c1 and r1_t >= req_r0 and r0_t <= req_r1:
+				overlapping.append(rec)
+				ic0, ic1 = max(req_c0, c0_t), min(req_c1, c1_t)
+				ir0, ir1 = max(req_r0, r0_t), min(req_r1, r1_t)
+				cov_test[(ir0 - req_r0):(ir1 - req_r0 + 1), (ic0 - req_c0):(ic1 - req_c0 + 1)] = True
+
+	_check_list(cand_fps)
+	sy0_chk = int(row0_1based) - req_r0
+	sx0_chk = int(col0_1based) - req_c0
+	if float(np.mean(cov_test[sy0_chk:sy0_chk + ny, sx0_chk:sx0_chk + nx])) < 0.98 and len(checked) < len(all_cuts):
+		_check_list(all_cuts)
 
 	if not overlapping:
 		return None, dict(status='no_overlapping_cut64_tiles')
 
-	# Probe sky swing from the tile covering the target center
 	cc_mid = int(col0_1based) + nx // 2
 	rr_mid = int(row0_1based) + ny // 2
-	center_tile = None
+	center_tile = overlapping[0]
 	for rec in overlapping:
-		fp, c0_t, r0_t, nc_t, nr_t = rec
+		_, c0_t, r0_t, nc_t, nr_t, _, _, _ = rec
 		if c0_t <= cc_mid <= (c0_t + nc_t - 1) and r0_t <= rr_mid <= (r0_t + nr_t - 1):
 			center_tile = rec
 			break
-	if center_tile is None:
-		center_tile = overlapping[0]
 
-	fp0, c0_0, r0_0, nc_0, nr_0 = center_tile
+	fp0, c0_0, r0_0, nc_0, nr_0, h1, mm0, n_rows0 = center_tile
 	px0 = int(np.clip(cc_mid - c0_0 - 3, 0, max(0, nc_0 - 6)))
 	py0 = int(np.clip(rr_mid - r0_0 - 3, 0, max(0, nr_0 - 6)))
-	with fits.open(fp0, mode='denywrite', memmap=True, lazy_load_hdus=True) as hdul:
-		h1 = hdul[1].header
-		tab = hdul[1].data
-		btjd_all = np.asarray(tab['TIME'], dtype=np.float64)
-		qual_all = np.asarray(tab['QUALITY'], dtype=np.int64)
-		cad_all = np.asarray(tab['CADENCENO'], dtype=np.int64) if 'CADENCENO' in tab.columns.names else np.arange(len(btjd_all))
-		sub_probe = np.asarray(tab['FLUX'][:, py0:py0 + 6, px0:px0 + 6], dtype=np.float32)
-		exp_d = h1.get('EXPOSURE', None)
-		if exp_d is not None and float(exp_d) > 0:
-			texp_s = float(exp_d) * 86400.0
-		elif 'INT_TIME' in h1 and 'NUM_FRM' in h1:
-			texp_s = float(h1['INT_TIME']) * float(h1['NUM_FRM']) * 0.80
-		else:
-			texp_s = float(h1.get('TIMEDEL', 0.0023148)) * 86400.0 * 0.80
 
-	ok_f = np.isfinite(btjd_all) & ((qual_all & 0b001011011111) == 0) & (np.sum(np.isfinite(sub_probe) & (sub_probe > 0), axis=(1, 2)) >= 16)
-	idx_v = np.flatnonzero(ok_f)
-	if len(idx_v) < 40:
-		return None, dict(status='too_few_valid_frames', n_valid=int(len(idx_v)))
+	exp_d = h1.get('EXPOSURE', None)
+	if exp_d is not None and float(exp_d) > 0:
+		texp_s = float(exp_d) * 86400.0
+	elif 'INT_TIME' in h1 and 'NUM_FRM' in h1:
+		texp_s = float(h1['INT_TIME']) * float(h1['NUM_FRM']) * 0.80
+	else:
+		texp_s = float(h1.get('TIMEDEL', 0.0023148)) * 86400.0 * 0.80
+
+	# Coarse-to-fine row probe (`~1,000` strided rows instead of reading all `11,270` 0.56 MB rows!)
+	stride_p = max(1, n_rows0 // 1000)
+	idx_c = np.arange(0, n_rows0, stride_p, dtype=np.int64)
+	btjd_c = np.asarray(mm0['TIME'][idx_c], dtype=np.float64)
+	qual_c = np.asarray(mm0['QUALITY'][idx_c], dtype=np.int64)
+	sub_c = np.asarray(mm0['FLUX'][idx_c, py0:py0 + 6, px0:px0 + 6], dtype=np.float32)
+
+	ok_c = np.isfinite(btjd_c) & ((qual_c & 0b001011011111) == 0) & (np.sum(np.isfinite(sub_c) & (sub_c > 0), axis=(1, 2)) >= 16)
+	if int(np.sum(ok_c)) < 30:
+		return None, dict(status='too_few_valid_frames', n_valid=int(np.sum(ok_c)))
 	with warnings.catch_warnings():
 		warnings.simplefilter('ignore', RuntimeWarning)
-		s1d = np.nanmedian(np.where(sub_probe[idx_v] > 0, sub_probe[idx_v], np.nan), axis=(1, 2))
-	good = np.flatnonzero(np.isfinite(s1d) & (s1d > 20.0) & (s1d < 7.2e4))
-	if len(good) < 40:
+		s_c = np.nanmedian(np.where(sub_c[ok_c] > 0, sub_c[ok_c], np.nan), axis=(1, 2))
+	idx_c_ok = idx_c[ok_c]
+	good_c = np.flatnonzero(np.isfinite(s_c) & (s_c > 20.0) & (s_c < 7.2e4))
+	if len(good_c) < 30:
 		return None, dict(status='no_good_sky_frames')
-	s_good = s1d[good]
-	p20 = float(np.percentile(s_good, 20.0))
-	p98 = float(np.percentile(s_good, 98.0))
-	pmax = float(np.max(s_good))
+	sg_c = s_c[good_c]
+	p20 = float(np.percentile(sg_c, 20.0))
+	p98 = float(np.percentile(sg_c, 98.0))
+	pmax = float(np.max(sg_c))
 	swing = p98 - p20
-	n_elev = int(np.sum((s_good - p20) > 180.0))
-	if swing < 140.0 or n_elev < 16:
+	n_elev_c = int(np.sum((sg_c - p20) > 160.0))
+	min_elev_c = 4 if stride_p > 1 else 16
+	if swing < 140.0 or n_elev_c < min_elev_c:
 		return None, dict(
 			status='low_earthshine_swing',
-			n_frames=int(len(good)),
+			n_coarse_frames=int(len(good_c)),
 			sky_p20=round(p20, 1),
 			sky_p98=round(p98, 1),
 			sky_max=round(pmax, 1),
 			sky_swing=round(swing, 1),
-			n_elev_gt180=n_elev,
+			n_coarse_elev=n_elev_c,
 		)
+
+	# Fine probe around elevated coarse windows + quiet sample
+	if stride_p > 1:
+		fine_rows = set()
+		for r_i, sv_i in zip(idx_c_ok[good_c], sg_c):
+			if (sv_i - p20) > 140.0:
+				for k_r in range(max(0, int(r_i) - stride_p), min(n_rows0, int(r_i) + stride_p + 1), 2):
+					fine_rows.add(k_r)
+		q_order_c = np.argsort(np.abs(sg_c - p20))[:min(90, len(sg_c))]
+		for r_i in idx_c_ok[good_c[q_order_c]]:
+			fine_rows.add(int(r_i))
+		idx_f = np.array(sorted(fine_rows), dtype=np.int64)
+		btjd_f = np.asarray(mm0['TIME'][idx_f], dtype=np.float64)
+		qual_f = np.asarray(mm0['QUALITY'][idx_f], dtype=np.int64)
+		sub_f = np.asarray(mm0['FLUX'][idx_f, py0:py0 + 6, px0:px0 + 6], dtype=np.float32)
+		ok_f = np.isfinite(btjd_f) & ((qual_f & 0b001011011111) == 0) & (np.sum(np.isfinite(sub_f) & (sub_f > 0), axis=(1, 2)) >= 16)
+		idx_v = idx_f[ok_f]
+		with warnings.catch_warnings():
+			warnings.simplefilter('ignore', RuntimeWarning)
+			s1d = np.nanmedian(np.where(sub_f[ok_f] > 0, sub_f[ok_f], np.nan), axis=(1, 2))
+		good = np.flatnonzero(np.isfinite(s1d) & (s1d > 20.0) & (s1d < 7.2e4))
+		s_good = s1d[good]
+	else:
+		idx_v = idx_c_ok
+		good = good_c
+		s_good = sg_c
+
+	if len(good) < 30 or int(np.sum((s_good - p20) > 140.0)) < 16:
+		return None, dict(status='too_few_elevated_fine_frames', n_good=int(len(good)))
 
 	ord_g = good[np.argsort(s_good)]
 	nq_use = min(n_q, max(20, len(ord_g) // 4))
 	nh_use = min(max_hi, len(ord_g) - nq_use)
 	keep = np.sort(np.unique(np.r_[idx_v[ord_g[:nq_use]], idx_v[ord_g[-nh_use:]]]))
-	cad_keep = cad_all[keep]
+
+	has_cad0 = 'CADENCENO' in mm0.dtype.names
+	cad_keep = np.asarray(mm0['CADENCENO'][keep], dtype=np.int64) if has_cad0 else keep
+	btjd_keep = np.asarray(mm0['TIME'][keep], dtype=np.float64)
+	qual_keep = np.asarray(mm0['QUALITY'][keep], dtype=np.int64)
 
 	flux_p = np.full((len(keep), out_ny, out_nx), np.nan, dtype=np.float32)
 	err_p = np.ones((len(keep), out_ny, out_nx), dtype=np.float32)
 	filled = np.zeros((out_ny, out_nx), dtype=bool)
 	max_overlap_diff = 0.0
 
-	for fp, c0_t, r0_t, nc_t, nr_t in overlapping:
+	for fp, c0_t, r0_t, nc_t, nr_t, _, mm_t, n_rows_t in overlapping:
 		ic0 = max(req_c0, c0_t)
 		ic1 = min(req_c1, c0_t + nc_t - 1)
 		ir0 = max(req_r0, r0_t)
@@ -703,21 +826,20 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 		ox0, ox1 = ic0 - req_c0, ic1 - req_c0 + 1
 		oy0, oy1 = ir0 - req_r0, ir1 - req_r0 + 1
 
-		with fits.open(fp, mode='denywrite', memmap=True, lazy_load_hdus=True) as hdul:
-			tab_t = hdul[1].data
-			if 'CADENCENO' in tab_t.columns.names:
-				cad_t = np.asarray(tab_t['CADENCENO'], dtype=np.int64)
-				if len(cad_t) == len(cad_all) and np.array_equal(cad_t[keep], cad_keep):
-					idx_t = keep
-				else:
-					lut = {int(c): i for i, c in enumerate(cad_t)}
-					if not all(int(c) in lut for c in cad_keep):
-						raise RuntimeError(f'G1: Cadence mismatch stitching {fp}')
-					idx_t = np.array([lut[int(c)] for c in cad_keep], dtype=np.int64)
-			else:
+		if has_cad0 and 'CADENCENO' in mm_t.dtype.names:
+			if n_rows_t == n_rows0 and np.array_equal(np.asarray(mm_t['CADENCENO'][keep], dtype=np.int64), cad_keep):
 				idx_t = keep
-			fl_sub = np.asarray(tab_t['FLUX'][idx_t, ty0:ty1, tx0:tx1], dtype=np.float32)
-			er_sub = np.asarray(tab_t['FLUX_ERR'][idx_t, ty0:ty1, tx0:tx1], dtype=np.float32)
+			else:
+				cad_t = np.asarray(mm_t['CADENCENO'], dtype=np.int64)
+				lut = {int(c): i for i, c in enumerate(cad_t)}
+				if not all(int(c) in lut for c in cad_keep):
+					raise RuntimeError(f'G1: Cadence mismatch stitching {fp}')
+				idx_t = np.array([lut[int(c)] for c in cad_keep], dtype=np.int64)
+		else:
+			idx_t = keep
+
+		fl_sub = np.asarray(mm_t['FLUX'][idx_t, ty0:ty1, tx0:tx1], dtype=np.float32)
+		er_sub = np.asarray(mm_t['FLUX_ERR'][idx_t, ty0:ty1, tx0:tx1], dtype=np.float32)
 
 		ov_strip = filled[oy0:oy1, ox0:ox1]
 		if np.any(ov_strip):
@@ -740,7 +862,7 @@ def load_cut64_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, n_q=60,
 		return None, dict(status='incomplete_tile_coverage', coverage_frac=round(cov_frac, 4))
 
 	return dict(
-		flux_pad=flux_p, err_pad=err_p, btjd=btjd_all[keep], qual=qual_all[keep],
+		flux_pad=flux_p, err_pad=err_p, btjd=btjd_keep, qual=qual_keep,
 		c0_pad=req_c0, r0_pad=req_r0, sy0=sy0, sx0=sx0, ny=ny, nx=nx, texp_s=texp_s,
 	), dict(
 		status='ok',
