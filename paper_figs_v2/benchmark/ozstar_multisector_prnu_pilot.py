@@ -26,7 +26,7 @@ Implements all six Claude Fable audit requirements (`K1-K5`, `S1-S2`, `T1-T3`, `
 Supports `--local-selftest` on cached `t0_cache/` TPFs before cluster submission.
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import gc
 import glob
 import json
@@ -1021,6 +1021,53 @@ def _evaluate_arm_metrics(fd, dc, rc, B, diag):
 	)
 
 
+def _eval_one_step4_field(args_tuple):
+	plan_key, npz_key, s1_cache, ckpt_dir, e_2b, e_l4, inner_jobs = args_tuple
+	ev_ckpt = os.path.join(ckpt_dir, f'{plan_key}_step4_eval.json')
+	if os.path.isfile(ev_ckpt):
+		with open(ev_ckpt, 'r') as feh:
+			ev_saved = json.load(feh)
+		print(f"  [{plan_key:10s}] Loaded Step-4 checkpoint {ev_ckpt}", flush=True)
+		return plan_key, ev_saved['lag_scan'], ev_saved['a52c881_eval']
+
+	t_f = time.perf_counter()
+	fd = _load_suite_npz(s1_cache, npz_key)
+	lag_rep = _lag_scan_against_target_stage1(fd, e_2b, n_jobs=inner_jobs)
+	dc_0, rc_0, B_0, dg_0 = _run_a52c881_arm(fd, prnu_flat=None, n_jobs=inner_jobs)
+	dc_l4, rc_l4, B_l4, dg_l4 = _run_a52c881_arm(fd, prnu_flat=e_l4, n_jobs=inner_jobs)
+	dc_2b, rc_2b, B_2b, dg_2b = _run_a52c881_arm(fd, prnu_flat=e_2b, n_jobs=inner_jobs)
+
+	m_0 = _evaluate_arm_metrics(fd, dc_0, rc_0, B_0, dg_0)
+	m_l4 = _evaluate_arm_metrics(fd, dc_l4, rc_l4, B_l4, dg_l4)
+	m_2b = _evaluate_arm_metrics(fd, dc_2b, rc_2b, B_2b, dg_2b)
+
+	q5_rep = None
+	if plan_key in ('s67_south', 's94_331', 's94_326', 's20_c12'):
+		q5_rep = _eval_end_to_end_q5(fd, dc_0, e_2b, dc_on_0=dc_2b, n_jobs=inner_jobs)
+
+	a52_eval = dict(
+		baseline_no_flat=m_0,
+		blind_eb_lt4=m_l4,
+		blind_eb_2band=m_2b,
+		end_to_end_q5=q5_rep,
+	)
+	with open(ev_ckpt, 'w') as feh:
+		json.dump(dict(lag_scan=lag_rep, a52c881_eval=a52_eval), feh, indent=2)
+	del fd, dc_0, rc_0, B_0, dc_l4, rc_l4, B_l4, dc_2b, rc_2b, B_2b
+	gc.collect()
+	print(
+		f"  [{plan_key:10s}] ({time.perf_counter()-t_f:.1f}s) lag(0,0)={lag_rep.get('r_00')} (best={lag_rep.get('best_lag')}, g_diag={lag_rep.get('diag_gain_on_eb')}) | "
+		f"top15 MAD {m_0['top15_mad_z']:.3f} -> lt4:{m_l4['top15_mad_z']:.3f} | 2b:{m_2b['top15_mad_z']:.3f} "
+		f"(Blk6 {m_0['top15_blk6_z']:.3f} -> {m_2b['top15_blk6_z']:.3f}; "
+		f"coh_w1 {m_0['coherent_w1_1to2px_z2']} -> {m_2b['coherent_w1_1to2px_z2']}; "
+		f"quiet {m_0['quiet_mad_z']:.3f} -> {m_2b['quiet_mad_z']:.3f})",
+		flush=True,
+	)
+	if q5_rep is not None:
+		print(f"    [{plan_key}] Q5 end-to-end: {q5_rep}", flush=True)
+	return plan_key, lag_rep, a52_eval
+
+
 def _eval_end_to_end_q5(fd, dc_base, e_eb, dc_on_0=None, n_jobs=8):
 	"""End-to-end raw-cube blind `Q5_PRF` (`static_post`, `flare_3f`, `mover`) flat ON vs OFF (`Q1`)."""
 	T, ny, nx = fd['flux_raw'].shape
@@ -1396,65 +1443,41 @@ def run_ozstar_pilot():
 	gc.collect()
 
 	# Evaluate end-to-end `a52c881` reductions + lag scans + Q5 on `suite_cache_t1` fields
-	print(f'\n=== STEP 4: End-to-End a52c881 Verification & Blind Q5_PRF Suite (use_gpu={_has_gpu()}) ===', flush=True)
+	use_g = _has_gpu()
+	field_workers = 1 if (use_g or n_jobs < 16) else min(4, n_jobs // 8)
+	inner_jobs = max(1, n_jobs // field_workers)
+	print(
+		f'\n=== STEP 4: End-to-End a52c881 Verification & Blind Q5_PRF Suite '
+		f'(use_gpu={use_g}, field_workers={field_workers}, inner_jobs={inner_jobs}) ===',
+		flush=True,
+	)
 	s1_cache = os.path.join(bench_in, 'suite_cache_t1')
 	eval_map = [
 		('s67_south', 's67_south'),
 		('s94_331', 's94_331'),
 		('s94_326', 's94_326'),
-		('s43_ecl', 's43_ecl'),
 		('s20_c12', 's20_c12'),
+		('s43_ecl', 's43_ecl'),
 		('sn2020yzo', 'yzo'),
 	]
-	for plan_key, npz_key in eval_map:
-		ev_ckpt = os.path.join(ckpt_dir, f'{plan_key}_step4_eval.json')
-		if os.path.isfile(ev_ckpt):
-			with open(ev_ckpt, 'r') as feh:
-				ev_saved = json.load(feh)
-			results['fields'][plan_key]['lag_scan'] = ev_saved['lag_scan']
-			results['fields'][plan_key]['a52c881_eval'] = ev_saved['a52c881_eval']
-			print(f"  [{plan_key:10s}] Loaded Step-4 checkpoint {ev_ckpt}", flush=True)
-			continue
+	step4_tasks = [
+		(
+			plan_key, npz_key, s1_cache, ckpt_dir,
+			flat_packs[plan_key]['e_eb_2band'],
+			flat_packs[plan_key]['e_eb_lt4'],
+			inner_jobs,
+		)
+		for plan_key, npz_key in eval_map
+	]
+	if field_workers > 1:
+		with ProcessPoolExecutor(max_workers=field_workers) as pool:
+			step4_outs = list(pool.map(_eval_one_step4_field, step4_tasks))
+	else:
+		step4_outs = [_eval_one_step4_field(t_arg) for t_arg in step4_tasks]
 
-		fd = _load_suite_npz(s1_cache, npz_key)
-		pack = flat_packs[plan_key]
-		e_2b = pack['e_eb_2band']
-		e_l4 = pack['e_eb_lt4']
-
-		lag_rep = _lag_scan_against_target_stage1(fd, e_2b, n_jobs=n_jobs)
-		dc_0, rc_0, B_0, dg_0 = _run_a52c881_arm(fd, prnu_flat=None, n_jobs=n_jobs)
-		dc_l4, rc_l4, B_l4, dg_l4 = _run_a52c881_arm(fd, prnu_flat=e_l4, n_jobs=n_jobs)
-		dc_2b, rc_2b, B_2b, dg_2b = _run_a52c881_arm(fd, prnu_flat=e_2b, n_jobs=n_jobs)
-
-		m_0 = _evaluate_arm_metrics(fd, dc_0, rc_0, B_0, dg_0)
-		m_l4 = _evaluate_arm_metrics(fd, dc_l4, rc_l4, B_l4, dg_l4)
-		m_2b = _evaluate_arm_metrics(fd, dc_2b, rc_2b, B_2b, dg_2b)
-
-		q5_rep = None
-		if plan_key in ('s67_south', 's94_331', 's94_326', 's20_c12'):
-			q5_rep = _eval_end_to_end_q5(fd, dc_0, e_2b, dc_on_0=dc_2b, n_jobs=n_jobs)
-
+	for plan_key, lag_rep, a52_eval in step4_outs:
 		results['fields'][plan_key]['lag_scan'] = lag_rep
-		results['fields'][plan_key]['a52c881_eval'] = dict(
-			baseline_no_flat=m_0,
-			blind_eb_lt4=m_l4,
-			blind_eb_2band=m_2b,
-			end_to_end_q5=q5_rep,
-		)
-		with open(ev_ckpt, 'w') as feh:
-			json.dump(dict(lag_scan=lag_rep, a52c881_eval=results['fields'][plan_key]['a52c881_eval']), feh, indent=2)
-		del fd, dc_0, rc_0, B_0, dc_l4, rc_l4, B_l4, dc_2b, rc_2b, B_2b
-		gc.collect()
-		print(
-			f"  [{plan_key:10s}] lag(0,0)={lag_rep.get('r_00')} (best={lag_rep.get('best_lag')}, g_diag={lag_rep.get('diag_gain_on_eb')}) | "
-			f"top15 MAD {m_0['top15_mad_z']:.3f} -> lt4:{m_l4['top15_mad_z']:.3f} | 2b:{m_2b['top15_mad_z']:.3f} "
-			f"(Blk6 {m_0['top15_blk6_z']:.3f} -> {m_2b['top15_blk6_z']:.3f}; "
-			f"coh_w1 {m_0['coherent_w1_1to2px_z2']} -> {m_2b['coherent_w1_1to2px_z2']}; "
-			f"quiet {m_0['quiet_mad_z']:.3f} -> {m_2b['quiet_mad_z']:.3f})",
-			flush=True,
-		)
-		if q5_rep is not None:
-			print(f"    Q5 end-to-end: {q5_rep}", flush=True)
+		results['fields'][plan_key]['a52c881_eval'] = a52_eval
 
 	out_npz = os.path.join(bench_out, 'multisector_prnu_pilot_maps.npz')
 	out_json = os.path.join(bench_out, 'multisector_prnu_pilot_results.json')
