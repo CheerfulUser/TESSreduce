@@ -150,61 +150,64 @@ def _read_crv_and_texp(hdul, label=''):
 	return int(round(float(c0_v))), int(round(float(r0_v))), float(texp_s), sec, cam, ccd
 
 
-def cut_bbox_from_ozstar_cube(cube_path, wcs_path, col0_1based, row0_1based, ny, nx, pad, jobfs_dir):
-	"""Cut `[row0_1based-pad .. +ny+2*pad, col0_1based-pad .. +nx+2*pad]` via `astrocut` into `jobfs_dir`
-	and return exact-header-verified padded cube + interior slice `(sy0, sx0)` matching `(row0_1based, col0_1based)`."""
-	from astrocut import CutoutFactory
-	req_c0 = max(45, int(col0_1based) - int(pad))
+def cut_bbox_from_ozstar_cube(cube_path, wcs_path, col0_1based, row0_1based, ny, nx, pad, jobfs_dir=None):
+	"""Slice `[row0_1based-pad .. +ny+2*pad, col0_1based-pad .. +nx+2*pad]` directly from
+	`astrocut`'s transposed `cube[1].section` (`shape = (n_rows, n_cols, T, 2)`) in read-only
+	memmap mode (`0` temporary FITS files, `0` WCS-fit overhead, exact 1-based FFI coordinates)."""
+	req_c0 = max(1, int(col0_1based) - int(pad))
 	req_r0 = max(1, int(row0_1based) - int(pad))
-	req_c1 = min(2092, int(col0_1based) + int(nx) + int(pad) - 1)
-	req_r1 = min(2048, int(row0_1based) + int(ny) + int(pad) - 1)
-	cut_nx = req_c1 - req_c0 + 1
-	cut_ny = req_r1 - req_r0 + 1
-	# 0-based FFI center coordinate for astrocut
-	cx_0 = 0.5 * ((req_c0 - 1) + (req_c1 - 1))
-	cy_0 = 0.5 * ((req_r0 - 1) + (req_r1 - 1))
+	req_c1 = int(col0_1based) + int(nx) + int(pad) - 1
+	req_r1 = int(row0_1based) + int(ny) + int(pad) - 1
 
-	os.makedirs(jobfs_dir, exist_ok=True)
-	tmp_name = f"tmp_cut_{os.getpid()}_{int(time.time()*1e6)%10000000}.fits"
-	cutter = CutoutFactory()
-	out_fits = None
-	try:
-		try:
-			out_fits = cutter.cube_cut(
-				cube_path,
-				xy_pos=(cx_0, cy_0),
-				cutout_size=(cut_nx, cut_ny),
-				output_path=jobfs_dir,
-				target_pixel_file=tmp_name,
-				verbose=False,
-			)
-		except TypeError:
-			# Fallback for astrocut versions requiring sky coordinates
-			wcs_ccd = WCS(fits.getheader(wcs_path, 1))
-			ra_c, dec_c = wcs_ccd.all_pix2world(cx_0, cy_0, 0)
-			out_fits = cutter.cube_cut(
-				cube_path,
-				f"{float(ra_c)} {float(dec_c)}",
-				(cut_nx + 4, cut_ny + 4),
-				output_path=jobfs_dir,
-				target_pixel_file=tmp_name,
-				verbose=False,
-			)
-		with fits.open(out_fits, memmap=False) as hdul:
-			c0_act, r0_act, texp_s, sec, cam, ccd = _read_crv_and_texp(hdul, label=cube_path)
-			tab = hdul[1].data
-			flux_p = np.asarray(tab['FLUX'], dtype=np.float32)
-			err_p = np.asarray(tab['FLUX_ERR'], dtype=np.float32)
-			btjd = np.asarray(tab['TIME'], dtype=np.float64)
-			qual = np.asarray(tab['QUALITY'], dtype=np.int64)
-	finally:
-		for cand_p in (out_fits, os.path.join(jobfs_dir, tmp_name)):
-			if cand_p and os.path.isfile(cand_p):
-				try:
-					os.remove(cand_p)
-				except OSError:
-					pass
+	with fits.open(cube_path, mode='denywrite', memmap=True, lazy_load_hdus=True) as cube:
+		sec_data = cube[1].section
+		rmax_cube, cmax_cube, n_t, n_ch = sec_data.shape
+		req_c1 = min(req_c1, cmax_cube)
+		req_r1 = min(req_r1, rmax_cube)
+		r0_0 = req_r0 - 1
+		r1_0 = req_r1
+		c0_0 = req_c0 - 1
+		c1_0 = req_c1
+		if r1_0 <= r0_0 or c1_0 <= c0_0:
+			raise RuntimeError(f'K4: Empty slice [{r0_0}:{r1_0}, {c0_0}:{c1_0}] on {cube_path} shape={sec_data.shape}')
 
+		raw_4d = sec_data[r0_0:r1_0, c0_0:c1_0, :, :]
+		flux_p = np.asarray(np.moveaxis(raw_4d[:, :, :, 0], 2, 0), dtype=np.float32)
+		err_p = (
+			np.asarray(np.moveaxis(raw_4d[:, :, :, 1], 2, 0), dtype=np.float32)
+			if n_ch > 1 else np.ones_like(flux_p, dtype=np.float32)
+		)
+
+		h0 = cube[0].header
+		tab2 = cube[2].data
+		col_names = set(tab2.columns.names)
+		if 'TSTART' in col_names and 'TSTOP' in col_names:
+			btjd = 0.5 * (np.asarray(tab2['TSTART'], dtype=np.float64) + np.asarray(tab2['TSTOP'], dtype=np.float64))
+		elif 'STARTTJD' in col_names and 'ENDTJD' in col_names:
+			btjd = 0.5 * (np.asarray(tab2['STARTTJD'], dtype=np.float64) + np.asarray(tab2['ENDTJD'], dtype=np.float64))
+		else:
+			raise KeyError(f'K1: Missing TSTART/TSTOP in {cube_path} EXT 2')
+
+		q_col = 'DQUALITY' if 'DQUALITY' in col_names else ('QUAL_BIT' if 'QUAL_BIT' in col_names else None)
+		qual = np.asarray(tab2[q_col], dtype=np.int64) if q_col is not None else np.zeros(len(btjd), dtype=np.int64)
+
+		texp_s = None
+		if 'EXPOSURE' in col_names:
+			ev = np.asarray(tab2['EXPOSURE'], dtype=np.float64)
+			ev = ev[np.isfinite(ev) & (ev > 0)]
+			if ev.size > 0:
+				texp_s = float(np.median(ev)) * 86400.0
+		if texp_s is None and 'EXPOSURE' in h0 and h0['EXPOSURE'] is not None:
+			texp_s = float(h0['EXPOSURE']) * 86400.0
+		if texp_s is None:
+			raise KeyError(f'T3: Missing EXPOSURE in {cube_path}')
+
+		sec = int(h0.get('SECTOR', 0))
+		cam = int(h0.get('CAMERA', h0.get('CAMNUM', 0)))
+		ccd = int(h0.get('CCD', h0.get('CCDNUM', 0)))
+
+	c0_act = req_c0
+	r0_act = req_r0
 	sy0 = int(row0_1based) - r0_act
 	sx0 = int(col0_1based) - c0_act
 	if sy0 < 0 or sx0 < 0 or (sy0 + ny) > flux_p.shape[1] or (sx0 + nx) > flux_p.shape[2]:

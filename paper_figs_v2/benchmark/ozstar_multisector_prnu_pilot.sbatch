@@ -3,9 +3,9 @@
 #SBATCH --partition=milan
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=6G
-#SBATCH --time=00:30:00
-#SBATCH --tmp=6G
+#SBATCH --mem=3G
+#SBATCH --time=00:25:00
+#SBATCH --tmp=2G
 #SBATCH --output=/fred/oz335/rridden/tessreduce_bkg_bench/logs/%x-%j.out
 #SBATCH --error=/fred/oz335/rridden/tessreduce_bkg_bench/logs/%x-%j.err
 
