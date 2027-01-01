@@ -1011,6 +1011,340 @@ class TestSplineTwoStage(unittest.TestCase):
 		obj.kernel_matching(diff=True, mode='classic')
 		self.assertEqual(float(np.sum(obj._kernel_ref_outburst)), 0.0)
 
+	def test_rolling_2d_woodbury_exact_parity_mound_recovery_and_q5_null(self):
+		from scipy.linalg import cho_factor, cho_solve
+		from tessreduce.spline_background import (
+			_rolling_2d_spline_geom,
+			_solve_rolling_2d_woodbury_frame,
+			fit_stage2_rolling_2d_spline,
+		)
+
+		rng = np.random.default_rng(9101)
+		ny, nx = 45, 48
+		geom = _rolling_2d_spline_geom(ny, nx, 6500, 20000, 3, 5000)
+		_, _, P_pen, Phi, blocks, min_d2 = geom
+		self.assertGreaterEqual(min_d2, 25.0 - 1e-7)
+
+		w_2d = rng.uniform(0.2, 1.4, (ny, nx))
+		w_2d[10:15, 18:23] = 0.0
+		w_2d[:2, :] = 0.0
+		r_2d = rng.normal(0.0, 3.0, (ny, nx))
+		wr_2d = w_2d * r_2d
+		f_wb = _solve_rolling_2d_woodbury_frame(wr_2d, w_2d, geom).ravel()
+
+		f_dir = np.empty(ny * nx, dtype=np.float64)
+		w_flat = w_2d.ravel()
+		wr_flat = wr_2d.ravel()
+		for E_idx, D_idx in blocks:
+			w_m = w_flat.copy()
+			wr_m = wr_flat.copy()
+			w_m[D_idx] = 0.0
+			wr_m[D_idx] = 0.0
+			Hm = Phi.T @ (w_m[:, None] * Phi) + P_pen
+			am = cho_solve(cho_factor(Hm, lower=True), Phi.T @ wr_m)
+			f_dir[E_idx] = Phi[E_idx] @ am
+		assert_allclose(f_wb, f_dir, rtol=1e-11, atol=1e-11)
+
+		# Rolling 2D mound suppression + blind Q5 preservation + white-noise/PRNU NULL
+		T, ny2, nx2 = 20, 64, 64
+		yy, xx = np.mgrid[:ny2, :nx2].astype(np.float64)
+		mjd = 59000.0 + np.arange(T, dtype=np.float64) * 0.0208
+		sig = 1.0
+		sig2 = np.full((T, ny2, nx2), sig * sig, dtype=np.float64)
+		bad = np.zeros((T, ny2, nx2), dtype=bool)
+		ok = np.ones((ny2, nx2), dtype=bool)
+		ok[:2, :] = False
+		ok[-2:, :] = False
+		ok[:, :2] = False
+		ok[:, -2:] = False
+		frames = np.arange(T, dtype=np.int64)
+
+		mound = np.empty((T, ny2, nx2), dtype=np.float64)
+		for t in range(T):
+			cx_t = 20.0 + 1.2 * t
+			cy_t = 22.0 + 0.9 * t
+			mound[t] = (
+				9.5 * np.exp(-0.5 * (((xx - cx_t) / 11.0) ** 2 + ((yy - cy_t) / 12.0) ** 2))
+				- 4.0 * np.exp(-0.5 * (((xx - (60.0 - 0.8 * t)) / 13.0) ** 2 + ((yy - 40.0) / 14.0) ** 2))
+			)
+		noise = rng.normal(0.0, sig, (T, ny2, nx2))
+		R_clean = mound + noise
+		B_r2, d_r2 = fit_stage2_rolling_2d_spline(R_clean, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0)
+		self.assertGreaterEqual(d_r2['min_d2'], 25.0)
+		self.assertGreaterEqual(d_r2['n_active_frames'], 15)
+		rms_pre = float(np.sqrt(np.mean(mound[:, ok] ** 2)))
+		rms_post = float(np.sqrt(np.mean((mound - B_r2)[:, ok] ** 2)))
+		self.assertLess(rms_post, 0.40 * rms_pre)
+
+		prf = _gauss_prf9(0.85)
+		bare_ann = _bare_ann_frac(prf)
+		R_inj = R_clean.copy()
+		R_inj[6:14, 28:37, 28:37] += 200.0 * prf[None, :, :]
+		B_inj, _ = fit_stage2_rolling_2d_spline(R_inj, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0)
+		qp, qa = _q5_prf_and_ann(R_inj - B_inj, R_clean - B_r2, prf, bare_ann, 32, 32, np.arange(6, 14), 200.0)
+		self.assertGreaterEqual(qp, 0.985)
+		self.assertLessEqual(qp, 1.015)
+		self.assertGreaterEqual(qa, 0.980)
+
+		# Pure white noise + uncorrelated pixel PRNU must stay strictly NULL
+		prnu_2d = rng.normal(0.0, 0.25, (ny2, nx2))
+		amp_t = np.linspace(0.5, 1.4, T)[:, None, None]
+		R_null = rng.normal(0.0, sig, (T, ny2, nx2)) + amp_t * prnu_2d[None, :, :]
+		B_null, d_null = fit_stage2_rolling_2d_spline(R_null, sig2, bad, ok, ok, frames, mjd=mjd, r_h=5.0)
+		self.assertEqual(d_null['n_active_frames'], 0)
+		self.assertEqual(float(np.max(np.abs(B_null))), 0.0)
+
+	def test_rts_block_tridiag_and_conv_strap_quiet_pedestal_continuity(self):
+		from scipy.linalg import cho_factor, cho_solve
+		from tessreduce.spline_background import (
+			_proj_spline_batch_cpu,
+			_solve_rts_block_tridiag,
+			build_separable_2d_spline,
+			fit_convolutional_strap_model,
+			separable_normal_matrix,
+		)
+
+		rng = np.random.default_rng(9102)
+		M, R = 18, 3
+		A_r = rng.normal(0.0, 1.0, (M, R, R))
+		Lam = np.einsum('mij,mkj->mik', A_r, A_r) + 0.15 * np.eye(R)[None, :, :]
+		eta = rng.normal(0.0, 2.0, (M, R))
+		dt = rng.uniform(0.005, 0.04, M - 1)
+		q_rw = 1.7
+		g_rts = _solve_rts_block_tridiag(Lam, eta, dt, q_rw)
+
+		K_big = np.zeros((M * R, M * R), dtype=np.float64)
+		for m in range(M):
+			s = slice(m * R, (m + 1) * R)
+			K_big[s, s] += Lam[m]
+			if m < M - 1:
+				p_m = (1.0 / (q_rw * dt[m])) * np.eye(R)
+				s1 = slice((m + 1) * R, (m + 2) * R)
+				K_big[s, s] += p_m
+				K_big[s1, s1] += p_m
+				K_big[s, s1] -= p_m
+				K_big[s1, s] -= p_m
+		g_dense = np.linalg.solve(K_big, eta.ravel()).reshape(M, R)
+		assert_allclose(g_rts, g_dense, rtol=1e-12, atol=1e-12)
+
+		# ConvStrap quiet-reference pedestal zeroing (R1 = 0) across 2 orbits
+		T, ny, nx = 40, 40, 44
+		strap_0 = np.array([20, 21], dtype=int)
+		By, Bx, P_pen = build_separable_2d_spline(ny, nx, knot_step=10.0, lam=25.0)
+		w_st = np.ones((ny, nx), dtype=np.float64)
+		sat_m = np.zeros((ny, nx), dtype=bool)
+		on_ccd = np.ones((ny, nx), dtype=bool)
+		cf = cho_factor(separable_normal_matrix(By, Bx, w_st, P_pen), lower=True)
+
+		mjd = np.r_[59000.0 + np.arange(16) * 0.0208, 59013.7 + np.arange(24) * 0.0208]
+		sky_1d = np.r_[
+			np.full(16, 120.0),
+			120.0 + 3200.0 * np.exp(-0.5 * ((np.arange(24) - 12.0) / 5.5) ** 2),
+		]
+		q_idx = np.arange(12, dtype=int)
+		ds = np.arange(-5, 6, dtype=np.float64)
+		eps_true = np.zeros((T, nx), dtype=np.float64)
+		for t in range(T):
+			sh_t = 0.40 if t < 16 else (-0.45 + 0.80 * (t - 16) / 23.0)
+			kt = np.exp(-0.5 * ((ds - sh_t) / 0.90) ** 2)
+			kt /= np.sum(kt)
+			for c0 in strap_0:
+				for ti, d in enumerate(range(-5, 6)):
+					eps_true[t, c0 + d] += kt[ti] * 0.05
+		# Add constant-count zodiacal strap core offset (+1.2 counts = +0.01 * 120) across all frames
+		D_work = sky_1d[:, None, None] * (1.0 + eps_true[:, None, :]) + rng.normal(0.0, 0.4, (T, ny, nx))
+		D_work[:, :, strap_0] += 1.2
+		A_cur = np.repeat(cho_solve(cf, _proj_spline_batch_cpu(By, Bx, np.ones((1, ny, nx)))[0])[None, :], T, axis=0) * sky_1d[:, None]
+		eps_hat, sd = fit_convolutional_strap_model(
+			D_work, A_cur, By, Bx, sky_1d, mjd, np.ones(T, dtype=bool),
+			strap_0, w_st, sat_m, on_ccd, None, 0.4, q_idx=q_idx,
+		)
+		self.assertGreater(sd['quiet_pedestal_max_counts'], 0.5)
+		res_q = D_work[q_idx][:, :, strap_0] - sky_1d[q_idx, None, None] * (1.0 + eps_hat[q_idx][:, None, strap_0])
+		self.assertLess(abs(float(np.median(res_q))), 0.15)
+
+	def test_stage2_orbit_svd_short_30min_episode_and_uncorrelated_rejection(self):
+		from tessreduce.spline_background import fit_stage2_orbit_svd
+
+		rng = np.random.default_rng(9103)
+		T, ny, nx = 20, 64, 64
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		# Two 10-frame (<16 frames, K2a) 30-min FFI glare runs separated by 13.7 d
+		mjd = np.r_[59000.0 + np.arange(10) * 0.0208, 59013.7 + np.arange(10) * 0.0208]
+		sky_ramp = np.linspace(220.0, 2600.0, 10)
+		sky_1d = np.r_[sky_ramp, 1.15 * sky_ramp]
+		amp_1d = (sky_1d - 200.0) / 2400.0
+		wave_2d = 11.0 * np.sin(2.0 * np.pi * xx / 28.0) * np.cos(2.0 * np.pi * yy / 30.0)
+
+		sig = 1.0
+		sig2 = np.full((T, ny, nx), sig * sig, dtype=np.float64)
+		bad = np.zeros((T, ny, nx), dtype=bool)
+		ok = np.ones((ny, nx), dtype=bool)
+		ok[:2, :] = False
+		ok[-2:, :] = False
+		ok[:, :2] = False
+		ok[:, -2:] = False
+		frames = np.arange(T, dtype=np.int64)
+
+		noise = rng.normal(0.0, sig, (T, ny, nx))
+		R_clean = amp_1d[:, None, None] * wave_2d[None, :, :] + noise
+		B_orb, d_orb = fit_stage2_orbit_svd(R_clean, sig2, bad, ok, mjd, sky_1d, frames)
+		self.assertGreaterEqual(d_orb['n_active_frames'], 12)
+		rms_pre = float(np.sqrt(np.mean((amp_1d[:, None, None] * wave_2d[None, :, :])[4:10, ok] ** 2)))
+		rms_post = float(np.sqrt(np.mean((amp_1d[:, None, None] * wave_2d[None, :, :] - B_orb)[4:10, ok] ** 2)))
+		self.assertLess(rms_post, 0.35 * rms_pre)
+
+		prf = _gauss_prf9(0.85)
+		bare_ann = _bare_ann_frac(prf)
+		R_inj = R_clean.copy()
+		R_inj[4:10, 28:37, 28:37] += 180.0 * prf[None, :, :]
+		B_inj, _ = fit_stage2_orbit_svd(R_inj, sig2, bad, ok, mjd, sky_1d, frames)
+		qp, _ = _q5_prf_and_ann(R_inj - B_inj, R_clean - B_orb, prf, bare_ann, 32, 32, np.arange(4, 10), 180.0)
+		self.assertGreaterEqual(qp, 0.985)
+		self.assertLessEqual(qp, 1.015)
+
+		# Uncorrelated 9.0 d (<11.5 d, K2b) runs must NOT cross-pair
+		mjd_bad = np.r_[59000.0 + np.arange(10) * 0.0208, 59009.0 + np.arange(10) * 0.0208]
+		wave_orth = 11.0 * np.cos(2.0 * np.pi * xx / 19.0) * np.sin(2.0 * np.pi * yy / 17.0)
+		R_uncorr = np.r_[
+			amp_1d[:10, None, None] * wave_2d[None, :, :],
+			amp_1d[10:, None, None] * wave_orth[None, :, :],
+		] + rng.normal(0.0, sig, (T, ny, nx))
+		B_uncorr, d_uncorr = fit_stage2_orbit_svd(R_uncorr, sig2, bad, ok, mjd_bad, sky_1d, frames)
+		self.assertEqual(d_uncorr['n_active_frames'], 0)
+		self.assertEqual(float(np.max(np.abs(B_uncorr))), 0.0)
+
+	def test_scalar_rts_1d_and_intra_orbit_svd_single_episode_q5_and_rising_sn(self):
+		from tessreduce.spline_background import _solve_scalar_rts_1d, fit_stage2_orbit_svd
+
+		rng = np.random.default_rng(9104)
+		# 1. Exact posterior mean & marginal precision parity for _solve_scalar_rts_1d
+		M, P = 24, 5
+		obs = rng.normal(0.0, 1.0, (M, P))
+		prec = rng.uniform(0.2, 4.0, (M, P))
+		prec[6, 2] = 0.0  # missing observation frame
+		dt = rng.uniform(0.008, 0.03, M - 1)
+		q_vec = rng.uniform(0.3, 2.5, P)
+		mu_rts, pr_rts = _solve_scalar_rts_1d(obs, prec, dt, q_vec)
+		for j in range(P):
+			Kj = np.diag(prec[:, j].copy())
+			for m in range(M - 1):
+				pm = 1.0 / (q_vec[j] * dt[m])
+				Kj[m, m] += pm
+				Kj[m + 1, m + 1] += pm
+				Kj[m, m + 1] -= pm
+				Kj[m + 1, m] -= pm
+			Cj = np.linalg.inv(Kj)
+			mu_ref = Cj @ (prec[:, j] * obs[:, j])
+			pr_ref = 1.0 / np.diag(Cj)
+			assert_allclose(mu_rts[:, j], mu_ref, rtol=1e-11, atol=1e-11)
+			assert_allclose(pr_rts[:, j], pr_ref, rtol=1e-11, atol=1e-11)
+
+		# 2. Single 80-frame (40 hr) glare surge surrounded by quiet shoulders (s20_c12 topology)
+		T_tot, ny, nx = 120, 64, 64
+		yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+		mjd_full = 59000.0 + np.arange(T_tot) * (30.0 / 1440.0)
+		t_rel = (np.arange(T_tot) - 60.0) / 14.0
+		sky_full = 100.0 + 9500.0 * np.exp(-0.5 * t_rel * t_rel)
+		hi_idx = np.flatnonzero(sky_full > 180.0)
+		amp_full = np.maximum(sky_full - 100.0, 0.0) / 9500.0
+		wave1 = 10.5 * np.sin(2.0 * np.pi * xx / 18.5) * np.cos(2.0 * np.pi * yy / 22.0)
+		wave2 = 4.2 * np.cos(2.0 * np.pi * (xx - 0.5 * yy) / 24.0) * np.tanh(t_rel)[:, None, None]
+		glare_true = amp_full[:, None, None] * wave1[None, :, :] + (amp_full[:, None, None] * wave2)
+
+		sig = 0.85
+		noise = rng.normal(0.0, sig, (T_tot, ny, nx))
+		R_full = glare_true + noise
+		sig2_hi = np.full((len(hi_idx), ny, nx), sig * sig, dtype=np.float64)
+		bad_hi = np.zeros((len(hi_idx), ny, nx), dtype=bool)
+		ok = np.ones((ny, nx), dtype=bool)
+		ok[:2, :] = False
+		ok[-2:, :] = False
+		ok[:, :2] = False
+		ok[:, -2:] = False
+		loc_f = np.arange(len(hi_idx), dtype=np.int64)
+
+		B_intra, d_intra = fit_stage2_orbit_svd(
+			R_full[hi_idx], sig2_hi, bad_hi, ok, mjd_full[hi_idx], sky_full[hi_idx], loc_f,
+			donor_ok_2d=ok, full_cube=R_full, full_mjd=mjd_full, full_sky_1d=sky_full,
+			full_valid_f=np.ones(T_tot, dtype=bool), hi_global_idx=hi_idx,
+		)
+		self.assertEqual(d_intra['n_episodes'], 1)
+		self.assertGreaterEqual(d_intra['n_intra_frames'], 30)
+		pk_loc = np.flatnonzero(sky_full[hi_idx] > 3500.0)
+		rms_pre = float(np.sqrt(np.mean(glare_true[hi_idx][pk_loc][:, ok] ** 2)))
+		rms_post = float(np.sqrt(np.mean((glare_true[hi_idx][pk_loc] - B_intra[pk_loc])[:, ok] ** 2)))
+		self.assertLess(rms_post, 0.35 * rms_pre)
+
+		# 3. Fable T4a: 17-frame (8.5 hr < 9.0 hr guard) peak-glare transient at BOTH high S/N (180)
+		# and undetected low per-frame S/N (amp = 12 counts) must have Q5 ~ 1.000
+		prf = _gauss_prf9(0.85)
+		bare_ann = _bare_ann_frac(prf)
+		inj_g = np.arange(52, 69)  # 17 frames centered on peak frame 60
+		inj_loc = np.searchsorted(hi_idx, inj_g)
+		for amp_t, tol_q in ((180.0, 0.015), (12.0, 0.025)):
+			R_inj = R_full.copy()
+			R_inj[inj_g, 28:37, 28:37] += amp_t * prf[None, :, :]
+			B_inj, _ = fit_stage2_orbit_svd(
+				R_inj[hi_idx], sig2_hi, bad_hi, ok, mjd_full[hi_idx], sky_full[hi_idx], loc_f,
+				donor_ok_2d=ok, full_cube=R_inj, full_mjd=mjd_full, full_sky_1d=sky_full,
+				full_valid_f=np.ones(T_tot, dtype=bool), hi_global_idx=hi_idx,
+			)
+			qp, qa = _q5_prf_and_ann(
+				R_inj[hi_idx] - B_inj, R_full[hi_idx] - B_intra, prf, bare_ann, 32, 32, inj_loc, amp_t,
+			)
+			self.assertLess(abs(qp - 1.0), tol_q)
+			self.assertLess(abs(qa - 1.0), tol_q + 0.01)
+
+		# 3b. Fable I-b: Episode-long (all `hi_idx` frames, spanning > 9.0 hr into `far_use` donors!)
+		# faint un-hunted plateau transient at amp = 10 and 30 counts must be masked by SNR-normalized
+		# `dog_stk` in `t_flat` and recover Q5_PRF >= 0.980
+		for amp_ep in (10.0, 30.0):
+			R_ep = R_full.copy()
+			R_ep[hi_idx, 36:45, 16:25] += amp_ep * prf[None, :, :]
+			B_ep, _ = fit_stage2_orbit_svd(
+				R_ep[hi_idx], sig2_hi, bad_hi, ok, mjd_full[hi_idx], sky_full[hi_idx], loc_f,
+				donor_ok_2d=ok, full_cube=R_ep, full_mjd=mjd_full, full_sky_1d=sky_full,
+				full_valid_f=np.ones(T_tot, dtype=bool), hi_global_idx=hi_idx,
+			)
+			qp_ep, qa_ep = _q5_prf_and_ann(
+				R_ep[hi_idx] - B_ep, R_full[hi_idx] - B_intra, prf, bare_ann, 40, 20, pk_loc, amp_ep,
+			)
+			self.assertGreaterEqual(qp_ep, 0.980)
+			self.assertLessEqual(qp_ep, 1.020)
+			self.assertGreaterEqual(qa_ep, 0.970)
+
+		# 4. Fable T4b: Multi-day linearly rising supernova (+25%/day across the 2.5-day window,
+		# unmasked in donor_ok_2d) cancelled by bracketing quiet-shoulder linear detrending
+		sn_flux_t = 40.0 + 14.0 * (mjd_full - mjd_full[0])  # ~35% rise across 2.5 days
+		R_sn = R_full.copy()
+		R_sn[:, 18:27, 40:49] += sn_flux_t[:, None, None] * prf[None, :, :]
+		B_sn, _ = fit_stage2_orbit_svd(
+			R_sn[hi_idx], sig2_hi, bad_hi, ok, mjd_full[hi_idx], sky_full[hi_idx], loc_f,
+			donor_ok_2d=ok, full_cube=R_sn, full_mjd=mjd_full, full_sky_1d=sky_full,
+			full_valid_f=np.ones(T_tot, dtype=bool), hi_global_idx=hi_idx,
+		)
+		# Measure peak-glare flux recovery of the rising SN
+		A_p = np.column_stack([prf.ravel(), np.ones(81, dtype=np.float64)])
+		pinv0 = np.linalg.pinv(A_p)[0]
+		ratios_sn = []
+		for li in pk_loc:
+			gi = int(hi_idx[li])
+			dd = (R_sn[gi] - B_sn[li]) - (R_full[gi] - B_intra[li])
+			ratios_sn.append(float(pinv0 @ dd[18:27, 40:49].ravel()) / float(sn_flux_t[gi]))
+		q5_sn = float(np.median(ratios_sn))
+		self.assertGreaterEqual(q5_sn, 0.990)
+		self.assertLessEqual(q5_sn, 1.010)
+
+		# 5. Fable T4c: Pure white-noise NULL = 0
+		B_null, d_null = fit_stage2_orbit_svd(
+			noise[hi_idx], sig2_hi, bad_hi, ok, mjd_full[hi_idx], sky_full[hi_idx], loc_f,
+			donor_ok_2d=ok, full_cube=noise, full_mjd=mjd_full, full_sky_1d=sky_full,
+			full_valid_f=np.ones(T_tot, dtype=bool), hi_global_idx=hi_idx,
+		)
+		self.assertEqual(d_null['n_active_frames'], 0)
+		self.assertEqual(float(np.max(np.abs(B_null))), 0.0)
+
 
 if __name__ == '__main__':
 	unittest.main()

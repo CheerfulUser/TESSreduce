@@ -153,7 +153,8 @@ class tessreduce():
 				 bkg_method='default',bkg_knot_step=10.0,bkg_lam=25.0,bkg_min_sky_frac=0.50,
 				 bkg_conv_strap=True,bkg_glare_flat=False,bkg_strap_jackknife=True,
 				 bkg_stage2=True,bkg_stage2_mode='radon',bkg_stage2_streamline=True,
-				 bkg_stage2_orbit_template=True,bkg_refine_shift_outliers=True,bkg_prnu_flat=None):
+				 bkg_stage2_orbit_template=True,bkg_stage2_rolling_2d=False,
+				 bkg_refine_shift_outliers=True,bkg_prnu_flat=None):
 
 		"""
 		Class for extracting reduced TESS photometry around a target coordinate or event. 
@@ -284,6 +285,7 @@ class tessreduce():
 		self._bkg_stage2_mode = _s2m
 		self._bkg_stage2_streamline = bool(bkg_stage2_streamline)
 		self._bkg_stage2_orbit_template = bool(bkg_stage2_orbit_template)
+		self._bkg_stage2_rolling_2d = bool(bkg_stage2_rolling_2d)
 		self._bkg_refine_shift_outliers = bool(bkg_refine_shift_outliers)
 		self._bkg_prnu_flat = bkg_prnu_flat
 		self._bkg_gauss_sigma = bkg_gauss_sigma
