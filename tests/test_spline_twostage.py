@@ -1374,11 +1374,40 @@ class TestSplineTwoStage(unittest.TestCase):
 		alpha_hat = d_auto['prnu_gain_diag']['alpha']
 		self.assertGreaterEqual(alpha_hat, 0.45)
 		self.assertLessEqual(alpha_hat, 0.68)
+		self.assertLessEqual(abs(d_auto['prnu_gain_diag']['beta0']), 0.004)
 		sky_m = np.ones((ny, nx), dtype=bool)
 		sky_m[18:31, 18:31] = False
 		rms_no = float(np.sqrt(np.mean(dc_no[16:, sky_m] ** 2)))
 		rms_auto = float(np.sqrt(np.mean(dc_auto[16:, sky_m] ** 2)))
 		self.assertLess(rms_auto, 0.35 * rms_no)
+
+		# D2 in-production hot-pixel spike gate: >1.5% spike on a realistic 0.35% flat is zeroed
+		pf_spiked = pf_map.copy()
+		pf_spiked[7, 7] = 0.040
+		dc_sp, _, b_sp, d_sp = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 2, None, None, 0, None,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+			stage2_refine=False, prnu_flat=pf_spiked, prnu_gain='auto',
+		)
+		self.assertTrue(d_sp['prnu_flat_applied'])
+		self.assertLess(abs(float(b_sp[27, 7, 7] - b_no[27, 7, 7])), 5.0)
+
+		# E1 non-vacuous off-lag support: 2-px NaN-separated lattice has 0 valid +-1 off-lags and must reject
+		pf_sparse = np.where(
+			((np.arange(ny)[:, None] % 2) == 0) & ((np.arange(nx)[None, :] % 2) == 0),
+			pf_map,
+			np.nan,
+		)
+		dc_chk, _, b_chk, d_chk = fit_spline_strap_background(
+			flux_raw, eflux, shifts, mjd, 2, None, None, 0, None,
+			center_xy=None, center_half=0, enable_hunt=False, texp_seconds=475.2,
+			stage2_refine=False, prnu_flat=pf_sparse, prnu_gain='auto',
+		)
+		self.assertFalse(d_chk['prnu_flat_applied'])
+		self.assertEqual(d_chk['prnu_gain_diag']['alpha'], 0.0)
+		self.assertEqual(d_chk['prnu_gain_diag']['n_valid_off_lags'], 0)
+		assert_allclose(dc_chk, dc_no, rtol=0, atol=0)
+		assert_allclose(b_chk, b_no, rtol=0, atol=0)
 
 		# Misregistered (+3 px shift) and independent white-noise maps must gate cleanly to alpha == 0.0
 		for bad_pf, exp_reason in (

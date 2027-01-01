@@ -5137,6 +5137,7 @@ def fit_spline_strap_background(
 	eps_col = np.zeros(nx, dtype=np.float64)
 	gamma_t = np.ones(T, dtype=np.float64)
 	multi_comp_done = False
+	sky_med = None
 
 	if conv_strap and multi_comp:
 		multi_comp_done = True
@@ -6235,7 +6236,7 @@ def fit_spline_strap_background(
 				alpha_hat = float(_prnu_gain_val)
 				prnu_gain_diag = dict(mode='fixed', alpha=round(alpha_hat, 4))
 			else:
-				s1_sky_1d = sky_med if ('sky_med' in locals() and sky_med is not None) else np.nanmedian(B_final, axis=(1, 2))
+				s1_sky_1d = sky_med if sky_med is not None else np.nanmedian(B_final, axis=(1, 2))
 				alpha_hat, prnu_gain_diag = _estimate_prnu_scalar_gain_eb(
 					flux_for_shift, ref_clean, sh_arr, bad_frames, B_final, b_ref_prnu_2d,
 					s1_sky_1d, q_idx, valid_f, pf_proj, sky_prnu_2d, hunted_3d, dyn_bad_3d,
@@ -6456,20 +6457,24 @@ def fit_spline_strap_background(
 								B_final[s2_act_g] = bf_sub.astype(bkg_dtype, copy=False)
 				if alpha_hat > 0.0:
 					s2_hi_frames = hi_frames
-					B_s2_for_prnu = B_s2_tot
-				else:
-					del B_s2_tot
+					B_s2_for_prnu = B_s2_tot.astype(np.float32, copy=False)
+				del B_s2_tot
 			else:
 				del B_s2_tot
 			del R_hi, B_hi_al, sig2_hi, bad_hi
 
-	# 7c. Orthogonal post-Stage-2 residual PRNU subtraction `(alpha_hat - gamma_S2(t)) * P_al(t)`
+	# 7c. First-order post-Stage-2 residual PRNU projection `(alpha_hat - gamma_S2(t)) * P_al(t)`
 	if alpha_hat > 0.0 and pf_proj is not None and b_ref_prnu_2d is not None:
+		beta0_use = float(prnu_gain_diag.get('beta0', 0.0)) if (not stage2_diag.get('enabled', False)) else 0.0
+		pf_unit_2d = (
+			pf_proj + (beta0_use / max(alpha_hat, 1e-12)) * pf_ok.astype(np.float64)
+			if abs(beta0_use) > 0.0 else pf_proj
+		)
 		if ref_image is not None:
 			p_ref_al = np.zeros((ny, nx), dtype=np.float64)
 		elif str(ref_type).lower() == 'single':
 			p_raw_r = np.zeros((1, ny, nx), dtype=np.float64)
-			p_raw_r[0, pf_ok] = pf_proj[pf_ok] * (np.asarray(B_final[ref_ind], dtype=np.float64)[pf_ok] - b_ref_prnu_2d[pf_ok])
+			p_raw_r[0, pf_ok] = pf_unit_2d[pf_ok] * (np.asarray(B_final[ref_ind], dtype=np.float64)[pf_ok] - b_ref_prnu_2d[pf_ok])
 			if use_gpu:
 				p_sh_r = gpu_shift_star_only_and_nan(
 					p_raw_r, np.zeros_like(p_raw_r), sh_arr[ref_ind:ref_ind + 1],
@@ -6483,7 +6488,7 @@ def fit_spline_strap_background(
 			p_ref_al = np.nan_to_num(p_sh_r[0], nan=0.0)
 		elif len(q_idx) > 0:
 			p_raw_q = np.zeros((len(q_idx), ny, nx), dtype=np.float64)
-			p_raw_q[:, pf_ok] = pf_proj[None, pf_ok] * (np.asarray(B_final[q_idx], dtype=np.float64)[:, pf_ok] - b_ref_prnu_2d[None, pf_ok])
+			p_raw_q[:, pf_ok] = pf_unit_2d[None, pf_ok] * (np.asarray(B_final[q_idx], dtype=np.float64)[:, pf_ok] - b_ref_prnu_2d[None, pf_ok])
 			p_raw_q[bad_frames[q_idx]] = 0.0
 			if use_gpu:
 				p_sh_q = gpu_shift_star_only_and_nan(
@@ -6503,7 +6508,11 @@ def fit_spline_strap_background(
 			p_ref_al = np.zeros((ny, nx), dtype=np.float64)
 
 		gamma_s2 = np.zeros(T, dtype=np.float64)
+		hi_pos = None
+		ev_m = None
 		if s2_hi_frames is not None and B_s2_for_prnu is not None:
+			hi_pos = np.full(T, -1, dtype=np.int32)
+			hi_pos[s2_hi_frames] = np.arange(len(s2_hi_frames), dtype=np.int32)
 			bdr3 = np.zeros((ny, nx), dtype=bool)
 			if ny > 10 and nx > 10:
 				bdr3[:3, :] = True
@@ -6513,112 +6522,80 @@ def fit_spline_strap_background(
 			ev_m = sky_prnu_2d & (~bdr3)
 			if int(np.sum(ev_m)) < 32:
 				ev_m = sky_prnu_2d
-			z_hi_buf = np.zeros((min(c_step, len(s2_hi_frames)), ny, nx), dtype=np.float64)
-			for b0 in range(0, len(s2_hi_frames), c_step):
-				b1 = min(len(s2_hi_frames), b0 + c_step)
-				sub_g = s2_hi_frames[b0:b1]
-				p_raw_h = np.zeros((b1 - b0, ny, nx), dtype=np.float64)
-				p_raw_h[:, pf_ok] = pf_proj[None, pf_ok] * (
-					np.asarray(B_final[sub_g], dtype=np.float64)[:, pf_ok] - b_ref_prnu_2d[None, pf_ok]
+
+		if return_prnu_diff:
+			prnu_diff_3d = np.zeros((T, ny, nx), dtype=np.float32)
+		any_applied = False
+		z_c_buf = np.zeros((min(c_step, T), ny, nx), dtype=np.float64)
+		for s0 in range(0, T, c_step):
+			s1 = min(T, s0 + c_step)
+			if not np.any(valid_f[s0:s1]):
+				continue
+			bf_s = np.asarray(B_final[s0:s1], dtype=np.float64)
+			p_raw_c = np.zeros_like(bf_s)
+			p_raw_c[:, pf_ok] = pf_unit_2d[None, pf_ok] * (bf_s[:, pf_ok] - b_ref_prnu_2d[None, pf_ok])
+			p_raw_c[bad_frames[s0:s1]] = 0.0
+			if use_gpu:
+				p_al_c = gpu_shift_star_only_and_nan(
+					p_raw_c, z_c_buf[:s1 - s0], sh_arr[s0:s1], bad_frames[s0:s1],
+					out_dtype=np.float64, chunk=c_step,
 				)
-				p_raw_h[bad_frames[sub_g]] = 0.0
-				if use_gpu:
-					p_al_h = gpu_shift_star_only_and_nan(
-						p_raw_h, z_hi_buf[:b1 - b0], sh_arr[sub_g], bad_frames[sub_g],
-						out_dtype=np.float64, chunk=c_step,
-					)
-				else:
-					p_al_h = _cpu_shift_star_only_and_nan(
-						p_raw_h, z_hi_buf[:b1 - b0], sh_arr[sub_g], bad_frames[sub_g],
-						n_jobs=n_jobs, out_dtype=np.float64,
-					)
-				p_al_h = np.nan_to_num(p_al_h, nan=0.0) - p_ref_al[None, :, :]
-				b_lt4_h = _b3_atrous_lt4(B_s2_for_prnu[b0:b1])
-				p_lt4_h = _b3_atrous_lt4(p_al_h)
-				for ki, gi in enumerate(sub_g):
-					if np.any(B_s2_for_prnu[b0 + ki] != 0.0):
-						ok_t = ev_m & np.isfinite(aligned_clean[gi])
-						den = float(np.sum(p_lt4_h[ki][ok_t] ** 2))
-						if den > 1e-6:
-							gamma_s2[gi] = float(
-								np.clip(np.sum(b_lt4_h[ki][ok_t] * p_lt4_h[ki][ok_t]) / den, 0.0, alpha_hat)
-							)
-			del B_s2_for_prnu, z_hi_buf
+			else:
+				p_al_c = _cpu_shift_star_only_and_nan(
+					p_raw_c, z_c_buf[:s1 - s0], sh_arr[s0:s1], bad_frames[s0:s1],
+					n_jobs=n_jobs, out_dtype=np.float64,
+				)
+			p_al_c = np.nan_to_num(p_al_c, nan=0.0)
+			if diff:
+				p_al_c -= p_ref_al[None, :, :]
+			if hi_pos is not None:
+				hp_c = hi_pos[s0:s1]
+				loc_hi = np.flatnonzero(hp_c >= 0)
+				if len(loc_hi) > 0:
+					bs2_sub = np.asarray(B_s2_for_prnu[hp_c[loc_hi]], dtype=np.float64)
+					act_sub = np.flatnonzero(np.any(bs2_sub != 0.0, axis=(1, 2)))
+					if len(act_sub) > 0:
+						loc_act = loc_hi[act_sub]
+						b_lt4_h = _b3_atrous_lt4(bs2_sub[act_sub])
+						p_lt4_h = _b3_atrous_lt4(p_al_c[loc_act])
+						for ii, ki in enumerate(loc_act):
+							gi = s0 + int(ki)
+							ok_t = ev_m & np.isfinite(aligned_clean[gi])
+							den = float(np.sum(p_lt4_h[ii][ok_t] ** 2))
+							if den > 1e-6:
+								gamma_s2[gi] = float(
+									np.clip(np.sum(b_lt4_h[ii][ok_t] * p_lt4_h[ii][ok_t]) / den, 0.0, alpha_hat)
+								)
+			rem_c = np.where(valid_f[s0:s1], np.maximum(alpha_hat - gamma_s2[s0:s1], 0.0), 0.0)
+			if not np.any(rem_c > 0.0):
+				continue
+			any_applied = True
+			dB_al_c = rem_c[:, None, None] * p_al_c
+			ac_c = aligned_clean[s0:s1]
+			fin_c = np.isfinite(ac_c)
+			ac_c[fin_c] -= dB_al_c[fin_c].astype(out_dtype, copy=False)
+			aligned_clean[s0:s1] = ac_c
+			if prnu_diff_3d is not None:
+				prnu_diff_3d[s0:s1] = np.where(fin_c, dB_al_c, 0.0).astype(np.float32)
+			bf_s += rem_c[:, None, None] * p_raw_c
+			if has_off_ccd:
+				bf_s[:, always_zero_2d] = np.nan_to_num(
+					np.asarray(flux_raw[s0:s1], dtype=np.float64)[:, always_zero_2d], nan=0.0
+				)
+			B_final[s0:s1] = bf_s.astype(bkg_dtype, copy=False)
+		del z_c_buf
+		if B_s2_for_prnu is not None:
+			del B_s2_for_prnu
 			act_gam = gamma_s2[s2_hi_frames]
 			prnu_gain_diag['gamma_s2_med_hi'] = round(float(np.median(act_gam)), 4) if len(act_gam) > 0 else 0.0
 		else:
 			prnu_gain_diag['gamma_s2_med_hi'] = 0.0
-
-		rem_gain_t = np.where(valid_f, np.maximum(alpha_hat - gamma_s2, 0.0), 0.0)
-		beta0_use = float(prnu_gain_diag.get('beta0', 0.0)) if (not stage2_diag.get('enabled', False)) else 0.0
-		if np.any(rem_gain_t > 0.0):
-			pf_unit_2d = pf_proj + (beta0_use / max(alpha_hat, 1e-12)) * pf_ok.astype(np.float64)
-			if abs(beta0_use) > 0.0:
-				# Recompute `p_ref_al` for `pf_unit_2d` when `Stage-2` is disabled
-				if ref_image is not None:
-					p_ref_al = np.zeros((ny, nx), dtype=np.float64)
-				elif str(ref_type).lower() == 'single':
-					p_raw_r = np.zeros((1, ny, nx), dtype=np.float64)
-					p_raw_r[0, pf_ok] = pf_unit_2d[pf_ok] * (np.asarray(B_final[ref_ind], dtype=np.float64)[pf_ok] - b_ref_prnu_2d[pf_ok])
-					p_sh_r = (
-						gpu_shift_star_only_and_nan(p_raw_r, np.zeros_like(p_raw_r), sh_arr[ref_ind:ref_ind + 1], bad_frames[ref_ind:ref_ind + 1], out_dtype=np.float64, chunk=c_step)
-						if use_gpu else _cpu_shift_star_only_and_nan(p_raw_r, np.zeros_like(p_raw_r), sh_arr[ref_ind:ref_ind + 1], bad_frames[ref_ind:ref_ind + 1], n_jobs=1, out_dtype=np.float64)
-					)
-					p_ref_al = np.nan_to_num(p_sh_r[0], nan=0.0)
-				elif len(q_idx) > 0:
-					p_raw_q = np.zeros((len(q_idx), ny, nx), dtype=np.float64)
-					p_raw_q[:, pf_ok] = pf_unit_2d[None, pf_ok] * (np.asarray(B_final[q_idx], dtype=np.float64)[:, pf_ok] - b_ref_prnu_2d[None, pf_ok])
-					p_raw_q[bad_frames[q_idx]] = 0.0
-					p_sh_q = (
-						gpu_shift_star_only_and_nan(p_raw_q, np.zeros_like(p_raw_q), sh_arr[q_idx], bad_frames[q_idx], out_dtype=np.float64, chunk=c_step)
-						if use_gpu else _cpu_shift_star_only_and_nan(p_raw_q, np.zeros_like(p_raw_q), sh_arr[q_idx], bad_frames[q_idx], n_jobs=n_jobs, out_dtype=np.float64)
-					)
-					with warnings.catch_warnings():
-						warnings.simplefilter('ignore', RuntimeWarning)
-						p_ref_al = np.nan_to_num(np.nanmedian(p_sh_q, axis=0), nan=0.0)
-					del p_raw_q, p_sh_q
-			if return_prnu_diff:
-				prnu_diff_3d = np.zeros((T, ny, nx), dtype=np.float32)
-			z_c_buf = np.zeros((min(c_step, T), ny, nx), dtype=np.float64)
-			for s0 in range(0, T, c_step):
-				s1 = min(T, s0 + c_step)
-				rem_c = rem_gain_t[s0:s1]
-				if not np.any(rem_c > 0.0):
-					continue
-				bf_s = np.asarray(B_final[s0:s1], dtype=np.float64)
-				p_raw_c = np.zeros_like(bf_s)
-				p_raw_c[:, pf_ok] = pf_unit_2d[None, pf_ok] * (bf_s[:, pf_ok] - b_ref_prnu_2d[None, pf_ok])
-				p_raw_c[bad_frames[s0:s1]] = 0.0
-				if use_gpu:
-					p_al_c = gpu_shift_star_only_and_nan(
-						p_raw_c, z_c_buf[:s1 - s0], sh_arr[s0:s1], bad_frames[s0:s1],
-						out_dtype=np.float64, chunk=c_step,
-					)
-				else:
-					p_al_c = _cpu_shift_star_only_and_nan(
-						p_raw_c, z_c_buf[:s1 - s0], sh_arr[s0:s1], bad_frames[s0:s1],
-						n_jobs=n_jobs, out_dtype=np.float64,
-					)
-				p_al_c = np.nan_to_num(p_al_c, nan=0.0)
-				if diff:
-					p_al_c -= p_ref_al[None, :, :]
-				dB_al_c = rem_c[:, None, None] * p_al_c
-				ac_c = aligned_clean[s0:s1]
-				fin_c = np.isfinite(ac_c)
-				ac_c[fin_c] -= dB_al_c[fin_c].astype(out_dtype, copy=False)
-				aligned_clean[s0:s1] = ac_c
-				if prnu_diff_3d is not None:
-					prnu_diff_3d[s0:s1] = np.where(fin_c, dB_al_c, 0.0).astype(np.float32)
-				bf_s += rem_c[:, None, None] * p_raw_c
-				if has_off_ccd:
-					bf_s[:, always_zero_2d] = np.nan_to_num(
-						np.asarray(flux_raw[s0:s1], dtype=np.float64)[:, always_zero_2d], nan=0.0
-					)
-				B_final[s0:s1] = bf_s.astype(bkg_dtype, copy=False)
-			del z_c_buf
+		if any_applied:
 			if ref_image is None:
 				ref_clean = ref_clean - alpha_hat * p_ref_al
 			prnu_flat_applied = True
+		else:
+			prnu_diff_3d = None
 
 	if s2_strap_raw_upd is not None:
 		s2_act_g, dB_raw_p2 = s2_strap_raw_upd
@@ -6756,9 +6733,16 @@ def _project_out_spline_2d(e_2d, w_2d, By, Bx, P_pen):
 
 
 def _sanitize_and_project_prnu_flat(pf_in, pf_ok_2d, w_static_2d, By, Bx, P_pen, strap_cols_zero):
-	"""Clean `prnu_flat` NaNs/outliers, project out Stage-1 B-spline modes, and zero strap column medians."""
+	"""Clean `prnu_flat` NaNs/outliers (`D2` `1.5%` spike gate on real PRNU maps), project out
+	Stage-1 B-spline modes, and zero strap column medians."""
 	pf = np.asarray(pf_in, dtype=np.float64)
-	valid_pf = pf_ok_2d & np.isfinite(pf) & (np.abs(pf) <= 0.05)
+	fin_pf = pf_ok_2d & np.isfinite(pf) & (np.abs(pf) <= 0.05)
+	if not np.any(fin_pf):
+		return np.zeros_like(pf)
+	vals_pf = pf[fin_pf]
+	mad_pf = 1.4826 * float(np.median(np.abs(vals_pf - np.median(vals_pf))))
+	pf_cap = min(0.035, max(0.015, 8.0 * mad_pf))
+	valid_pf = fin_pf & (np.abs(pf) <= pf_cap)
 	if not np.any(valid_pf):
 		return np.zeros_like(pf)
 	pf_clean = np.where(valid_pf, pf, np.nan)
@@ -6780,7 +6764,7 @@ def _sanitize_and_project_prnu_flat(pf_in, pf_ok_2d, w_static_2d, By, Bx, P_pen,
 			cdf = np.cumsum(ww[order]) / max(float(np.sum(ww)), 1e-12)
 			med_c = float(vv[order[min(int(np.searchsorted(cdf, 0.5)), len(vv) - 1)]])
 			pf_proj[:, c] = np.where(np.isfinite(col_v), col_v - med_c, np.nan)
-	return np.where(valid_pf & np.isfinite(pf_proj) & (np.abs(pf_proj) <= 0.05), pf_proj, 0.0)
+	return np.where(valid_pf & np.isfinite(pf_proj) & (np.abs(pf_proj) <= pf_cap), pf_proj, 0.0)
 
 
 def _estimate_prnu_scalar_gain_eb(
@@ -6876,8 +6860,8 @@ def _estimate_prnu_scalar_gain_eb(
 	valid_sl = (p_2d > 0.0) & np.isfinite(sl_proj) & np.isfinite(pf_fit_2d) & (np.abs(sl_proj) < 0.020)
 	if int(np.sum(valid_sl)) < min_pix:
 		valid_sl = (p_2d > 0.0) & np.isfinite(sl_proj) & np.isfinite(pf_fit_2d) & (np.abs(sl_proj) < 0.045)
-	sl_lt4_2d = np.where(valid_sl, _b3_atrous_lt4(np.where(valid_sl, sl_proj, 0.0)), np.nan)
-	pf_lt4_2d = np.where(valid_sl, _b3_atrous_lt4(np.where(valid_sl, pf_fit_2d, 0.0)), np.nan)
+	sl_lt4_2d = np.where(valid_sl & m_pix, _b3_atrous_lt4(np.where(valid_sl, sl_proj, 0.0)), np.nan)
+	pf_lt4_2d = np.where(valid_sl & m_pix, _b3_atrous_lt4(np.where(valid_sl, pf_fit_2d, 0.0)), np.nan)
 
 	min_lag_pix = min(120, max(36, int(0.12 * ny * nx)))
 	lags = {}
@@ -6895,11 +6879,17 @@ def _estimate_prnu_scalar_gain_eb(
 				sb_v = float(np.std(b[m]))
 				lags[(dy, dx)] = float(np.corrcoef(a[m], b[m])[0, 1]) if (sa > 1e-12 and sb_v > 1e-12) else 0.0
 			else:
-				lags[(dy, dx)] = -1.0
+				lags[(dy, dx)] = None
 
 	r00 = lags[(0, 0)]
-	max_off = max(v for k, v in lags.items() if k != (0, 0))
-	if (not np.isfinite(r00)) or r00 <= 0.25 or r00 < max(2.0 * max_off, max_off + 0.10):
+	off_vals = [v for k, v in lags.items() if k != (0, 0) and v is not None and np.isfinite(v)]
+	if (r00 is None) or (not np.isfinite(r00)) or (len(off_vals) < 4):
+		return 0.0, dict(
+			mode='auto', alpha=0.0, r_00=(round(float(r00), 4) if (r00 is not None and np.isfinite(r00)) else None),
+			n_valid_off_lags=len(off_vals), reason='lag_gate_rejected',
+		)
+	max_off = max(off_vals)
+	if r00 <= 0.25 or r00 < max(2.0 * max_off, max_off + 0.10):
 		return 0.0, dict(
 			mode='auto', alpha=0.0, r_00=round(float(r00), 4),
 			max_off_r=round(float(max_off), 4), reason='lag_gate_rejected',
@@ -6960,7 +6950,7 @@ def _estimate_prnu_scalar_gain_eb(
 			b0 = float(np.sum(wb * rb) / sw)
 		se_b0 = 1.0 / float(np.sqrt(max(float(np.sum(wb)), 1e-18)))
 		if abs(b0) >= 3.0 * se_b0:
-			beta0_use = float(np.clip(ramp * b0, -0.01, 0.01))
+			beta0_use = float(np.clip(ramp * b0, -0.004, 0.004))
 
 	return alpha_use, dict(
 		mode='auto',
