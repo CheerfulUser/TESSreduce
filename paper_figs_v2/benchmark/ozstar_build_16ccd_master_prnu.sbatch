@@ -5,7 +5,7 @@
 #SBATCH --array=0-15
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=32
-#SBATCH --mem=40G
+#SBATCH --mem=56G
 #SBATCH --time=01:15:00
 #SBATCH --tmp=8G
 #SBATCH --output=/fred/oz335/rridden/tessreduce_bkg_bench/logs/%x-%A_%a.out
@@ -27,5 +27,5 @@ mkdir -p "$MPLCONFIGDIR" "$NUMBA_CACHE_DIR" "$XDG_CACHE_HOME" /fred/oz335/rridde
 
 echo "START $(date -Is) host=$(hostname) job=${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"
 python3 -u /fred/oz335/rridden/code/tessreduce/paper_figs_v2/benchmark/ozstar_build_16ccd_master_prnu.py \
-	--chip-index "${SLURM_ARRAY_TASK_ID}" --n-workers 24 --inner-threads 1
+	--chip-index "${SLURM_ARRAY_TASK_ID}" --n-workers 32 --inner-threads 1
 echo "END $(date -Is)"

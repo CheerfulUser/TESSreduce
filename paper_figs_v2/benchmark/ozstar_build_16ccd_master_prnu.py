@@ -1345,8 +1345,9 @@ def build_one_chip_ozstar(
 	if max_sectors is not None:
 		active_probes = active_probes[:int(max_sectors)]
 	elif len(active_probes) > 10:
-		# Keep >= 1 best representative per `<= 4 deg` pointing cluster (100% pointing diversity),
-		# then fill highest-precision repeat-pointing donors up to 98.5% cumulative `e_prec_chip` (cap 15).
+		# Prioritize distinct `<= 4 deg` pointing clusters sorted by `e_prec_chip` descending
+		# (14 distinct pointings gives 1 - 0.52^14 = 99.99% pixel coverage + >= 96% glare precision),
+		# then fill highest-precision repeat-pointing donors up to 14 sectors.
 		cl_reps = []
 		repeats = []
 		for p in active_probes:
@@ -1354,12 +1355,12 @@ def build_one_chip_ozstar(
 				repeats.append(p)
 			else:
 				cl_reps.append(p)
-		chosen = list(cl_reps)
+		chosen = list(cl_reps[:14])
 		cum_ep = sum(float(p.get('e_prec_chip', 0.0)) for p in chosen)
 		for p in repeats:
-			if len(chosen) >= 15 and (cum_ep / total_eprec) >= 0.96:
+			if len(chosen) >= 14:
 				break
-			if len(chosen) >= 11 and (cum_ep / total_eprec) >= 0.985:
+			if len(chosen) >= 10 and (cum_ep / total_eprec) >= 0.985:
 				break
 			chosen.append(p)
 			cum_ep += float(p.get('e_prec_chip', 0.0))
