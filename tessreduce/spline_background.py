@@ -274,7 +274,13 @@ def build_spline_static_weights(ref_0, eflux, gaia_df, wcs, strap_cols,
 					S_cat[y_lo:y_hi, x_lo:x_hi] += f0 * k_prof[ky_lo:ky_lo + (y_hi - y_lo), kx_lo:kx_lo + (x_hi - x_lo)]
 				if m0 < 17.0 and -3 <= x0 <= nx + 2 and -3 <= y0 <= ny + 2:
 					rc = 2.8 if m0 < 11.5 else 2.1
-					cat_core_mask |= ((xx_g - x0) ** 2 + (yy_g - y0) ** 2) <= rc ** 2
+					cy_lo, cy_hi = max(0, iy - 4), min(ny, iy + 5)
+					cx_lo, cx_hi = max(0, ix - 4), min(nx, ix + 5)
+					if cy_lo < cy_hi and cx_lo < cx_hi:
+						cat_core_mask[cy_lo:cy_hi, cx_lo:cx_hi] |= (
+							(xx_g[cy_lo:cy_hi, cx_lo:cx_hi] - x0) ** 2
+							+ (yy_g[cy_lo:cy_hi, cx_lo:cx_hi] - y0) ** 2
+						) <= (rc ** 2)
 
 	R_emp = np.maximum(np.nan_to_num(ref_0 - med_q, nan=0.0), 0.0)
 	emp_sat = R_emp > 8.5e4
@@ -610,8 +616,17 @@ def _cpu_backshift_single_ref(flux_raw, ref_star0, shift_arr, bad_frames, n_jobs
 	"""Compute `D_work = flux_raw - shift(ref_star0, -shift_arr, order=5, mode='nearest')` on CPU,
 	prefiltering `ref_star0` once."""
 	T, ny, nx = flux_raw.shape
-	npad = 12
 	ref_clean = np.nan_to_num(np.asarray(ref_star0, dtype=np.float64), nan=0.0)
+	good_f = ~np.asarray(bad_frames, dtype=bool)
+	if (not np.any(good_f)) or np.all(shift_arr[good_f] == 0.0):
+		out = np.empty((T, ny, nx), dtype=out_dtype)
+		for i in range(T):
+			if bad_frames[i]:
+				out[i] = np.asarray(flux_raw[i], dtype=out_dtype)
+			else:
+				out[i] = (np.asarray(flux_raw[i], dtype=np.float64) - ref_clean).astype(out_dtype, copy=False)
+		return out
+	npad = 12
 	ref_pad = np.pad(ref_clean, npad, mode='edge')
 	c_pad = spline_filter(ref_pad, order=5, mode='nearest')
 	out = np.empty((T, ny, nx), dtype=out_dtype)
@@ -621,6 +636,9 @@ def _cpu_backshift_single_ref(flux_raw, ref_star0, shift_arr, bad_frames, n_jobs
 			out[i] = np.asarray(flux_raw[i], dtype=out_dtype)
 			return
 		sh = shift_arr[i]
+		if float(sh[0]) == 0.0 and float(sh[1]) == 0.0:
+			out[i] = (np.asarray(flux_raw[i], dtype=np.float64) - ref_clean).astype(out_dtype, copy=False)
+			return
 		shifted = nd_shift(c_pad, [-float(sh[0]), -float(sh[1])], mode='nearest', order=5, prefilter=False)[npad:npad + ny, npad:npad + nx]
 		out[i] = (np.asarray(flux_raw[i], dtype=np.float64) - shifted).astype(out_dtype, copy=False)
 
@@ -646,8 +664,11 @@ def _cpu_shift_star_only_and_nan(flux_raw, bkg_cube, shift_arr, bad_frames, n_jo
 		raw_i = np.asarray(flux_raw[i], dtype=np.float64)
 		bkg_i = np.asarray(bkg_cube[i], dtype=np.float64)
 		nan_i = ~np.isfinite(raw_i)
-		star_i = np.where(nan_i, 0.0, raw_i - bkg_i)
 		sh = shift_arr[i]
+		if float(sh[0]) == 0.0 and float(sh[1]) == 0.0:
+			out[i] = np.where(nan_i, np.nan, raw_i - bkg_i).astype(out_dtype, copy=False)
+			return
+		star_i = np.where(nan_i, 0.0, raw_i - bkg_i)
 		mi = (np.asarray(isolate_mask_3d[i], dtype=bool) & (~nan_i)) if isolate_mask_3d is not None else None
 		if mi is not None and np.any(mi):
 			clean_i = np.where(mi, 0.0, star_i)
