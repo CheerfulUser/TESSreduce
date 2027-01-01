@@ -6616,7 +6616,8 @@ def fit_spline_strap_background(
 		if int(np.sum(sky_diag)) < 120:
 			sky_diag = on_ccd_ref & (~sat_mask) & (w_static > 0.25)
 		if int(np.sum(sky_diag)) >= 120:
-			sky_v = np.where(valid_f & np.isfinite(sky_med), sky_med, -np.inf)
+			_sky_d = sky_med if sky_med is not None else np.nanmedian(B_final, axis=(1, 2))
+			sky_v = np.where(valid_f & np.isfinite(_sky_d), _sky_d, -np.inf)
 			n_pk = min(30, int(np.sum(np.isfinite(sky_v) & (sky_v > -np.inf))))
 			if n_pk >= 2:
 				top_ord = np.sort(np.argsort(sky_v)[::-1][:n_pk])

@@ -1409,8 +1409,9 @@ class TestSplineTwoStage(unittest.TestCase):
 		assert_allclose(dc_chk, dc_no, rtol=0, atol=0)
 		assert_allclose(b_chk, b_no, rtol=0, atol=0)
 
-		# Misregistered (+3 px shift) and independent white-noise maps must gate cleanly to alpha == 0.0
+		# Misregistered (+1 px and +3 px shift) and independent white-noise maps must gate cleanly to alpha == 0.0
 		for bad_pf, exp_reason in (
+			(np.roll(pf_map, 1, axis=1), 'lag_gate_rejected'),
 			(np.roll(pf_map, 3, axis=0), 'lag_gate_rejected'),
 			(rng.normal(0.0, 3.5e-3, (ny, nx)), 'lag_gate_rejected'),
 		):
