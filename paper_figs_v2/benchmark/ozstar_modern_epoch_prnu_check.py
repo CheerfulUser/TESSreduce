@@ -70,7 +70,7 @@ def _probe_single_ffi(args):
 
 def load_modern_ffi_subcube(sec_dir, col0_1based, row0_1based, ny, nx, pad=4, stride=12, n_q=60, max_hi=220, io_threads=12):
 	"""Coarse-to-fine scan of `image_files/*-ffic.fits`, slicing only `n_q + max_hi` frames."""
-	ffi_files = sorted(glob.glob(os.path.join(sec_dir, 'image_files', '*-ffic.fits')))
+	ffi_files = sorted(glob.glob(os.path.join(sec_dir, 'image_files', '*ffic.fits')))
 	if len(ffi_files) < 80:
 		return None, dict(status='no_ffi_files', n_total=len(ffi_files))
 
@@ -278,7 +278,7 @@ def run_local_selftest():
 			ihdu.header['EXPOSURE'] = 0.00183333
 			ihdu.header['DQUALITY'] = 0
 			ehdu = fits.ImageHDU(data=np.ones_like(img))
-			fits.HDUList([phdu, ihdu, ehdu]).writeto(os.path.join(im_dir, f'tess-mock-{k:04d}-ffic.fits'), overwrite=True)
+			fits.HDUList([phdu, ihdu, ehdu]).writeto(os.path.join(im_dir, f'tess-mock-{k:04d}-s_ffic.fits'), overwrite=True)
 		sub, p_info = load_modern_ffi_subcube(mock_dir, col0_1based=10, row0_1based=8, ny=32, nx=32, pad=2, stride=2, n_q=20, max_hi=30, io_threads=4)
 		assert sub is not None and p_info['status'] == 'ok', f'Bad mock subcube: {p_info}'
 		assert sub['flux_pad'].shape[1:] == (36, 36)
