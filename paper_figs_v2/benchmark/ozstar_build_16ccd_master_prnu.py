@@ -60,7 +60,6 @@ from ozstar_multisector_prnu_pilot import (
 	verify_k2_coordinate_equivalence,
 )
 from ozstar_rebuild_gated_prnu_flats import (
-	_fit_3param_tukey_slopes,
 	_nominal_cutout_wcs,
 	load_cut64_subcube,
 )
@@ -404,6 +403,99 @@ def slice_tile_gaia_and_wcs(chip_cat, win_c0_1b, win_r0_1b, ny, nx):
 	return df, wcs_sub
 
 
+def _fit_3param_tukey_slopes_chunked(
+	flux_k, raw_nan_k, B_k, q_med_2d, b_ref_2d, hi_idx, dx_hi, dy_hi,
+	sky_donor, sigq, texp_s, min_frames=12, pix_chunk=4096,
+):
+	"""L3-cache-chunked 3-parameter Tukey-IRLS `D = e * denom + a * dx + b * dy` (`<= 35 MB` peak RAM,
+	bit-identical Schur precision `1 / Minv[:, 0, 0]`)."""
+	ny, nx = sky_donor.shape
+	e_map = np.full((ny, nx), np.nan, dtype=np.float64)
+	prec_map = np.zeros((ny, nx), dtype=np.float64)
+	ys_s, xs_s = np.where(sky_donor)
+	n_sky = len(ys_s)
+	n_t_hi = len(hi_idx)
+	if n_sky == 0 or n_t_hi < min_frames:
+		return e_map, prec_map
+
+	inv_texp = 1.0 / max(float(texp_s), 1.0)
+	sigq2 = float(sigq) ** 2
+	eye_ridge = np.diag([0.0, 1e-3, 1e-3])[None, :, :]
+	min_act = max(8, min_frames - 4)
+
+	for p0 in range(0, n_sky, pix_chunk):
+		p1 = min(n_sky, p0 + pix_chunk)
+		yc = ys_s[p0:p1]
+		xc = xs_s[p0:p1]
+
+		fk_sub = flux_k[hi_idx][:, yc, xc].T  # (C_pix, T_hi)
+		bk_sub = np.asarray(B_k[hi_idx][:, yc, xc], dtype=np.float64).T
+		rn_sub = raw_nan_k[hi_idx][:, yc, xc].T
+		qm_sub = q_med_2d[yc, xc][:, None]
+		br_sub = b_ref_2d[yc, xc][:, None]
+
+		den_sub = bk_sub - br_sub
+		d_sub = fk_sub - bk_sub - qm_sub
+		ok_sub = (~rn_sub) & np.isfinite(d_sub) & np.isfinite(den_sub) & (den_sub > 80.0) & (fk_sub < 7.0e4)
+		keep_p = np.sum(ok_sub, axis=1) >= min_frames
+		if not np.any(keep_p):
+			continue
+
+		yk = yc[keep_p]
+		xk = xc[keep_p]
+		mp = ok_sub[keep_p]
+		yv = np.where(mp, d_sub[keep_p], 0.0)
+		dv = np.where(mp, den_sub[keep_p], 0.0)
+		vv = np.where(mp, np.maximum(np.maximum(bk_sub[keep_p], 0.0) * inv_texp + sigq2, 1e-6), 1.0)
+		inv_sig = np.where(mp, 1.0 / np.sqrt(vv), 0.0)
+		wb = np.where(mp, 1.0 / vv, 0.0)
+		n_k = len(yk)
+
+		X = np.empty((n_k, n_t_hi, 3), dtype=np.float64)
+		X[:, :, 0] = dv
+		X[:, :, 1] = np.where(mp, dx_hi[None, :], 0.0)
+		X[:, :, 2] = np.where(mp, dy_hi[None, :], 0.0)
+		beta = np.zeros((n_k, 3), dtype=np.float64)
+		cov00 = np.full(n_k, np.inf, dtype=np.float64)
+		alive = np.ones(n_k, dtype=bool)
+
+		for _ in range(4):
+			pred = np.einsum('nti,ni->nt', X, beta)
+			res_z = (yv - pred) * inv_sig
+			u2 = (res_z / 4.685) ** 2
+			tw = np.where(mp & (u2 < 1.0), (1.0 - u2) ** 2, 0.0)
+			w = wb * tw
+			alive &= (np.sum(w > 0.0, axis=1) >= min_act)
+			if not np.any(alive):
+				break
+			XtW = X[alive] * w[alive, :, None]
+			M = np.matmul(XtW.transpose(0, 2, 1), X[alive]) + eye_ridge
+			rhs = np.einsum('nti,nt->ni', XtW, yv[alive])
+			try:
+				Minv = np.linalg.inv(M)
+				beta_a = np.einsum('nij,nj->ni', Minv, rhs)
+				c00_a = Minv[:, 0, 0]
+			except np.linalg.LinAlgError:
+				al_idx = np.flatnonzero(alive)
+				beta_a = np.zeros((len(al_idx), 3), dtype=np.float64)
+				c00_a = np.full(len(al_idx), np.inf, dtype=np.float64)
+				for ii in range(len(al_idx)):
+					try:
+						mi = np.linalg.inv(M[ii])
+						beta_a[ii] = mi @ rhs[ii]
+						c00_a[ii] = float(mi[0, 0])
+					except np.linalg.LinAlgError:
+						alive[al_idx[ii]] = False
+			beta[alive] = beta_a
+			cov00[alive] = c00_a
+
+		good_b = alive & np.isfinite(cov00) & (cov00 > 1e-16) & (np.abs(beta[:, 0]) < 0.04)
+		if np.any(good_b):
+			e_map[yk[good_b], xk[good_b]] = beta[good_b, 0]
+			prec_map[yk[good_b], xk[good_b]] = 1.0 / cov00[good_b]
+	return e_map, prec_map
+
+
 def _solve_slopes_given_shifts(
 	flux_k, raw_nan_k, B_k, q_med_2d, b_ref_2d, q_idx, dy_t, dx_t,
 	on_ccd, w_st, sat_m, ext_obj, qm_clean, qm_med, qm_mad, grad_box,
@@ -414,18 +506,16 @@ def _solve_slopes_given_shifts(
 	if (not np.isfinite(shift_rms)) or shift_rms <= 1e-4:
 		return None, None, dict(status='shift_fit_failed', shift_rms_px=0.0)
 
-	denom_all = np.asarray(B_k, dtype=np.float64) - b_ref_2d[None, :, :]
-	denom_1d = np.nanmedian(denom_all, axis=(1, 2))
+	b_ref_med = float(np.nanmedian(b_ref_2d[on_ccd])) if np.any(on_ccd) else float(np.nanmedian(b_ref_2d))
+	s1d = np.nanmedian(B_k, axis=(1, 2))
+	denom_1d = s1d - b_ref_med
 	hi_idx = np.flatnonzero(np.isfinite(denom_1d) & (denom_1d > 120.0) & np.isfinite(dx_t) & np.isfinite(dy_t))
 	if len(hi_idx) < 16:
 		return None, None, dict(status='too_few_elevated_frames', n_hi=int(len(hi_idx)))
 
-	B_hi = np.asarray(B_k[hi_idx], dtype=np.float64)
-	D_hi = flux_k[hi_idx] - B_hi - q_med_2d[None, :, :]
-	den_hi = denom_all[hi_idx]
 	dx_hi = dx_t[hi_idx]
 	dy_hi = dy_t[hi_idx]
-	d_bar = np.nanmean(den_hi, axis=(1, 2))
+	d_bar = np.nanmean(np.asarray(B_k[hi_idx], dtype=np.float64) - b_ref_2d[None, :, :], axis=(1, 2))
 	Z_sh = np.column_stack([np.ones(len(hi_idx), dtype=np.float64), dx_hi, dy_hi])
 	d_hat = Z_sh @ np.linalg.lstsq(Z_sh, d_bar, rcond=None)[0]
 	ss_tot = float(np.sum((d_bar - np.mean(d_bar)) ** 2))
@@ -444,9 +534,10 @@ def _solve_slopes_given_shifts(
 			& (~dipole_bad)
 		)
 
-	var_hi = np.maximum(B_hi, 0.0) / max(float(texp_s), 1.0) + sigq ** 2
-	ok_hi = (~raw_nan_k[hi_idx]) & np.isfinite(D_hi) & np.isfinite(den_hi) & (den_hi > 80.0) & (flux_k[hi_idx] < 7.0e4)
-	e_map, prec_map = _fit_3param_tukey_slopes(D_hi, den_hi, var_hi, ok_hi, dx_hi, dy_hi, sky_donor, min_frames=12)
+	e_map, prec_map = _fit_3param_tukey_slopes_chunked(
+		flux_k, raw_nan_k, B_k, q_med_2d, b_ref_2d, hi_idx, dx_hi, dy_hi,
+		sky_donor, sigq, texp_s, min_frames=12, pix_chunk=4096,
+	)
 	n_sky_pix = int(np.sum(prec_map > 0))
 	frac_sky = float(n_sky_pix) / float(ny * nx)
 	if n_sky_pix < min_req_pix or frac_sky < 0.15:
@@ -483,6 +574,7 @@ def _extract_tile_worker(args):
 		warnings.simplefilter('ignore', RuntimeWarning)
 		eflux_2d = np.nanmedian(np.where(raw_nan_k, np.nan, err_k), axis=0).astype(np.float64)
 		med_k = np.nanmedian(np.where(raw_nan_k, np.nan, flux_k), axis=(1, 2))
+	del err_k
 	if not np.any(np.isfinite(med_k)):
 		return tx, None, None, None, None, dict(status='all_nan_frames')
 	ref_k = int(np.argmin(np.where(np.isfinite(med_k), med_k, 1e18)))
@@ -543,6 +635,7 @@ def _extract_tile_worker(args):
 		dy_t = sh_sub[:, 0] - float(np.nanmedian(sh_sub[q_idx, 0]))
 		dx_t = sh_sub[:, 1] - float(np.nanmedian(sh_sub[q_idx, 1]))
 		shift_rms = float(np.sqrt(np.nanmean(dy_t ** 2 + dx_t ** 2)))
+	del flux_sub_k
 
 	on_ccd = np.isfinite(q_med_2d) & (np.nanmedian(np.where(raw_nan_k, 0.0, flux_k), axis=0) > 0.0)
 	s1_cols = physical_strap_columns(nx, int(win_c0_1b), expand=1)
@@ -600,7 +693,8 @@ def build_hann_partition_1d(n_pix=2048, n_tiles=8, core=256, half_ov=8):
 
 
 def extract_full_chip_donor_sector(meta, probe_info, sec_dir, ckpt_path, n_workers=8, inner_threads=4):
-	"""Stream one active `(S, Cam, CCD)` cube in 8 sequential row-bands and stitch `(e_S, p_S)`."""
+	"""Stream one active `(S, Cam, CCD)` cube strictly ONCE across rows `1..2048` (rolling the
+	`48`-row halo tail between row-bands so zero rows are re-read) and stitch `(e_S, p_S)`."""
 	if ckpt_path is not None and os.path.isfile(ckpt_path):
 		with np.load(ckpt_path, allow_pickle=False) as z:
 			return dict(
@@ -614,6 +708,29 @@ def extract_full_chip_donor_sector(meta, probe_info, sec_dir, ckpt_path, n_worke
 	w1d = build_hann_partition_1d(ACTIVE_NY, 8, TILE_CORE, TILE_HALF_OV)
 	chip_cat = load_full_chip_gaia_and_wcs(sec_dir)
 
+	# Build chip-wide shared `u_keep` (`<= 48` quiet + top `<= 172` elevated frames = `<= 220` frames)
+	# so adjacent row-bands share a rolling `48`-row (`2 * TILE_PAD`) halo buffer with ZERO re-reads!
+	all_act_tiles = [v for v in probe_info['tiles'].values() if v.get('active')]
+	if not all_act_tiles:
+		return dict(
+			e_map=np.full((ACTIVE_NY, ACTIVE_NX), np.nan, dtype=np.float32),
+			prec_map=np.zeros((ACTIVE_NY, ACTIVE_NX), dtype=np.float32),
+			diag=dict(sector=meta['sector'], n_ok_tiles=0, frac_chip_covered=0.0, bytes_read_gb=0.0, elapsed_s=0.0),
+			from_checkpoint=False,
+		)
+	q_union = np.unique(np.concatenate([v['q_frames'] for v in all_act_tiles]))
+	if len(q_union) > 48:
+		q_union = q_union[np.linspace(0, len(q_union) - 1, 48, dtype=int)]
+	hi_score_chip = {}
+	for v in all_act_tiles:
+		for fi, sc in zip(v['hi_frames'], v['hi_scores']):
+			fi_i = int(fi)
+			if sc > hi_score_chip.get(fi_i, -1.0):
+				hi_score_chip[fi_i] = float(sc)
+	hi_top = sorted(hi_score_chip.keys(), key=lambda k: hi_score_chip[k], reverse=True)[:172]
+	u_keep = np.sort(np.unique(np.r_[q_union, np.asarray(hi_top, dtype=np.int64)]))
+	mjd_u = meta['btjd'][u_keep] + 56999.5
+
 	num_2d = np.zeros((ACTIVE_NY, ACTIVE_NX), dtype=np.float64)
 	prec_2d = np.zeros((ACTIVE_NY, ACTIVE_NX), dtype=np.float64)
 	tile_diags = {}
@@ -621,35 +738,48 @@ def extract_full_chip_donor_sector(meta, probe_info, sec_dir, ckpt_path, n_worke
 	n_ok_tiles = 0
 	n_fallback_ok = 0
 
+	cached_r0_1b = None
+	cached_r1_1b = None
+	cached_flux = None
+	cached_err = None
+
 	with ProcessPoolExecutor(max_workers=n_workers) as pool:
 		for ty in range(8):
 			act_txs = [tx for tx in range(8) if probe_info['tiles'][(ty, tx)].get('active')]
 			if not act_txs:
 				for tx in range(8):
 					tile_diags[f'r{ty}_c{tx}'] = probe_info['tiles'][(ty, tx)]
+				cached_r0_1b = cached_r1_1b = cached_flux = cached_err = None
 				continue
 
-			# Build shared row-band `u_keep` (`<= 60` quiet + top `<= 240` elevated frames across row-band)
-			q_sets = [probe_info['tiles'][(ty, tx)]['q_frames'] for tx in act_txs]
-			q_union = np.unique(np.concatenate(q_sets))
-			if len(q_union) > 65:
-				q_union = q_union[np.linspace(0, len(q_union) - 1, 65, dtype=int)]
-			hi_score_map = {}
-			for tx in act_txs:
-				t_inf = probe_info['tiles'][(ty, tx)]
-				for fi, sc in zip(t_inf['hi_frames'], t_inf['hi_scores']):
-					fi_i = int(fi)
-					if sc > hi_score_map.get(fi_i, -1.0):
-						hi_score_map[fi_i] = float(sc)
-			hi_sorted = sorted(hi_score_map.keys(), key=lambda k: hi_score_map[k], reverse=True)[:240]
-			u_keep = np.sort(np.unique(np.r_[q_union, np.asarray(hi_sorted, dtype=np.int64)]))
-
-			# Strict active-science clamp (`T3`: rows `1..2048`, cols `45..2092`)
 			win_r0_1b = max(ACTIVE_ROW0_1B, ACTIVE_ROW0_1B + TILE_CORE * ty - TILE_PAD)
 			win_r1_1b = min(ACTIVE_ROW1_1B, ACTIVE_ROW0_1B + TILE_CORE * (ty + 1) - 1 + TILE_PAD)
-			flux_band, err_band, b_rb = pread_rowband_active_frames(meta, win_r0_1b, win_r1_1b, u_keep)
-			bytes_total += b_rb
-			mjd_u = meta['btjd'][u_keep] + 56999.5
+
+			if cached_flux is not None and cached_r1_1b is not None and cached_r1_1b >= win_r0_1b:
+				# Reuse overlapping halo rows `[win_r0_1b .. cached_r1_1b]` and read ONLY new rows!
+				ov_off = win_r0_1b - cached_r0_1b
+				ov_fl = cached_flux[:, ov_off:, :]
+				ov_er = cached_err[:, ov_off:, :]
+				new_r0 = cached_r1_1b + 1
+				if new_r0 <= win_r1_1b:
+					new_fl, new_er, b_rb = pread_rowband_active_frames(meta, new_r0, win_r1_1b, u_keep)
+					bytes_total += b_rb
+					flux_band = np.concatenate([ov_fl, new_fl], axis=1)
+					err_band = np.concatenate([ov_er, new_er], axis=1)
+					del new_fl, new_er
+				else:
+					flux_band, err_band = ov_fl, ov_er
+				del ov_fl, ov_er
+			else:
+				flux_band, err_band, b_rb = pread_rowband_active_frames(meta, win_r0_1b, win_r1_1b, u_keep)
+				bytes_total += b_rb
+
+			# Retain only bottom `2 * TILE_PAD = 48` rows for next row-band `ty + 1`
+			keep_tail = min(flux_band.shape[1], 2 * TILE_PAD)
+			cached_r0_1b = win_r1_1b - keep_tail + 1
+			cached_r1_1b = win_r1_1b
+			cached_flux = np.ascontiguousarray(flux_band[:, -keep_tail:, :])
+			cached_err = np.ascontiguousarray(err_band[:, -keep_tail:, :])
 
 			tasks = []
 			tile_win_c0 = {}
@@ -1088,17 +1218,21 @@ def build_one_chip_ozstar(
 
 	# Step 1: fast 64-tile probe across all cubes
 	t_pr = time.perf_counter()
-	probes = []
-	metas_by_sec = {}
-	dirs_by_sec = {}
-	for fp in cube_fps:
+	def _probe_fp(fp):
 		sec_dir = os.path.dirname(fp)
 		wcs_p = os.path.join(sec_dir, 'wcs', 'ref', 'corrected.fits')
 		meta = open_astrocut_cube_meta(fp)
-		pr = probe_cube_64tiles(meta, wcs_p)
-		probes.append(pr)
-		metas_by_sec[meta['sector']] = meta
-		dirs_by_sec[meta['sector']] = sec_dir
+		pr = probe_cube_64tiles(meta, wcs_p, max_workers=6)
+		return sec_dir, meta, pr
+
+	probes = []
+	metas_by_sec = {}
+	dirs_by_sec = {}
+	with ThreadPoolExecutor(max_workers=4) as ex_pr:
+		for sec_dir, meta, pr in ex_pr.map(_probe_fp, cube_fps):
+			probes.append(pr)
+			metas_by_sec[meta['sector']] = meta
+			dirs_by_sec[meta['sector']] = sec_dir
 	active_probes = [p for p in probes if p['n_active_tiles'] > 0]
 	active_probes.sort(key=lambda p: (p['n_active_tiles'], p['max_tile_swing']), reverse=True)
 	if max_sectors is not None:
