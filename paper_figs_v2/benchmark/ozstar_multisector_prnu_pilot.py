@@ -49,6 +49,7 @@ for _p in (REPO_DIR, HERE):
 	if _p not in sys.path:
 		sys.path.insert(0, _p)
 
+from tessreduce.gpu_backend import gpu_available
 from tessreduce.spline_background import (
 	_eval_spline_batch_cpu,
 	_proj_spline_batch_cpu,
@@ -62,6 +63,18 @@ from tessreduce.spline_background import (
 )
 
 from multisector_prnu_fixtures import K2_FIXTURE, TARGET_FIELDS
+
+_USE_GPU = None
+
+
+def _has_gpu():
+	global _USE_GPU
+	if _USE_GPU is None:
+		try:
+			_USE_GPU = bool(gpu_available())
+		except Exception:
+			_USE_GPU = False
+	return _USE_GPU
 
 
 # ---------------------------------------------------------------------------
@@ -856,7 +869,7 @@ def _run_a52c881_arm(fd, prnu_flat=None, n_jobs=8):
 		texp_seconds=fd['texp_s'], conv_strap=True, glare_flat=False,
 		strap_jackknife=True, stage2_refine=True, stage2_mode='radon',
 		stage2_streamline=True, stage2_orbit_template=True, stage2_rolling_2d=True,
-		refine_shift_outliers=True, prnu_flat=prnu_flat,
+		refine_shift_outliers=True, prnu_flat=prnu_flat, use_gpu=_has_gpu(),
 	)
 	return np.asarray(dc, dtype=np.float64), np.asarray(rc, dtype=np.float64), np.asarray(B, dtype=np.float64), diag
 
@@ -869,6 +882,7 @@ def _lag_scan_against_target_stage1(fd, e_eb, n_jobs=8):
 		enable_hunt=True, n_jobs=n_jobs, raw_nan_mask=fd['raw_nan_mask'],
 		texp_seconds=fd['texp_s'], conv_strap=True, glare_flat=False,
 		strap_jackknife=True, stage2_refine=False, refine_shift_outliers=False,
+		use_gpu=_has_gpu(),
 	)
 	f_raw = np.asarray(fd['flux_raw'], dtype=np.float64)
 	B_s1 = np.asarray(B_s1, dtype=np.float64)
@@ -1007,12 +1021,13 @@ def _evaluate_arm_metrics(fd, dc, rc, B, diag):
 	)
 
 
-def _eval_end_to_end_q5(fd, dc_base, e_eb, n_jobs=8):
+def _eval_end_to_end_q5(fd, dc_base, e_eb, dc_on_0=None, n_jobs=8):
 	"""End-to-end raw-cube blind `Q5_PRF` (`static_post`, `flare_3f`, `mover`) flat ON vs OFF (`Q1`)."""
 	T, ny, nx = fd['flux_raw'].shape
 	sky_rough = np.nanmedian(np.where(fd['raw_nan_mask'], np.nan, fd['flux_raw']), axis=(1, 2))
 	pk = int(np.nanargmax(np.where(np.isfinite(sky_rough), sky_rough, -1e18)))
-	dc_on_0, _, _, _ = _run_a52c881_arm(fd, prnu_flat=e_eb, n_jobs=n_jobs)
+	if dc_on_0 is None:
+		dc_on_0, _, _, _ = _run_a52c881_arm(fd, prnu_flat=e_eb, n_jobs=n_jobs)
 
 	yy, xx = np.mgrid[:ny, :nx]
 	sig_psf = 1.9 / 2.3548
@@ -1381,7 +1396,7 @@ def run_ozstar_pilot():
 	gc.collect()
 
 	# Evaluate end-to-end `a52c881` reductions + lag scans + Q5 on `suite_cache_t1` fields
-	print('\n=== STEP 4: End-to-End a52c881 Verification & Blind Q5_PRF Suite ===', flush=True)
+	print(f'\n=== STEP 4: End-to-End a52c881 Verification & Blind Q5_PRF Suite (use_gpu={_has_gpu()}) ===', flush=True)
 	s1_cache = os.path.join(bench_in, 'suite_cache_t1')
 	eval_map = [
 		('s67_south', 's67_south'),
@@ -1392,6 +1407,15 @@ def run_ozstar_pilot():
 		('sn2020yzo', 'yzo'),
 	]
 	for plan_key, npz_key in eval_map:
+		ev_ckpt = os.path.join(ckpt_dir, f'{plan_key}_step4_eval.json')
+		if os.path.isfile(ev_ckpt):
+			with open(ev_ckpt, 'r') as feh:
+				ev_saved = json.load(feh)
+			results['fields'][plan_key]['lag_scan'] = ev_saved['lag_scan']
+			results['fields'][plan_key]['a52c881_eval'] = ev_saved['a52c881_eval']
+			print(f"  [{plan_key:10s}] Loaded Step-4 checkpoint {ev_ckpt}", flush=True)
+			continue
+
 		fd = _load_suite_npz(s1_cache, npz_key)
 		pack = flat_packs[plan_key]
 		e_2b = pack['e_eb_2band']
@@ -1408,7 +1432,7 @@ def run_ozstar_pilot():
 
 		q5_rep = None
 		if plan_key in ('s67_south', 's94_331', 's94_326', 's20_c12'):
-			q5_rep = _eval_end_to_end_q5(fd, dc_0, e_2b, n_jobs=n_jobs)
+			q5_rep = _eval_end_to_end_q5(fd, dc_0, e_2b, dc_on_0=dc_2b, n_jobs=n_jobs)
 
 		results['fields'][plan_key]['lag_scan'] = lag_rep
 		results['fields'][plan_key]['a52c881_eval'] = dict(
@@ -1417,6 +1441,8 @@ def run_ozstar_pilot():
 			blind_eb_2band=m_2b,
 			end_to_end_q5=q5_rep,
 		)
+		with open(ev_ckpt, 'w') as feh:
+			json.dump(dict(lag_scan=lag_rep, a52c881_eval=results['fields'][plan_key]['a52c881_eval']), feh, indent=2)
 		del fd, dc_0, rc_0, B_0, dc_l4, rc_l4, B_l4, dc_2b, rc_2b, B_2b
 		gc.collect()
 		print(
