@@ -1409,9 +1409,12 @@ class TestSplineTwoStage(unittest.TestCase):
 		assert_allclose(dc_chk, dc_no, rtol=0, atol=0)
 		assert_allclose(b_chk, b_no, rtol=0, atol=0)
 
-		# Misregistered (+1 px and +3 px shift) and independent white-noise maps must gate cleanly to alpha == 0.0
+		# Misregistered (+-1 px col/row and +3 px row) and independent white-noise maps must gate cleanly to alpha == 0.0
 		for bad_pf, exp_reason in (
 			(np.roll(pf_map, 1, axis=1), 'lag_gate_rejected'),
+			(np.roll(pf_map, -1, axis=1), 'lag_gate_rejected'),
+			(np.roll(pf_map, 1, axis=0), 'lag_gate_rejected'),
+			(np.roll(pf_map, -1, axis=0), 'lag_gate_rejected'),
 			(np.roll(pf_map, 3, axis=0), 'lag_gate_rejected'),
 			(rng.normal(0.0, 3.5e-3, (ny, nx)), 'lag_gate_rejected'),
 		):
@@ -1631,6 +1634,31 @@ class TestSplineTwoStage(unittest.TestCase):
 			self.assertEqual(dg_rep['cluster_id'], 1)
 			self.assertTrue(dg_rep['in_sample'])
 			self.assertLessEqual(dg_rep['min_cluster_sep_deg'], 4.0)
+
+			# 3c. Fail-closed when target chip center is unresolved (sector=None and wcs=None with cluster manifest)
+			with warnings.catch_warnings(record=True):
+				warnings.simplefilter('always')
+				pf_unres, dg_unres = slice_master_prnu_cutout(
+					3, 2, col_1based=50, row_1based=20, ny=30, nx=30,
+					sector=None, wcs=None, prnu_spec='auto', prnu_path=tdir,
+				)
+			self.assertIsNone(pf_unres)
+			self.assertEqual(dg_unres['status'], 'cluster_check_unresolved')
+
+			# 3d. _extract_tpf_ccd_origin recovers 1CRV4P / 2CRV4P 1-based FFI coords when lightkurve leaves column=row=0
+			from astropy.io import fits
+			from types import SimpleNamespace
+			h1 = fits.Header()
+			h1['1CRV4P'] = 677
+			h1['2CRV4P'] = 1386
+			mock_tpf = SimpleNamespace(hdu=[SimpleNamespace(header=fits.Header()), SimpleNamespace(header=h1)])
+			obj_o = tr.tessreduce(reduce=False)
+			obj_o.column = 0
+			obj_o.row = 0
+			obj_o._extract_tpf_ccd_origin(mock_tpf)
+			self.assertEqual(obj_o.column, 677)
+			self.assertEqual(obj_o.row, 1386)
+			self.assertEqual(obj_o._ccd_origin_source, 'header_1CRV4P')
 
 			# 4. API guards: fixed gain with master flat raises ValueError; explicit missing path raises; wrong cam raises
 			with self.assertRaises(ValueError):

@@ -156,6 +156,51 @@ def _run_transient_arm(t_cfg, prnu_flat=None, prnu_path=None):
 	)
 
 
+def _check_header_vs_tesswcs_origins():
+	"""Verify `1CRV4P`/`2CRV4P` FITS header origins match `tesswcs` 1-based FFI `(col, row)` across all 6 TESScut files."""
+	import logging
+	import tesswcs
+	from astropy.coordinates import SkyCoord
+	from astropy.wcs import WCS
+	checks = {}
+	lvl = tesswcs.log.level
+	tesswcs.log.setLevel(logging.ERROR)
+	try:
+		for t_cfg in TARGETS:
+			fp = t_cfg['tpf']
+			if not os.path.isfile(fp):
+				continue
+			with fits.open(fp, memmap=True) as hdul:
+				h0 = hdul[0].header
+				h1 = hdul[1].header
+				h2 = hdul[2].header if len(hdul) > 2 else h1
+				sec = int(h0['SECTOR'])
+				cam = int(h0['CAMERA'])
+				ccd = int(h0['CCD'])
+				c_hdr = int(round(float(h1.get('1CRV4P') or h1.get('1CRV5P'))))
+				r_hdr = int(round(float(h1.get('2CRV4P') or h1.get('2CRV5P'))))
+				with warnings.catch_warnings():
+					warnings.simplefilter('ignore')
+					w_cut = WCS(h2)
+				ra0, dec0 = w_cut.all_pix2world(0, 0, 0)
+				wf = tesswcs.WCS.from_sector(sec, cam, ccd)
+				x0, y0 = wf.world_to_pixel(SkyCoord(float(ra0), float(dec0), unit='deg'))
+				c_wcs = int(np.round(float(x0))) + 1
+				r_wcs = int(np.round(float(y0))) + 1
+				checks[t_cfg['name']] = dict(
+					sector=sec, camera=cam, ccd=ccd,
+					header_1crv4p_col=c_hdr, header_2crv4p_row=r_hdr,
+					tesswcs_col=c_wcs, tesswcs_row=r_wcs,
+					tesswcs_exact_col=round(float(x0) + 1.0, 4),
+					tesswcs_exact_row=round(float(y0) + 1.0, 4),
+					dcol_int=int(c_hdr - c_wcs),
+					drow_int=int(r_hdr - r_wcs),
+				)
+	finally:
+		tesswcs.log.setLevel(lvl)
+	return checks
+
+
 def main():
 	ap = argparse.ArgumentParser()
 	ap.add_argument('--replot-only', action='store_true')
@@ -173,6 +218,12 @@ def main():
 	with open(oz_json_p, 'r') as fh:
 		oz_res = json.load(fh)
 	slices = np.load(oz_npz_p, allow_pickle=False)
+
+	import subprocess
+	try:
+		head_sha = subprocess.check_output(['git', '-C', REPO_DIR, 'rev-parse', '--short', 'HEAD'], timeout=5).decode().strip()
+	except Exception:
+		head_sha = oz_res.get('git_commit')
 
 	refresh_set = {s.strip() for s in args.refresh_targets.split(',') if s.strip()}
 	if (args.replot_only or refresh_set) and os.path.isfile(cache_pkl_p):
@@ -195,6 +246,7 @@ def main():
 				df_rms = float(np.sqrt(np.mean((r_1['flux'][m_both] - r_0['flux'][m_both]) ** 2))) if np.any(m_both) else 0.0
 				lc_eval[tname] = dict(
 					label=t_cfg['label'],
+					computed_at_commit=head_sha,
 					no_flat=dict(
 						pre_rms=r_0['pre_rms'], pre_mad=r_0['pre_mad'],
 						nokernel_pre_rms=r_0['nokernel_pre_rms'], nokernel_pre_mad=r_0['nokernel_pre_mad'],
@@ -216,6 +268,23 @@ def main():
 					f"file={(r_1['master_prnu_diag'] or {}).get('file')} | "
 					f"pre_mad: {r_0['pre_mad']:.4f} -> {r_1['pre_mad']:.4f}",
 					flush=True,
+				)
+			if 'sn2020cdj' in refresh_set:
+				t_cdj = t_by_name['sn2020cdj']
+				pf_wrong_src = np.asarray(slices['s94_331_master_lt4'], dtype=np.float64)
+				with fits.open(t_cdj['tpf'], memmap=True) as h_t:
+					sh_cdj = h_t[1].data['FLUX'].shape[1:]
+				pf_wrong = np.zeros(sh_cdj, dtype=np.float64)
+				hy, hx = min(sh_cdj[0], pf_wrong_src.shape[0]), min(sh_cdj[1], pf_wrong_src.shape[1])
+				pf_wrong[:hy, :hx] = pf_wrong_src[:hy, :hx]
+				r_cdj_0 = lc_curves['sn2020cdj'][1]
+				r_cdj_bad = _run_transient_arm(t_cdj, prnu_flat=pf_wrong)
+				m_b = np.isfinite(r_cdj_0['flux']) & np.isfinite(r_cdj_bad['flux'])
+				mismatch_ctrl = dict(
+					computed_at_commit=head_sha,
+					applied=r_cdj_bad['prnu_flat_applied'],
+					prnu_gain_diag=r_cdj_bad['prnu_gain_diag'],
+					delta_flux_rms=round(float(np.sqrt(np.mean((r_cdj_bad['flux'][m_b] - r_cdj_0['flux'][m_b]) ** 2))), 6),
 				)
 			if 'sn2020adw' in lc_eval:
 				lc_eval['sn2020adw']['label'] = 'SN 2020adw (S20)'
@@ -525,14 +594,11 @@ def main():
 	plt.close(fig2)
 	print(f'saved_2d_png={OUT_2D_PNG}', flush=True)
 
-	import subprocess
-	try:
-		head_sha = subprocess.check_output(['git', '-C', REPO_DIR, 'rev-parse', '--short', 'HEAD'], timeout=5).decode().strip()
-	except Exception:
-		head_sha = oz_res.get('git_commit')
+	origin_checks = _check_header_vs_tesswcs_origins()
 	out_payload = dict(
 		git_commit=head_sha,
 		ozstar_collector_commit=oz_res.get('git_commit'),
+		header_1crv4p_vs_tesswcs_origin_check=origin_checks,
 		local_auto_transient_lcs=lc_eval,
 		wrong_chip_mismatch_null_control=mismatch_ctrl,
 		elapsed_s=round(time.perf_counter() - t0, 2),

@@ -6808,7 +6808,8 @@ def _estimate_prnu_scalar_gain_eb(
 	hi_cut = max(120.0, 5.0 * float(sigma_q))
 	hi = np.flatnonzero(valid_f & np.isfinite(d1d) & (d1d > hi_cut))
 	if len(hi) < 12:
-		return 0.0, dict(mode='auto', alpha=0.0, reason='quiet_sector', n_hi=int(len(hi)))
+		reason_hi = 'quiet_sector' if len(hi) == 0 else 'insufficient_elevated_frames'
+		return 0.0, dict(mode='auto', alpha=0.0, reason=reason_hi, n_hi=int(len(hi)))
 	if len(hi) > 360:
 		top_sub = np.argsort(d1d[hi])[::-1][:360]
 		hi = np.sort(hi[top_sub])
@@ -7212,6 +7213,18 @@ def slice_master_prnu_cutout(
 				min_cluster_sep_deg = round(float(min(seps)), 3)
 				if min_cluster_sep_deg <= 4.0:
 					matched_cid = int(np.argmin(seps))
+		else:
+			warnings.warn(
+				f'Master PRNU flat {os.path.basename(used_npz)}: could not resolve target chip center '
+				f'to check pointing-cluster overlap; skipping flat.',
+				UserWarning,
+			)
+			return None, dict(
+				status='cluster_check_unresolved',
+				file=os.path.basename(used_npz),
+				sector=sec_int,
+				in_sample=None,
+			)
 
 	if matched_cid is not None and entry['excluded_cluster_id'] != matched_cid and search_dir is not None:
 		lco_p = os.path.join(search_dir, f'master_prnu_cam{cam}_ccd{ccd_i}_excl_cluster{matched_cid}.npz')
@@ -7224,11 +7237,14 @@ def slice_master_prnu_cutout(
 
 	cluster_in_sample = bool(matched_cid is not None and entry['excluded_cluster_id'] != matched_cid)
 	if sector_in_donors or cluster_in_sample:
-		warnings.warn(
-			f'Master PRNU flat {os.path.basename(used_npz)} overlaps target pointing cluster {matched_cid} '
-			f'(Sector {sec_int}) with no leave-cluster-out file; skipping flat.',
-			UserWarning,
-		)
+		if matched_cid is not None:
+			msg_w = (
+				f'Master PRNU flat {os.path.basename(used_npz)} overlaps target pointing cluster {matched_cid} '
+				f'(Sector {sec_int}) with no leave-cluster-out file; skipping flat.'
+			)
+		else:
+			msg_w = f'Master PRNU flat {os.path.basename(used_npz)} includes target Sector {sec_int}; skipping flat.'
+		warnings.warn(msg_w, UserWarning)
 		return None, dict(
 			status='in_sample_donor_rejected',
 			file=os.path.basename(used_npz),

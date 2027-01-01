@@ -561,33 +561,36 @@ class tessreduce():
 	def _extract_tpf_ccd_origin(self, tpf_obj):
 		"""Recover exact 1-based FFI cutout origin from TESScut 1CRV4P/2CRV4P headers when lightkurve reports 0."""
 		if getattr(self, 'column', 0) and getattr(self, 'row', 0):
+			self._ccd_origin_source = 'tpf_attr'
 			return
 		try:
-			hdrs = [tpf_obj.hdu[1].header]
-			if len(tpf_obj.hdu) > 2:
-				hdrs.append(tpf_obj.hdu[2].header)
-			for hdr in hdrs:
-				if not getattr(self, 'column', 0):
-					for k in ('1CRV4P', '1CRV5P'):
-						v = hdr.get(k, None)
-						if isinstance(v, (int, float, np.integer, np.floating)) and (not isinstance(v, bool)) and np.isfinite(float(v)) and float(v) >= 1.0:
-							self.column = int(np.round(float(v)))
-							break
-				if not getattr(self, 'row', 0):
-					for k in ('2CRV4P', '2CRV5P'):
-						v = hdr.get(k, None)
-						if isinstance(v, (int, float, np.integer, np.floating)) and (not isinstance(v, bool)) and np.isfinite(float(v)) and float(v) >= 1.0:
-							self.row = int(np.round(float(v)))
-							break
-		except Exception:
-			pass
+			hdr = tpf_obj.hdu[1].header
+			got_hdr = False
+			if not getattr(self, 'column', 0):
+				for k in ('1CRV4P', '1CRV5P'):
+					v = hdr.get(k, None)
+					if isinstance(v, (int, float, np.integer, np.floating)) and (not isinstance(v, bool)) and np.isfinite(float(v)) and float(v) >= 1.0:
+						self.column = int(np.round(float(v)))
+						got_hdr = True
+						break
+			if not getattr(self, 'row', 0):
+				for k in ('2CRV4P', '2CRV5P'):
+					v = hdr.get(k, None)
+					if isinstance(v, (int, float, np.integer, np.floating)) and (not isinstance(v, bool)) and np.isfinite(float(v)) and float(v) >= 1.0:
+						self.row = int(np.round(float(v)))
+						got_hdr = True
+						break
+			if got_hdr and getattr(self, 'column', 0) and getattr(self, 'row', 0):
+				self._ccd_origin_source = 'header_1CRV4P'
+		except Exception as err:
+			warnings.warn(f'could not read cutout CCD origin header ({err})')
 
 	def _fix_cutout_position(self):
 		"""
-		TESScut cutouts carry no CCD position keywords, so lightkurve reports column = row = 0, which misplaces
-		the strap mask and the PRF. Recover any missing axis from the sector's tesswcs WCS: the CCD pixel of the
-		cutout's first pixel is column = x + 1, row = y + 1, with (x, y) the 0-based FFI array position from
-		tesswcs (checked against a SPOC TPF with known column/row, to 0.02 px).
+		Lightkurve reads SPOC 1CRV5P/2CRV5P keywords and leaves column = row = 0 on TESScut astrocut files
+		(whose 1CRV4P/2CRV4P table keywords are checked first by _extract_tpf_ccd_origin). Recover any axis
+		still missing from the sector's tesswcs WCS: column = x + 1, row = y + 1, with (x, y) the 0-based FFI
+		array position (including the 44 prescan collateral columns; verified against 1CRV4P and SPOC TPFs).
 		"""
 		has_col = bool(self.column or self._col_offset)
 		has_row = bool(self.row)
@@ -607,6 +610,7 @@ class tessreduce():
 				self.column = int(np.round(float(x0))) + 1
 			if not has_row:
 				self.row = int(np.round(float(y0))) + 1
+			self._ccd_origin_source = 'tesswcs'
 			if self.verbose > 0:
 				print(f'cutout CCD position from tesswcs: column {self.column}, row {self.row}')
 		except Exception as err:
